@@ -1140,12 +1140,25 @@ pub fn retainToolImages(arena: Allocator, config: Config, call: ToolCall, prepar
         debug_trace.logf("session", "tool images remain inline because artifact storage failed call_id={s} err={s}", .{ call.id, @errorName(err) });
         return;
     };
+    // The text stays as the session saves it; noteSavedToolImages names the
+    // handle in every request, so a resumed session sends the provider the
+    // same history as the live turn did.
     memory.tool_image_handle = handle;
-    const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
-    const limit = config.max_tool_result_bytes -| notice.len;
-    const keep = @import("../../config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
-    if (keep < prepared.model_output.len) memory.truncated = true;
-    prepared.model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
+}
+
+/// Names each stored tool image handle in its result's text for a request,
+/// without changing session history.
+pub fn noteSavedToolImages(arena: Allocator, messages: []const ChatMessage, limit: usize) ![]const ChatMessage {
+    var projected: ?[]ChatMessage = null;
+    for (messages, 0..) |message, index| {
+        const memory = message.tool_result_memory orelse continue;
+        const handle = memory.tool_image_handle orelse continue;
+        const out = projected orelse try arena.dupe(ChatMessage, messages);
+        projected = out;
+        const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
+        out[index].content = try prependImageNotice(arena, notice, message.content orelse "", limit);
+    }
+    return projected orelse messages;
 }
 
 fn needsImageMaterialization(messages: []const ChatMessage) bool {
@@ -1287,6 +1300,22 @@ test "retaining tool results leaves original images in history" {
     try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_images.len);
     try std.testing.expectEqualStrings(images[0].data, prepared.memory.tool_images[0].data);
     try std.testing.expectEqualStrings("source <path>frame.png</path>", prepared.model_output);
+}
+
+test "saved tool image handles are named in requests, not in history" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const messages = [_]ChatMessage{
+        .{ .role = .tool, .content = "<path>a.png</path>", .tool_result_memory = .{ .tool_image_handle = "image-result-a" } },
+        .{ .role = .tool, .content = "plain" },
+    };
+    const projected = try noteSavedToolImages(arena, &messages, 4096);
+    try std.testing.expectEqualStrings("Saved images: image-result-a. Use read_tool_result with this handle to load them again.\n<path>a.png</path>", projected[0].content.?);
+    try std.testing.expectEqualStrings("plain", projected[1].content.?);
+    try std.testing.expectEqualStrings("<path>a.png</path>", messages[0].content.?);
+    const bounded = try noteSavedToolImages(arena, &messages, 40);
+    try std.testing.expect(bounded[0].content.?.len <= 40);
 }
 
 test "request image notices remain bounded without mutating retained text" {

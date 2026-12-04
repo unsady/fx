@@ -8662,11 +8662,11 @@ fn processQueuedPromptLoop(
                 });
             }
             // Images the session dropped leave every request as notes.
-            const result_request_messages = try image_attachments.withholdDroppedImages(overlay_arena, try project_read_tool_result_request_messages(
+            const result_request_messages = try runtime_execution_memory.noteSavedToolImages(overlay_arena, try image_attachments.withholdDroppedImages(overlay_arena, try project_read_tool_result_request_messages(
                 overlay_arena,
                 request_unwrap,
                 subagent_request_messages,
-            ));
+            )), config.max_tool_result_bytes);
             const materialized_messages = if (image_choice.route == .native) native: {
                 const loaded_messages = try runtime_execution_memory.materializeToolImages(overlay_arena, config, result_request_messages);
                 const max_dimension = image_data.requestMaxDimension(image_data.countRequestImages(loaded_messages));
