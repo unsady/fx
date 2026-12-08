@@ -92,10 +92,13 @@ pub const Auth = union(enum) {
 };
 
 /// A request header whose value is read from the environment variable `env`
-/// when a request is sent. Like `Auth`, it never holds the value.
+/// when a request is sent. Like `Auth`, it never holds the value. An
+/// `optional` header is left out while its variable is unset or empty, as
+/// when a host names the session only for the processes it starts.
 pub const Header = struct {
     name: []const u8,
     env: []const u8,
+    optional: bool = false,
 };
 
 /// How long one request may wait. Null keeps fx's own bound for that wait
@@ -542,13 +545,21 @@ fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) Par
         }
         const slot = entry.value_ptr.*;
         if (slot != .object) return error.InvalidHeader;
-        try check_fields(slot, &.{"env"}, at);
+        try check_fields(slot, &.{ "env", "optional" }, at);
         enter(at, "env");
         const env = try environment_name(try required(slot, "env"));
         leave(at);
+        var optional = false;
+        if (slot.object.get("optional")) |flag| {
+            enter(at, "optional");
+            if (flag != .bool) return error.InvalidHeader;
+            optional = flag.bool;
+            leave(at);
+        }
         headers[index] = .{
             .name = try owned.dupe(u8, name),
             .env = try owned.dupe(u8, env),
+            .optional = optional,
         };
         leave(at);
     }
@@ -1106,7 +1117,7 @@ test "configured provider validation failures release earlier definitions and mo
 const test_options_json =
     \\{"router":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"bearer","env":"ROUTER_KEY"},
     \\"title_model":"small/title","vision_model":"small/vision","fetch_models":true,
-    \\"headers":{"X-Org":{"env":"ROUTER_ORG"},"x-trace":{"env":"_TRACE"}},
+    \\"headers":{"X-Org":{"env":"ROUTER_ORG"},"x-trace":{"env":"_TRACE","optional":true}},
     \\"timeouts":{"connect_ms":1,"first_response_ms":600000,"stall_ms":86400000},
     \\"model_defaults":{"context_window":65536,"supports_tool_use":true,"request":{"top_p":0.9},"reasoning_efforts":{"low":{"reasoning_effort":"low"}}},
     \\"model_metadata":{
@@ -1126,6 +1137,8 @@ test "configured provider reads connection options, request fields, and effort l
     try std.testing.expectEqualStrings("X-Org", router.headers[0].name);
     try std.testing.expectEqualStrings("ROUTER_ORG", router.headers[0].env);
     try std.testing.expectEqualStrings("_TRACE", router.headers[1].env);
+    try std.testing.expect(!router.headers[0].optional);
+    try std.testing.expect(router.headers[1].optional);
     try std.testing.expectEqual(Timeouts{ .connect_ms = 1, .first_response_ms = 600_000, .stall_ms = max_timeout_ms }, router.timeouts);
 
     const thinker = router.model("thinker").?;
@@ -1254,6 +1267,7 @@ test "configured provider refuses fx's own fields and headers, and malformed opt
         .{ .json = "\"headers\":{\"X-Org:\":{\"env\":\"KEY\"}}", .err = error.InvalidHeaderName, .path = "local.headers.\"X-Org:\"" },
         .{ .json = "\"headers\":{\"\":{\"env\":\"KEY\"}}", .err = error.InvalidHeaderName, .path = "local.headers.\"\"" },
         .{ .json = "\"headers\":{\"X-Org\":\"literal-value\"}", .err = error.InvalidHeader, .path = "local.headers.X-Org" },
+        .{ .json = "\"headers\":{\"X-Org\":{\"env\":\"KEY\",\"optional\":\"yes\"}}", .err = error.InvalidHeader, .path = "local.headers.X-Org.optional" },
         .{ .json = "\"headers\":[]", .err = error.InvalidObject, .path = "local.headers" },
         .{ .json = "\"headers\":{\"X-Org\":{}}", .err = error.MissingField, .path = "local.headers.X-Org.env" },
         .{ .json = "\"headers\":{\"X-Org\":{\"env\":\"KEY\",\"value\":\"literal\"}}", .err = error.UnknownField, .path = "local.headers.X-Org.value" },

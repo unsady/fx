@@ -465,7 +465,7 @@ fn headerVariableMessage(alloc: Allocator) Allocator.Error!?[]u8 {
     for (registry.definitions) |definition| {
         for (definition.headers) |header| {
             const state = configured_provider.header_value(io_mod.getenv(header.env));
-            if (state == .usable) continue;
+            if (state == .usable or (header.optional and (state == .unset or state == .empty))) continue;
             count += 1;
             if (count == 1) only = try alloc.print("the header {s} of connection {s} reads {s}, {s}", .{ header.name, definition.id, header.env, headerProblem(state, true) });
             if (count > max_listed_headers) continue;

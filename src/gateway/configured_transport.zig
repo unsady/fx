@@ -41,7 +41,8 @@ pub const Headers = struct {
     /// The allocation `list` is a prefix of.
     storage: []std.http.Header = &.{},
 
-    /// Fails with `MissingConfiguredProviderHeader` when a header's variable
+    /// Leaves out an optional header whose variable is unset or empty. Fails
+    /// with `MissingConfiguredProviderHeader` when another header's variable
     /// is unset or empty, and with `InvalidConfiguredProviderHeader` when its
     /// value could not travel in a header.
     pub fn resolve(alloc: Allocator, definition: *const definitions.Definition) !Headers {
@@ -58,7 +59,7 @@ pub const Headers = struct {
             const value = io.getenv(header.env);
             switch (definitions.header_value(value)) {
                 .usable => {},
-                .unset, .empty => return error.MissingConfiguredProviderHeader,
+                .unset, .empty => if (header.optional) continue else return error.MissingConfiguredProviderHeader,
                 .too_long, .unsendable => return error.InvalidConfiguredProviderHeader,
             }
             list[headers.owned] = .{ .name = header.name, .value = try alloc.dupe(u8, value.?) };
@@ -445,4 +446,38 @@ fn testParseAllocations(alloc: Allocator) !void {
 
 test "model list parsing releases its ids on any allocation failure" {
     try std.testing.checkAllAllocationFailures(@import("../core/shared/testing_allocator.zig").no_resize, testParseAllocations, .{});
+}
+
+test "an optional header is left out while its variable is unset, and sent once it is set" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:4100/local","auth":{"type":"none"},
+        \\"headers":{"X-Session":{"env":"FX_TEST_OPTIONAL_SESSION","optional":true},"X-Org":{"env":"FX_TEST_REQUIRED_ORG"}}}}
+    );
+    defer registry.deinit(alloc);
+    const definition = registry.get("local").?;
+
+    // The map outlives the test: the process environment points at it.
+    const map = try std.heap.c_allocator.create(std.process.Environ.Map);
+    map.* = try io.cloneEnvironMap(std.heap.c_allocator);
+    io.setEnvironMap(map);
+    defer {
+        _ = map.swapRemove("FX_TEST_OPTIONAL_SESSION");
+        _ = map.swapRemove("FX_TEST_REQUIRED_ORG");
+    }
+
+    try std.testing.expectError(error.MissingConfiguredProviderHeader, Headers.resolve(alloc, definition));
+
+    try map.put("FX_TEST_REQUIRED_ORG", "org");
+    var without = try Headers.resolve(alloc, definition);
+    defer without.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), without.list.len);
+    try std.testing.expectEqualStrings("X-Org", without.list[0].name);
+
+    try map.put("FX_TEST_OPTIONAL_SESSION", "s1");
+    var with = try Headers.resolve(alloc, definition);
+    defer with.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), with.list.len);
+    try std.testing.expectEqualStrings("X-Session", with.list[0].name);
+    try std.testing.expectEqualStrings("s1", with.list[0].value);
 }
