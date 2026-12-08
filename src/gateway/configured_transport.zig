@@ -11,6 +11,7 @@ const chat_completions = @import("chat_completions.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const streams = @import("../core/agent/stream_provider.zig");
 const io = @import("../core/shared/io.zig");
+const env_settings = @import("../core/config/env_settings.zig");
 const secret = @import("../core/auth/secret.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const request_deadlines = @import("request_deadlines.zig");
@@ -41,7 +42,8 @@ pub const Headers = struct {
     /// The allocation `list` is a prefix of.
     storage: []std.http.Header = &.{},
 
-    /// Fails with `MissingConfiguredProviderHeader` when a header's variable
+    /// Leaves out an optional header whose variable is unset or empty. Fails
+    /// with `MissingConfiguredProviderHeader` when another header's variable
     /// is unset or empty, and with `InvalidConfiguredProviderHeader` when its
     /// value could not travel in a header.
     pub fn resolve(alloc: Allocator, definition: *const definitions.Definition) !Headers {
@@ -56,7 +58,9 @@ pub const Headers = struct {
             // `config_runtime.configuredProviderMessage` names the header and
             // its variable for these errors, by the same rule.
             const value = io.getenv(header.env);
-            switch (definitions.header_value(value)) {
+            const state = definitions.header_value(value);
+            if (header.skips(state)) continue;
+            switch (state) {
                 .usable => {},
                 .unset, .empty => return error.MissingConfiguredProviderHeader,
                 .too_long, .unsendable => return error.InvalidConfiguredProviderHeader,
@@ -445,4 +449,37 @@ fn testParseAllocations(alloc: Allocator) !void {
 
 test "model list parsing releases its ids on any allocation failure" {
     try std.testing.checkAllAllocationFailures(@import("../core/shared/testing_allocator.zig").no_resize, testParseAllocations, .{});
+}
+
+test "an optional header is left out while its variable is unset, and sent once it is set" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:4100/local","auth":{"type":"none"},
+        \\"headers":{"X-Session":{"env":"FX_TEST_OPTIONAL_SESSION","optional":true},"X-Org":{"env":"FX_TEST_REQUIRED_ORG"}}}}
+    );
+    defer registry.deinit(alloc);
+    const definition = registry.get("local").?;
+
+    // The test reads only its own variables, and puts the environment it
+    // found back: an empty one when there was none, as other tests do.
+    const restore = io.environMap() orelse try env_settings.emptyTestEnviron();
+    var map: std.process.Environ.Map = .init(alloc);
+    defer map.deinit();
+    io.setEnvironMap(&map);
+    defer io.setEnvironMap(restore);
+
+    try std.testing.expectError(error.MissingConfiguredProviderHeader, Headers.resolve(alloc, definition));
+
+    try map.put("FX_TEST_REQUIRED_ORG", "org");
+    var without = try Headers.resolve(alloc, definition);
+    defer without.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), without.list.len);
+    try std.testing.expectEqualStrings("X-Org", without.list[0].name);
+
+    try map.put("FX_TEST_OPTIONAL_SESSION", "s1");
+    var with = try Headers.resolve(alloc, definition);
+    defer with.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), with.list.len);
+    try std.testing.expectEqualStrings("X-Session", with.list[0].name);
+    try std.testing.expectEqualStrings("s1", with.list[0].value);
 }
