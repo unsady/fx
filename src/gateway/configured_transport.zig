@@ -11,6 +11,7 @@ const chat_completions = @import("chat_completions.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const streams = @import("../core/agent/stream_provider.zig");
 const io = @import("../core/shared/io.zig");
+const env_settings = @import("../core/config/env_settings.zig");
 const secret = @import("../core/auth/secret.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const request_deadlines = @import("request_deadlines.zig");
@@ -57,9 +58,11 @@ pub const Headers = struct {
             // `config_runtime.configuredProviderMessage` names the header and
             // its variable for these errors, by the same rule.
             const value = io.getenv(header.env);
-            switch (definitions.header_value(value)) {
+            const state = definitions.header_value(value);
+            if (header.skips(state)) continue;
+            switch (state) {
                 .usable => {},
-                .unset, .empty => if (header.optional) continue else return error.MissingConfiguredProviderHeader,
+                .unset, .empty => return error.MissingConfiguredProviderHeader,
                 .too_long, .unsendable => return error.InvalidConfiguredProviderHeader,
             }
             list[headers.owned] = .{ .name = header.name, .value = try alloc.dupe(u8, value.?) };
@@ -457,14 +460,13 @@ test "an optional header is left out while its variable is unset, and sent once 
     defer registry.deinit(alloc);
     const definition = registry.get("local").?;
 
-    // The map outlives the test: the process environment points at it.
-    const map = try std.heap.c_allocator.create(std.process.Environ.Map);
-    map.* = try io.cloneEnvironMap(std.heap.c_allocator);
-    io.setEnvironMap(map);
-    defer {
-        _ = map.swapRemove("FX_TEST_OPTIONAL_SESSION");
-        _ = map.swapRemove("FX_TEST_REQUIRED_ORG");
-    }
+    // The test reads only its own variables, and puts the environment it
+    // found back: an empty one when there was none, as other tests do.
+    const restore = io.environMap() orelse try env_settings.emptyTestEnviron();
+    var map: std.process.Environ.Map = .init(alloc);
+    defer map.deinit();
+    io.setEnvironMap(&map);
+    defer io.setEnvironMap(restore);
 
     try std.testing.expectError(error.MissingConfiguredProviderHeader, Headers.resolve(alloc, definition));
 

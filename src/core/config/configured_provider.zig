@@ -99,7 +99,23 @@ pub const Header = struct {
     name: []const u8,
     env: []const u8,
     optional: bool = false,
+
+    /// Whether a request leaves the header out for its variable's `value`,
+    /// rather than send it or fail.
+    pub fn skips(self: Header, value: HeaderValue) bool {
+        return self.optional and (value == .unset or value == .empty);
+    }
 };
+
+test "only an optional header is left out, and only while its variable is unset or empty" {
+    const optional: Header = .{ .name = "X-Session", .env = "S", .optional = true };
+    const always: Header = .{ .name = "X-Org", .env = "O" };
+    try std.testing.expect(optional.skips(.unset));
+    try std.testing.expect(optional.skips(.empty));
+    try std.testing.expect(!optional.skips(.usable));
+    try std.testing.expect(!optional.skips(.unsendable));
+    try std.testing.expect(!always.skips(.unset));
+}
 
 /// How long one request may wait. Null keeps fx's own bound for that wait
 /// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`).

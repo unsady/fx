@@ -450,8 +450,9 @@ fn refusedProviderSetting(alloc: Allocator, at: *configured_provider.FailurePath
     return null;
 }
 
-/// Names each header whose environment variable cannot be sent, by the rule
-/// the transport applies (`configured_provider.header_value`), with its
+/// Names each header whose environment variable cannot be sent, by the rules
+/// the transport applies (`configured_provider.header_value` and
+/// `Header.skips`), with its
 /// connection: the error doesn't say which connection's request failed, so
 /// a message about one header must not stand for another's.
 fn headerVariableMessage(alloc: Allocator) Allocator.Error!?[]u8 {
@@ -465,7 +466,7 @@ fn headerVariableMessage(alloc: Allocator) Allocator.Error!?[]u8 {
     for (registry.definitions) |definition| {
         for (definition.headers) |header| {
             const state = configured_provider.header_value(io_mod.getenv(header.env));
-            if (state == .usable or (header.optional and (state == .unset or state == .empty))) continue;
+            if (state == .usable or header.skips(state)) continue;
             count += 1;
             if (count == 1) only = try alloc.print("the header {s} of connection {s} reads {s}, {s}", .{ header.name, definition.id, header.env, headerProblem(state, true) });
             if (count > max_listed_headers) continue;
