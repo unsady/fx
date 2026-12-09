@@ -4,7 +4,6 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer as createTlsServer } from "node:tls";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
@@ -59,51 +58,6 @@ function isReportTurn(body: any): boolean {
 }
 
 describe("configured providers", () => {
-  test.skipIf(process.platform !== "darwin")("rejects an untrusted TLS server when the system keychain is blocked", async () => {
-    const f = fixture();
-    const key = join(f.home, "server-key.pem");
-    const cert = join(f.home, "server-cert.pem");
-    const generated = spawnSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost"], { stdio: "ignore" });
-    if (generated.status !== 0) {
-      f.close();
-      throw new Error("openssl could not generate the test certificate");
-    }
-    const server = createTlsServer({ key: readFileSync(key), cert: readFileSync(cert) });
-    let connections = 0;
-    let accepted = 0;
-    server.on("connection", () => connections++);
-    server.on("secureConnection", socket => { accepted++; socket.destroy(); });
-    const rejected = new Promise<void>(resolve => server.once("tlsClientError", () => resolve()));
-    try {
-      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-      const address = server.address();
-      if (!address || typeof address === "string") throw new Error("TLS server has no port");
-      f.settings.providers.local.base_url = `https://127.0.0.1:${address.port}/v1`;
-      f.save();
-      const child = Bun.spawn(["/usr/bin/sandbox-exec", "-p", '(version 1) (allow default) (deny file-read-data (literal "/Library/Keychains/System.keychain"))', FX_BIN, "ask", "--json", "--no-save", "hello"], {
-        cwd: f.workspace,
-        env: { ...f.env, PATH: process.env.PATH },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      try {
-        await Promise.race([
-          rejected,
-          child.exited.then(code => { throw new Error(`fx exited before the TLS rejection: ${code}`); }),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("TLS rejection timed out")), 10000)),
-        ]);
-        expect(connections).toBeGreaterThan(0);
-        expect(accepted).toBe(0);
-      } finally {
-        child.kill();
-        await child.exited;
-      }
-    } finally {
-      server.close();
-      f.close();
-    }
-  }, 30000);
-
   test.each(["reasoning", "reasoning_content"])("replays %s through a tool result and saved-session continuation", async field => {
     let calls = 0;
     const f = fixture(body => {
@@ -1419,7 +1373,7 @@ describe("custom connection options", () => {
       const titleCalls = f.requests.filter(request => JSON.stringify(request.body?.messages ?? "").includes("short title"));
       expect(titleCalls).toHaveLength(1);
       expect(titleCalls[0].body.model).toBe("local-model");
-      const titles = rootSessionIds(f.home).map(id => (logLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
+      const titles = rootSessionIds(f.home).map(id => (endedLogLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 35000);

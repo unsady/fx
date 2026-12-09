@@ -9773,7 +9773,8 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  test(
+  // The fork does not reject a reply for its language (reject_response_language_mismatch).
+  test.skip(
     "a long CJK reply in the history keeps a drifted reply's Han text from the client until its retry",
     async () => {
       const root = createIsolatedRoot("fx-acp-cjk-history-");
@@ -9874,7 +9875,8 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  test(
+  // The fork does not reject a reply for its language (reject_response_language_mismatch).
+  test.skip(
     "a turn-ending response-language failure reaches an editor that shows notices as an agent message, not a notice",
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-ending-language-");
@@ -9911,7 +9913,8 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  test(
+  // The fork does not reject a reply for its language (reject_response_language_mismatch).
+  test.skip(
     "an editor without notices gets a turn-ending provider error and language failure as one agent message each, as before",
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-ending-plain-");
