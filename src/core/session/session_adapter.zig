@@ -2465,7 +2465,7 @@ pub const Session = struct {
         // resumeSession: E2E tests use this to prove read-only paths never
         // reach one.
         io_mod.e2eFailIfDurableMutationAttempted();
-        const handle = try newHandle(store, workspace, host, seed.id);
+        const handle = try newHandle(alloc, store, workspace, host, seed.id);
         errdefer handle.release();
         const self = try init(alloc, store, handle, true);
         errdefer self.destroyInner();
@@ -2478,8 +2478,23 @@ pub const Session = struct {
     /// still to convert (`tests/tla/session_manager/V1Conversion.tla` NoShadow). `openNew` touches
     /// no disk, so a taken id costs one more try; a chosen one that is taken
     /// fails.
-    fn newHandle(store: *Store, workspace: []const u8, host: Host, chosen: ?[]const u8) !sm.Session {
+    fn newHandle(alloc: Allocator, store: *Store, workspace: []const u8, host: Host, chosen: ?[]const u8) !sm.Session {
         if (chosen) |chosen_id| {
+            // `openNew` touches no disk, so a saved session with the id is
+            // looked for here, before the first append would find it.
+            if (store.manager.peek(alloc, chosen_id)) |found| {
+                var peeked = found;
+                peeked.deinit(alloc);
+                return error.SessionIdTaken;
+            } else |err| switch (err) {
+                error.NotFound => {},
+                error.InvalidArgument, error.OutOfMemory => |e| return e,
+                error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.Exists => return error.SessionIdTaken,
+                else => {
+                    debug_trace.logf("convert", "action=IdUnchecked session={s} err={s}", .{ chosen_id, @errorName(err) });
+                    return error.SessionStoreUnavailable;
+                },
+            }
             const handle = try store.manager.openNew(.{ .workspace = workspace, .host = host, .id = chosen_id });
             errdefer handle.release();
             const taken = v1_conversion.hasFolder(store.home, chosen_id) catch |err| {
@@ -10579,6 +10594,9 @@ test "a new session keeps the id its client chose, and its first turn saves it u
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
+
+    // A saved session's id is taken.
+    try testing.expectError(error.SessionIdTaken, Session.create(testing.allocator, &t.store, "/w", .acp, seed));
 
     // An id that is not one fails before anything is held.
     seed.id = "../escape";
