@@ -123,7 +123,13 @@ fn load(alloc: Allocator, id: []const u8, cancel_flag: ?*std.atomic.Value(bool))
 
     if (cached) |entry| {
         const age = io_mod.milliTimestamp() - entry.saved_ms;
-        if (age >= 0 and age < refresh_interval_ms) return models_dev.parse(alloc, entry.models_json);
+        // A fresh copy that does not parse is downloaded again.
+        if (age >= 0 and age < refresh_interval_ms) {
+            if (models_dev.parse(alloc, entry.models_json)) |models| return models else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                debug_trace.logf("gateway", "models_dev cache invalid provider={s} error={s}", .{ id, @errorName(err) });
+            }
+        }
     }
 
     const downloaded = download(alloc, id, cancel_flag) catch |err| {
