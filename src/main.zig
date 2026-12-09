@@ -21,7 +21,7 @@ pub const version = "0.0.19";
 /// The fork's own build of `version`, shown beside it where a person reads
 /// the version, such as the welcome line. Comparisons and `--version` use
 /// `version` alone.
-pub const den_build = "den.0";
+pub const den_build = "den.1";
 
 /// Panics save a crash record for `/trace`, except in tests, which keep the
 /// default handler. Debug and test builds keep formatted safety-panic messages;
