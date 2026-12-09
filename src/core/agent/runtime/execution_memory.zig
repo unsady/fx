@@ -1188,9 +1188,11 @@ pub fn noteSavedToolImages(arena: Allocator, messages: []const ChatMessage, limi
     for (messages, 0..) |message, index| {
         const memory = message.tool_result_memory orelse continue;
         const handle = memory.tool_image_handle orelse continue;
+        const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
+        // A session saved before the notice moved here has it in its text.
+        if (std.mem.startsWith(u8, message.content orelse "", notice)) continue;
         const out = projected orelse try arena.dupe(ChatMessage, messages);
         projected = out;
-        const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
         out[index].content = try prependImageNotice(arena, notice, message.content orelse "", limit);
     }
     return projected orelse messages;
@@ -1350,6 +1352,11 @@ test "saved tool image handles are named in requests, not in history" {
     try std.testing.expectEqualStrings("<path>a.png</path>", messages[0].content.?);
     const bounded = try noteSavedToolImages(arena, &messages, 40);
     try std.testing.expect(bounded[0].content.?.len <= 40);
+
+    // A session saved with the notice in its text gets it once.
+    const saved = [_]ChatMessage{.{ .role = .tool, .content = projected[0].content, .tool_result_memory = .{ .tool_image_handle = "image-result-a" } }};
+    const again = try noteSavedToolImages(arena, &saved, 4096);
+    try std.testing.expectEqualStrings(projected[0].content.?, again[0].content.?);
 }
 
 test "request image notices remain bounded without mutating retained text" {
