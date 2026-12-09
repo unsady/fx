@@ -2,6 +2,7 @@
 //! parent receives. Pure: the host decides with these and owns every effect.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const child_state = @import("child_state.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -56,6 +57,9 @@ pub const Pending = struct {
     work_id: []const u8,
     outcome: child_state.Outcome,
     end: child_state.EndFacts = .{},
+    /// What the finish saved about why the work failed, so its report says
+    /// what the one posted when the work ended said.
+    failure: ?types.ModelFailureDiagnostic = null,
 };
 
 /// Folds a parent's report lines, oldest first, into the reports it is
@@ -80,33 +84,47 @@ pub const PendingFold = struct {
     /// Takes one more line. Its strings must outlive the fold.
     pub fn step(self: *PendingFold, alloc: Allocator, line: session_adapter.ReportLine) error{OutOfMemory}!void {
         switch (line) {
-            .spawned => |spawned| if (child_state.spawnNamesRule(spawned.data)) {
-                try self.started.append(alloc, .{
-                    .child_id = spawned.child,
-                    .work_id = spawned.work_id,
-                    .started_by = child_state.spawnStartedBy(spawned.data),
-                });
+            .spawned => |spawned| {
+                self.dropReplaced(spawned.child, spawned.data);
+                if (child_state.spawnNamesRule(spawned.data)) {
+                    try self.started.append(alloc, .{
+                        .child_id = spawned.child,
+                        .work_id = spawned.work_id,
+                        .started_by = child_state.spawnStartedBy(spawned.data),
+                    });
+                }
             },
             .finished => |finished| {
                 const started = self.takeStarted(finished.child, finished.work_id);
-                const repaired = finished.outcome == .interrupted or finished.outcome == .lost;
-                const owed = child_state.finishOwesFlag(finished.data) orelse (started != null and repaired);
-                var end = child_state.finishEndFacts(finished.data);
-                // Repair writes no fx data, so who started the work is read
-                // from its spawn, and the report still names the user's turn.
-                if (finished.data == null) if (started) |by| {
-                    end.started_by = by;
-                };
-                if (owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
+                const owed = child_state.finishOwed(finished.data, finished.outcome, started);
+                if (owed.owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
                     .child_id = finished.child,
                     .work_id = finished.work_id,
                     .outcome = child_state.fxOutcome(finished.outcome),
-                    .end = end,
+                    .end = owed.end,
+                    .failure = child_state.finishFailure(finished.data),
                 });
             },
             .taken => |taken| if (self.findPending(taken.child, taken.work_id)) |index| {
                 _ = self.pending.orderedRemove(index);
             },
+        }
+    }
+
+    /// Forgets the owed reports of the works that `data` continues on
+    /// `child_id`: the continuation reports for the task. A continuation is
+    /// spawned after the work it replaces has finished, so that finish is
+    /// already folded when this line comes.
+    fn dropReplaced(self: *PendingFold, child_id: []const u8, data: ?[]const u8) void {
+        var index: usize = 0;
+        while (index < self.pending.items.len) {
+            const item = self.pending.items[index];
+            if (std.mem.eql(u8, item.child_id, child_id) and child_state.spawnReplaces(data, item.work_id)) {
+                debug_trace.logf("subagent", "report dropped child={s} work_id={s} reason=replaced_by_continuation", .{ child_id, item.work_id });
+                _ = self.pending.orderedRemove(index);
+            } else {
+                index += 1;
+            }
         }
     }
 
@@ -243,7 +261,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
 
 /// A report's `next` when its subagent is idle. Caller owns the result.
 fn idleNote(alloc: Allocator, agent: []const u8) error{OutOfMemory}![]const u8 {
-    return alloc.print("{s} is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.", .{agent});
+    return fmt_rt.allocPrint(alloc, "{s} is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.", .{agent});
 }
 
 test "a report says its subagent is idle only when it is" {
@@ -271,7 +289,7 @@ test "a report says its subagent is idle only when it is" {
 /// a turn starts with it, or a step boundary takes it. That is when it is
 /// delivered; reaching the agent's queue is not.
 pub fn traceTaken(alloc: Allocator, ctx: debug_trace.TraceContext, text: []const u8) void {
-    if (!debug_trace.isEnabled()) return;
+    if (!debug_trace.isScopeEnabled("mailbox")) return;
     const parsed = (agent_frame.reportSender(alloc, text) catch return) orelse return;
     defer parsed.deinit();
     debug_trace.eventf("mailbox", "deliver", ctx, "from={s} kind=report work={s}", .{ parsed.value.child_id, parsed.value.work_id });
@@ -300,6 +318,44 @@ test "a report's sender is read back from its frame, and other text has none" {
     try std.testing.expect(agent_frame.isFrame(note));
     try std.testing.expect((try agent_frame.reportSender(alloc, note)) == null);
     try std.testing.expect((try agent_frame.reportSender(alloc, "typed by the user")) == null);
+}
+
+test "traceTaken skips report frame parsing when mailbox scope is disabled or filtered out" {
+    const io_mod = @import("../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const text = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" }, 4096);
+    defer alloc.free(text);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    var off_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceTaken(off_fa.allocator(), .{}, text);
+    try std.testing.expect(!off_fa.has_induced_failure);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    var filtered_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceTaken(filtered_fa.allocator(), .{}, text);
+    try std.testing.expect(!filtered_fa.has_induced_failure);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mailbox");
+    traceTaken(alloc, .{}, text);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mailbox] event=deliver from=c1 kind=report work=w1") != null);
 }
 
 /// How a screen shows a turn a subagent's report or message started, live
@@ -341,14 +397,19 @@ pub const Row = struct {
 pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     if (user.author != .child) return null;
     const is_report = std.mem.startsWith(u8, user.text, header);
-    if (!is_report and !std.mem.startsWith(u8, user.text, message_header)) return null;
-    const header_len: usize = if (is_report) header.len else message_header.len;
+    // A monitor's event draws as a message from the monitor.
+    const is_monitor = std.mem.startsWith(u8, user.text, agent_frame.monitor_header);
+    if (!is_report and !is_monitor and !std.mem.startsWith(u8, user.text, message_header)) return null;
+    const header_len: usize = if (is_report) header.len else if (is_monitor) agent_frame.monitor_header.len else message_header.len;
     const json_line = std.mem.trimEnd(u8, user.text[header_len..], "\n");
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     const Fields = struct { agent: []const u8 = "", outcome: []const u8 = "", output: []const u8 = "", message: []const u8 = "" };
-    const fields = json_decode.parseFromSliceLeaky(Fields, scratch, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    // fx writes each as a JSON string (`message`, `messageText`, and
+    // `monitor/event.zig`'s `frame`), so a frame with one as an array of
+    // numbers is not fx's, and draws as no row.
+    const fields = json_decode.text_only.parseFromSliceLeaky(Fields, scratch, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -371,6 +432,39 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
         .failed, .interrupted, .lost => true,
     } else false;
     return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body) };
+}
+
+test "a frame whose agent, outcome, output or message is an array of numbers draws as no row" {
+    const alloc = std.testing.allocator;
+    const report = header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"done\"}\n";
+    var shown = (try row(alloc, .{ .text = @constCast(report), .author = .child })).?;
+    shown.deinit(alloc);
+    // fx writes each as a JSON string; these are "reviewer", "completed"
+    // and the escape ESC [2J as bytes.
+    for ([_][]const u8{
+        header ++ "{\"agent\":[114,101,118,105,101,119,101,114],\"outcome\":\"completed\",\"output\":\"done\"}\n",
+        header ++ "{\"agent\":\"reviewer\",\"outcome\":[99,111,109,112,108,101,116,101,100],\"output\":\"done\"}\n",
+        header ++ "{\"agent\":\"reviewer\",\"outcome\":\"completed\",\"output\":[27,91,50,74]}\n",
+        message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":[27,91,50,74]}\n",
+        agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":[27,91,50,74]}\n",
+    }) |frame| try std.testing.expect(try row(alloc, .{ .text = @constCast(frame), .author = .child }) == null);
+    // A report's sender reads the same way.
+    const sender = (try agent_frame.reportSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n")).?;
+    sender.deinit();
+    try std.testing.expect(try agent_frame.reportSender(alloc, header ++ "{\"child_id\":[99,49],\"work_id\":\"w1\"}\n") == null);
+    try std.testing.expect(try agent_frame.reportSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":[119,49]}\n") == null);
+}
+
+test "a monitor's event draws as a message from the monitor" {
+    const alloc = std.testing.allocator;
+    const frame = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":\"build ok\\nlint ok\"}\n";
+    var shown = (try row(alloc, .{ .text = @constCast(frame), .author = .child })).?;
+    defer shown.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, shown.status, "from ci"));
+    try std.testing.expectEqualStrings("build ok\nlint ok", shown.text);
+    try std.testing.expect(shown.outcome == .completed);
+    // Typed by the user, the same words are no frame.
+    try std.testing.expect((try row(alloc, .{ .text = @constCast(frame), .author = .user })) == null);
 }
 
 test "a completed work the user closed names the close beside the count" {
@@ -472,6 +566,182 @@ test "a subagent row keeps control characters out of what it shows" {
     defer shown.deinit(alloc);
     try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x07) == null);
+}
+
+/// Fails unless `status` is text that a terminal shows as it is: whole
+/// characters, none of them a control character (R4.6).
+fn expectShowable(status: []const u8) !void {
+    const view = try std.unicode.Utf8View.init(status);
+    var characters = view.iterator();
+    while (characters.nextCodepoint()) |character| {
+        try std.testing.expect(character >= 0x20 and !(character >= 0x7f and character <= 0x9f));
+    }
+}
+
+/// The most bytes of a turn's text the `subagent_report_row` fuzz target
+/// reads first.
+const fuzz_row_text_bytes = 4096;
+
+/// `row` on fuzzed bytes: a turn's text, then an agent name, a body, and how
+/// the work ended. Any text draws as no row, or as one whose status shows no
+/// control character, and a turn the user wrote draws as none. A report or
+/// message fx writes for the fuzzed facts always draws as a row, with the end
+/// fx wrote.
+fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var text_buffer: [fuzz_row_text_bytes]u8 = undefined;
+    const text = text_buffer[0..smith.slice(&text_buffer)];
+    if (try row(alloc, .{ .text = text, .author = .child })) |shown| {
+        defer shown.deinit(alloc);
+        try expectShowable(shown.status);
+    }
+    try std.testing.expect((try row(alloc, .{ .text = text, .author = .user })) == null);
+
+    // fx frames a report or message only from a child with an agent name,
+    // or none.
+    var agent_buffer: [64]u8 = undefined;
+    const agent_bytes = agent_buffer[0..smith.slice(&agent_buffer)];
+    const agent: []const u8 = if (@import("domain.zig").validAgentName(agent_bytes)) agent_bytes else "";
+    var body_buffer: [512]u8 = undefined;
+    const body = body_buffer[0..smith.slice(&body_buffer)];
+    const outcomes = std.enums.values(child_state.Outcome);
+    const outcome = outcomes[smith.index(outcomes.len)];
+    const report = try message(alloc, .{ .agent = agent, .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = body }, 4096);
+    defer alloc.free(report);
+    const reported = (try row(alloc, .{ .text = report, .author = .child })).?;
+    defer reported.deinit(alloc);
+    try expectShowable(reported.status);
+    const failed = switch (outcome) {
+        .completed, .cancelled => false,
+        .failed, .interrupted, .lost => true,
+    };
+    try std.testing.expectEqual(if (failed) types.ToolOutcomeKind.failed else .completed, reported.outcome);
+    const sent = try messageText(alloc, agent, "c1", body, 4096, null, &.{});
+    defer alloc.free(sent);
+    const note = (try row(alloc, .{ .text = sent, .author = .child })).?;
+    defer note.deinit(alloc);
+    try expectShowable(note.status);
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, note.outcome);
+}
+
+test "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzRow, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"failed\",\"output\":\"line one\\nline two\"}\n",
+            message_header ++ "{\"agent\":\"rev\\u001b]2;x\\u0007iewer\",\"child_id\":\"c1\",\"message\":\"hi \\u001b]2;pwned\\u0007 there\"}\n",
+            agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":\"build ok\\u0085\\u009b2J\"}\n",
+            header ++ "{\"agent\":[114,101,118],\"outcome\":\"completed\",\"output\":\"done\"}\n",
+            header ++ "not json\n",
+            "please review",
+        }) ++ @import("fuzz_corpus").subagent_report_row.*),
+    });
+}
+
+test "every saved input of the subagent_report_row fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_report_row, fuzz_row_text_bytes);
+}
+
+/// The most bytes of a turn's text the `subagent_report_sender` fuzz target
+/// reads first.
+const fuzz_sender_text_bytes = 4096;
+
+/// `agent_frame.reportSender` on fuzzed bytes: a turn's text, then a child id,
+/// a work id, a report's output, and text after the frame. Any text reads as
+/// no sender, or as one that a report frame names with a child and a work,
+/// never one that other text names. The report fx writes for the fuzzed ids
+/// reads back the same ids, or none when one is empty or is not text, and
+/// none once anything but white space follows its JSON line. The message fx
+/// writes for that child reads as none.
+fn fuzzSender(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var text_buffer: [fuzz_sender_text_bytes]u8 = undefined;
+    const text = text_buffer[0..smith.slice(&text_buffer)];
+    if (try agent_frame.reportSender(alloc, text)) |sender| {
+        defer sender.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, text, header));
+        try std.testing.expect(sender.value.child_id.len > 0);
+        try std.testing.expect(sender.value.work_id.len > 0);
+    }
+
+    var child_buffer: [64]u8 = undefined;
+    const child_id = child_buffer[0..smith.slice(&child_buffer)];
+    var work_buffer: [64]u8 = undefined;
+    const work_id = work_buffer[0..smith.slice(&work_buffer)];
+    var output_buffer: [256]u8 = undefined;
+    const output = output_buffer[0..smith.slice(&output_buffer)];
+    var after_buffer: [64]u8 = undefined;
+    const after = after_buffer[0..smith.slice(&after_buffer)];
+    const report = try message(alloc, .{ .agent = "reviewer", .child_id = child_id, .work_id = work_id, .outcome = .completed, .output = output }, 4096);
+    defer alloc.free(report);
+    const read_back = try agent_frame.reportSender(alloc, report);
+    defer if (read_back) |sender| sender.deinit();
+    if (child_id.len == 0 or work_id.len == 0) {
+        try std.testing.expect(read_back == null);
+    } else if (std.unicode.utf8ValidateSlice(child_id) and std.unicode.utf8ValidateSlice(work_id)) {
+        try std.testing.expect(read_back != null);
+        // The ids can hold control bytes, so a failure shows them escaped.
+        try @import("fuzz_seed").expectEqualEscaped(child_id, read_back.?.value.child_id);
+        try @import("fuzz_seed").expectEqualEscaped(work_id, read_back.?.value.work_id);
+    } else {
+        // fx's ids are text. Bytes that are not go out as an array of
+        // numbers, which a report's sender never reads from.
+        try std.testing.expect(read_back == null);
+    }
+    // A frame is one JSON line: anything but white space after it is not
+    // fx's, and reads as no sender.
+    if (std.mem.trim(u8, after, " \t\r\n").len > 0) {
+        const extended = try std.mem.concat(alloc, u8, &.{ report, after });
+        defer alloc.free(extended);
+        try std.testing.expect(try agent_frame.reportSender(alloc, extended) == null);
+    }
+    const sent = try messageText(alloc, "reviewer", child_id, output, 4096, null, &.{});
+    defer alloc.free(sent);
+    try std.testing.expect(try agent_frame.reportSender(alloc, sent) == null);
+}
+
+/// Inputs that read to their last byte: the report fx writes, read back for
+/// plain ids, ids JSON escapes, ids outside ASCII, a stop notice with no work,
+/// no child, an id that is not UTF-8, and text and white space after the
+/// frame.
+const fuzz_sender_seeds = seeds: {
+    const seed = @import("fuzz_seed");
+    const report = header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"done\"}\n";
+    break :seeds [_][]const u8{
+        seed.encode(&.{ .{ .bytes = report }, .{ .bytes = "c1" }, .{ .bytes = "w1" }, .{ .bytes = "done" } }),
+        seed.encode(&.{ .{ .bytes = report }, .{ .bytes = "c\"1\\" }, .{ .bytes = "w\n\x1b[2J" }, .{ .bytes = "line one\nline two" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c\u{e7}1" }, .{ .bytes = "w\u{1f600}" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c1" }, .{ .bytes = "" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c\xff" }, .{ .bytes = "w1" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "w1" }, .{ .bytes = "done" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c1" }, .{ .bytes = "w1" }, .{ .bytes = "done" }, .{ .bytes = "{\"child_id\":\"c2\"}" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c1" }, .{ .bytes = "w1" }, .{ .bytes = "done" }, .{ .bytes = " \r\n\t\n" } }),
+    };
+};
+
+test "a turn's text names a report's sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSender, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "Subagent report (untrusted",
+            header,
+            header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n\n\n",
+            header ++ "{\"child_id\":\"c\\u0031\",\"work_id\":\"w1\",\"child_id\":\"c2\"}\n",
+            header ++ "{\"child_id\":[99,49],\"work_id\":\"w1\"}\n",
+            header ++ "{\"child_id\":\"c1\",\"work_id\":\"\"}\n",
+            header ++ "not json\n",
+            message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"message\":\"hi\"}\n",
+            agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"work_id\":\"w1\"}\n",
+            " " ++ header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n",
+        }) ++ fuzz_sender_seeds ++ @import("fuzz_corpus").subagent_report_sender.*),
+    });
+}
+
+test "every saved input of the subagent_report_sender fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_report_sender, fuzz_sender_text_bytes);
+}
+
+test "every seed of the subagent_report_sender fuzz target is read to its last byte" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzSender, &fuzz_sender_seeds);
 }
 
 test "reportable matches the design's table for every rule, starter, and end" {
@@ -648,9 +918,81 @@ test "pending reports are the owed ones not yet taken, in the order they became 
     try std.testing.expectEqualStrings("w3", after[0].work_id);
 }
 
+const spawn_replacing_w1 = "{\"fingerprint\":\"ab\",\"report\":\"final\",\"replaces\":\"w1\"}";
+const spawn_replacing_w2 = "{\"fingerprint\":\"ab\",\"report\":\"final\",\"replaces\":\"w2\"}";
+
+test "a work a later spawn replaces owes no report, even when its finish says it does" {
+    const alloc = std.testing.allocator;
+    const L = session_adapter.ReportLine;
+    var lines = [_]L{
+        .{ .spawned = .{ .child = "c1", .work_id = "w1", .data = marked_spawn } },
+        .{ .finished = .{ .child = "c1", .work_id = "w1", .outcome = .cancelled, .data = "{\"report\":true,\"by\":\"user\",\"cause\":\"fx_quit\"}" } },
+        .{ .spawned = .{ .child = "c1", .work_id = "w2", .data = spawn_replacing_w1 } },
+    };
+    const pending = try pendingReports(alloc, &lines);
+    defer alloc.free(pending);
+    try std.testing.expectEqual(@as(usize, 0), pending.len);
+}
+
+test "a continuation's own owed report is the only one pending" {
+    const alloc = std.testing.allocator;
+    const L = session_adapter.ReportLine;
+    var lines = [_]L{
+        .{ .spawned = .{ .child = "c1", .work_id = "w1", .data = marked_spawn } },
+        .{ .finished = .{ .child = "c1", .work_id = "w1", .outcome = .cancelled, .data = "{\"report\":true,\"by\":\"user\",\"cause\":\"fx_quit\"}" } },
+        .{ .spawned = .{ .child = "c1", .work_id = "w2", .data = spawn_replacing_w1 } },
+        .{ .finished = .{ .child = "c1", .work_id = "w2", .outcome = .ok, .data = "{\"report\":true}" } },
+    };
+    const pending = try pendingReports(alloc, &lines);
+    defer alloc.free(pending);
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+    try std.testing.expectEqualStrings("w2", pending[0].work_id);
+}
+
+test "a chain of continuations owes one report, from its last work" {
+    const alloc = std.testing.allocator;
+    const L = session_adapter.ReportLine;
+    var lines = [_]L{
+        .{ .spawned = .{ .child = "c1", .work_id = "w1", .data = marked_spawn } },
+        .{ .finished = .{ .child = "c1", .work_id = "w1", .outcome = .interrupted, .data = "{\"report\":true}" } },
+        .{ .spawned = .{ .child = "c1", .work_id = "w2", .data = spawn_replacing_w1 } },
+        .{ .finished = .{ .child = "c1", .work_id = "w2", .outcome = .interrupted, .data = "{\"report\":true}" } },
+        .{ .spawned = .{ .child = "c1", .work_id = "w3", .data = spawn_replacing_w2 } },
+        .{ .finished = .{ .child = "c1", .work_id = "w3", .outcome = .ok, .data = "{\"report\":true}" } },
+    };
+    const pending = try pendingReports(alloc, &lines);
+    defer alloc.free(pending);
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+    try std.testing.expectEqualStrings("w3", pending[0].work_id);
+
+    // Until the last work finishes, the chain owes nothing.
+    const before_last_finish = try pendingReports(alloc, lines[0 .. lines.len - 1]);
+    defer alloc.free(before_last_finish);
+    try std.testing.expectEqual(@as(usize, 0), before_last_finish.len);
+}
+
+test "a spawn that replaces nothing leaves the owed reports as they are" {
+    const alloc = std.testing.allocator;
+    const L = session_adapter.ReportLine;
+    var lines = [_]L{
+        .{ .spawned = .{ .child = "c1", .work_id = "w1", .data = marked_spawn } },
+        .{ .finished = .{ .child = "c1", .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } },
+        .{ .spawned = .{ .child = "c1", .work_id = "w2", .data = marked_spawn } },
+        .{ .finished = .{ .child = "c1", .work_id = "w2", .outcome = .ok, .data = "{\"report\":true}" } },
+        // Another child's continuation names w1 of c1, so it changes nothing here.
+        .{ .spawned = .{ .child = "c2", .work_id = "w9", .data = spawn_replacing_w1 } },
+    };
+    const pending = try pendingReports(alloc, &lines);
+    defer alloc.free(pending);
+    try std.testing.expectEqual(@as(usize, 2), pending.len);
+    try std.testing.expectEqualStrings("w1", pending[0].work_id);
+    try std.testing.expectEqualStrings("w2", pending[1].work_id);
+}
+
 /// Pending reports by another route: per work, counters instead of the
 /// fold's lists. A work is pending when its last owed finish came after its
-/// last take, and it is listed in the order that finish came.
+/// last take and after the last spawn that replaces it, and it is listed in
+/// the order that finish came.
 fn pendingOracle(alloc: Allocator, lines: []const session_adapter.ReportLine) ![]Pending {
     const State = struct { child_id: []const u8, work_id: []const u8, marked: usize = 0, used: usize = 0, since: ?usize = null, outcome: child_state.Outcome = .completed };
     var works: std.ArrayList(State) = .empty;
@@ -666,7 +1008,13 @@ fn pendingOracle(alloc: Allocator, lines: []const session_adapter.ReportLine) ![
             break :blk &works.items[works.items.len - 1];
         };
         switch (line) {
-            .spawned => |spawned| state.marked += @intFromBool(child_state.spawnNamesRule(spawned.data)),
+            .spawned => |spawned| {
+                state.marked += @intFromBool(child_state.spawnNamesRule(spawned.data));
+                // A continuation's spawn forgets the owed reports of the works it replaces.
+                for (works.items) |*other| {
+                    if (std.mem.eql(u8, other.child_id, child_id) and child_state.spawnReplaces(spawned.data, other.work_id)) other.since = null;
+                }
+            },
             .finished => |finished| {
                 const started = state.marked > state.used;
                 if (started) state.used += 1;
@@ -703,7 +1051,7 @@ fn fuzzPendingReports(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     const children = [_][]const u8{ "c0", "c1" };
     const works = [_][]const u8{ "w0", "w1", "w2" };
-    const spawns = [_]?[]const u8{ null, older_spawn, marked_spawn, "not json" };
+    const spawns = [_]?[]const u8{ null, older_spawn, marked_spawn, spawn_replacing_w1, spawn_replacing_w2, "not json" };
     const finishes = [_]?[]const u8{ null, "{\"report\":true}", "{\"failure\":\"x\"}", "{\"failure\":\"x\",\"report\":true}", "{\"report\":false}", "not json" };
     const outcomes = [_]session_adapter.ChildOutcome{ .ok, .failed, .cancelled, .interrupted, .lost };
     var lines: [48]session_adapter.ReportLine = undefined;

@@ -37,6 +37,8 @@ pub const Skill = struct {
     source: SkillSource,
     /// Owned with discovered entries. Null keeps managed skills strict.
     read_authority: ?[]const u8 = null,
+    /// Owned with discovered entries: "mod <name>" for a skill a mod ships.
+    mod_label: ?[]const u8 = null,
     metadata_inode: std.Io.File.INode = 0,
     metadata_size: u64 = 0,
     metadata_mtime: std.Io.Timestamp = .zero,
@@ -137,6 +139,8 @@ pub const SkillSource = enum {
     global_claude,
     global_agents,
     global_claw,
+    /// A skill a mod ships. Its `Skill.mod_label` names the mod.
+    mod,
 };
 
 test "a skill's location resolves back to its path" {
@@ -1299,8 +1303,16 @@ test "parseSkillFile keeps fuzzed borrowed slices inside the input" {
     });
 }
 
+test "every saved input of the skill_file fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").skill_file, skill_file_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzParseSkillFile` reads. A saved input past it
+/// reads as empty.
+const skill_file_buffer_bytes = 4096;
+
 fn fuzzParseSkillFile(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [skill_file_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     const parsed = parseSkillFile(input);

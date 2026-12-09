@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const host_stream = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
@@ -32,7 +34,7 @@ fn fetch(
 
     const team_path = try builtin_gateway.modelCatalogTeamPath(alloc, input.endpoint, input.access);
     defer if (team_path) |owned| alloc.free(owned);
-    const url = try alloc.print("{s}{s}", .{
+    const url = try fmt_rt.allocPrint(alloc, "{s}{s}", .{
         builtin_gateway.default_model_catalog_base_url,
         team_path orelse input.endpoint,
     });
@@ -42,7 +44,7 @@ fn fetch(
     var headers: std.ArrayList(Header) = .empty;
     defer headers.deinit(alloc);
     const authorization = if (input.access.authorizationCredential()) |credential|
-        try alloc.print("Bearer {s}", .{credential})
+        try fmt_rt.allocPrint(alloc, "Bearer {s}", .{credential})
     else
         null;
     defer if (authorization) |value| alloc.free(value);
@@ -55,7 +57,7 @@ fn fetch(
 
     var headers_json: std.Io.Writer.Allocating = .init(alloc);
     defer headers_json.deinit();
-    std.json.Stringify.value(headers.items, .{}, &headers_json.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(headers.items, &headers_json.writer) catch return error.OutOfMemory;
 
     const response_cap = 4 * 1024 * 1024;
     const response = try alloc.alloc(u8, response_cap);

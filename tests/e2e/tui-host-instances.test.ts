@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -13,6 +15,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 
 // One fx process hosting several identical fx instances: each has its own
@@ -40,7 +43,7 @@ function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean
   const rows: Array<{ name: string; selected: boolean }> = [];
   for (const line of paneEscapes.split("\n")) {
     const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-    const row = /^ {2}(?:(fx \d+|main)|[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
+    const row = /^ {2}(?:(fx \d+|main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
     if (row) rows.push({ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") });
   }
   return rows;
@@ -60,6 +63,67 @@ async function waitForSelected(session: TmuxSession, name: string, ms = 10_000):
 
 // Directions follow the list's order: the instances as they started, each
 // followed by its own subagents. A number selects that fx instance.
+// Opens the agent list and selects `name`, an instance's or a subagent's row.
+// A subagent's row appears once its parent has started it, which can be a
+// moment after the parent's turn shows it did.
+async function showNamedAgent(session: TmuxSession, name: string) {
+  const deadline = Date.now() + 30_000;
+  await session.sendKeys("C-x");
+  await session.waitForText(LIST_HINT, 10_000);
+  // The list redraws as agents come, so its pane is the signal that a row a
+  // parent started a moment ago is drawn.
+  await session.waitForPane(
+    (value) => agentRows(value).some((row) => row.name === name),
+    Math.max(1, deadline - Date.now()),
+  );
+  const pane = await session.capturePaneEscapes();
+  const rows = agentRows(pane);
+  const from = rows.findIndex((row) => row.selected);
+  const to = rows.findIndex((row) => row.name === name);
+  if (from < 0 || to < 0) throw new Error(`no ${name} row in the agent list:\n${pane}`);
+  for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
+  await session.sendKeys("Enter");
+  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+}
+
+// Opens the agent list and selects the row `name` that follows `anchor`, for a
+// host whose instances each have a subagent of the same name.
+async function showAgentAfter(session: TmuxSession, anchor: string, name: string) {
+  const rowAfter = (rows: Array<{ name: string }>) => {
+    const under = rows.findIndex((row) => row.name === anchor);
+    return under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
+  };
+  await session.sendKeys("C-x");
+  await session.waitForText(LIST_HINT, 10_000);
+  // As in showNamedAgent, the row of a subagent the parent started a moment
+  // ago is drawn when the list redraws.
+  await waitShows(session, `${name}'s row after ${anchor}`, (pane) => rowAfter(agentRows(pane)) >= 0);
+  const rows = agentRows(await session.capturePaneEscapes());
+  const from = rows.findIndex((row) => row.selected);
+  const to = rowAfter(rows);
+  if (to < 0) throw new Error(`no ${name} row after ${anchor}`);
+  for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
+  await session.sendKeys("Enter");
+  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+}
+
+// The parent's row for its message to subagent `name` once the message is
+// sent: "Started alpha" when it made the subagent, "Messaged alpha" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
+// The person types the task on the subagent's own screen, so its turn is theirs
+// and its approval is answered there. The parent on screen starts `agent` a
+// moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
+async function typeChildTask(session: TmuxSession, agent: string, ready: string, task: string) {
+  await waitShows(session, `the parent's message to ${agent}`, (pane) => sentRow(agent).test(pane));
+  await showNamedAgent(session, agent);
+  await session.waitForPane((pane) => pane.includes(ready), 30_000);
+  await session.sendText(task);
+}
+
 async function switchAgent(session: TmuxSession, target: "next" | "previous" | number) {
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
@@ -155,7 +219,7 @@ async function withHost(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: home,
@@ -179,6 +243,7 @@ async function withHost(
     options.requests?.push(...gateway.requests);
     return gateway.requests.map((request) => request.body);
   } finally {
+    releaseOpenHolds();
     gateway.stop();
     try {
       if (session) await session.kill();
@@ -296,7 +361,7 @@ async function saveGroup(home: string, workspace: string): Promise<string[]> {
         await session.waitForComposer(15_000);
       }
       await session.sendText(`HOST_${letter} first run`);
-      await session.waitForPane((pane) => pane.includes(`HOST_ANSWER_${letter}`) && turnSettled(pane), 30_000);
+      await session.waitForReplyAndTurnEnd(`HOST_ANSWER_${letter}`, 30_000);
     }
     await quitWith(session, "/exit");
   });
@@ -408,10 +473,24 @@ interface Gate {
   promise: Promise<void>;
   release: () => void;
 }
+// The releases of every held reply not yet released. `withHost` releases them
+// when its run ends, so a test that fails before its own `release` leaves no
+// fake gateway handler parked. The tests in this file run one at a time.
+const openHolds = new Set<() => void>();
+
 function held(): Gate {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 // What the model does when main works in the turn that started a subagent,
@@ -434,7 +513,11 @@ function held(): Gate {
 // - TYPED: main starts giver, task 1, and waits for `gates.later`, then ends
 //   its turn. The test types the next prompt, which names the work, while that
 //   turn runs, so fx takes it into the turn.
-function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child?: Gate; childTask?: string }) {
+function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child?: Gate; childTask?: string; boss?: Gate; typed?: boolean }) {
+  // A typed harness answers the ready token, so its fake must be typed too.
+  if (gates.typed && (base as { typed_child?: boolean }).typed_child !== true) {
+    throw new Error("sameTurn: typed needs grantRuns(…, true)");
+  }
   const give = (agent: string, profile: string, message: string, id: string) =>
     ({ type: "tool-call", toolCallId: id, toolName: "subagent", input: { request: { action: "message", agent, profile, message } } });
   const steps = (...calls: object[]) => fakeGatewaySse([...calls, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]);
@@ -456,16 +539,22 @@ function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child
   };
   return async (body: string): Promise<Response> => {
     const joined = userTexts(body).join("\n");
+    const latest = userTexts(body).at(-1) ?? "";
     const task = joined.match(/GRANT_TASK_(\d+) /)?.[1];
     if (task) {
       if (gates.child && task === gates.childTask && resultsSince(body, /GRANT_TASK_\d+ /) === 0) await gates.child.promise;
       return base(body);
     }
-    const boss = joined.match(/GRANT_BOSS_(\d+) RUN\[(.*?)\]/);
+    const boss = latest.match(/GRANT_BOSS_(\d+) RUN\[(.*?)\]/);
     if (boss) {
       const [, turn, what] = boss as unknown as [string, string, string];
       const done = resultsSince(body, /GRANT_BOSS_\d+ /);
-      if (done === 0) return shellRun(`boss_${turn}`, what);
+      if (done === 0) {
+        // Hold the lead's first request until the person is back on main, so
+        // its prompt is lent there and no prompt takes their keys.
+        await gates.boss?.promise;
+        return shellRun(`boss_${turn}`, what);
+      }
       if (done === 1) return steps(give("inner", "runner", `GRANT_TASK_${turn} RUN[${what}]`, `inner_${turn}`));
       return text(`boss_done_${turn}`, `GRANT_BOSS_DONE_${turn}`);
     }
@@ -489,24 +578,33 @@ function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child
         }
         return text(`done_${turn}`, `GRANT_DONE_${turn}`);
       case "LATER":
-        if (results === 0) return steps(give(name!, "runner", `GRANT_TASK_${turn} ${taskKind}[${what}]`, `start_${turn}`));
+        if (results === 0) return steps(give(name!, "runner", gates.typed ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} ${taskKind}[${what}]`, `start_${turn}`));
         if (results === 1) await gates.later!.promise;
         return work(turn, kind!, what!, results - 1, typed.text.match(/THEN\[(.*?)\]/)?.[1]);
       case "BEFORE":
-        if (results === 0) return steps(give(name!, "runner", `GRANT_TASK_2 ${taskKind}[${what}]`, `start_${turn}`));
+        if (results === 0) return steps(give(name!, "runner", gates.typed ? `GRANT_READY_${turn}` : `GRANT_TASK_2 ${taskKind}[${what}]`, `start_${turn}`));
         return work(turn, kind!, what!, results - 1);
       case "PAIR":
-        if (results === 0) return steps(give("alpha", "runner", `GRANT_TASK_1 RUN[${what}]`, `alpha_${turn}`), give("beta", "runner", `GRANT_TASK_2 RUN[${what}]`, `beta_${turn}`));
+        if (results === 0) return steps(give("alpha", "runner", gates.typed ? `GRANT_READY_1` : `GRANT_TASK_1 RUN[${what}]`, `alpha_${turn}`), give("beta", "runner", `GRANT_TASK_2 RUN[${what}]`, `beta_${turn}`));
         return text(`done_${turn}`, `GRANT_DONE_${turn}`);
       case "BOSS":
-        if (results === 0) return steps(give(name!, "lead", `GRANT_BOSS_${turn} RUN[${what}]`, `start_${turn}`));
+        if (results === 0) return steps(give(name!, "lead", gates.typed ? `GRANT_READY_${turn}` : `GRANT_BOSS_${turn} RUN[${what}]`, `start_${turn}`));
         return text(`sent_${turn}`, `GRANT_SENT_${turn}`);
       default:
-        if (results === 0) return steps(give("giver", "runner", `GRANT_TASK_1 RUN[${what}]`, `giver_${turn}`));
+        if (results === 0) return steps(give("giver", "runner", gates.typed ? `GRANT_READY_${turn}` : `GRANT_TASK_1 RUN[${what}]`, `giver_${turn}`));
         if (results === 1) await gates.later!.promise;
         return text(`sent_${turn}`, `GRANT_SENT_${turn}`);
     }
   };
+}
+
+// Waits until `done` holds, and fails after `ms` naming `what`.
+async function until(what: string, done: () => boolean, ms = 30_000) {
+  const deadline = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(50);
+  }
 }
 
 // Whether the trace log at `path` holds `text` yet.
@@ -536,6 +634,58 @@ function mcpCallCommand(n: number, wait: boolean): string {
   const hold = wait ? "until [ -f go ]; do sleep 0.1; done; " : "";
   return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
 }
+
+// One `fx mcp call` of the fixture's tool that records how it ended in
+// `mcp-exit-<n>.txt`, after it waits for the file `go<n>` when `wait` names it.
+// It holds no bracket, so a task's `[...]` never cuts it.
+function mcpCallStep(n: number, wait?: string): string {
+  const hold = wait ? `until test -f ${wait}; do sleep 0.1; done; ` : "";
+  return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
+}
+
+// The model for a subagent of main's whose command calls the fixture's MCP
+// tool with `fx mcp call`. The person types SUBCALL_1, and main starts alpha
+// with the `caller` profile and the task SUBCALL_TASK_1. Alpha runs `command`
+// with a short yield, so its run call returns while the command goes on, and
+// its next request waits for `hold`, so its run stays in flight until the test
+// releases it. `seen` records what happened: alpha's last request answered, and
+// main's turn that alpha's report started.
+function subagentCalls(command: string, hold: Gate, seen: { childDone: boolean; reported: boolean }) {
+  return async (body: string): Promise<Response> => {
+    const texts = userTexts(body);
+    // Alpha's conversation starts with main's message; main's report from
+    // alpha may quote the task, so only the first message tells them apart.
+    if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
+      if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
+        return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command } });
+      }
+      await hold.promise;
+      seen.childDone = true;
+      return text("child_done_1", "SUBCALL_CHILD_DONE_1");
+    }
+    if (resultsSince(body, /SUBCALL_1 /) === 0) {
+      return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run the command" } });
+    }
+    if (texts.some((value) => value.includes("SUBCALL_CHILD_DONE_1"))) seen.reported = true;
+    return text("sent_1", "SUBCALL_SENT_1");
+  };
+}
+
+// Registers the fixture MCP server, and a subagent profile whose commands call
+// it with `fx mcp call`.
+function useMcpCallFixture(home: string) {
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
+    mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
+  }));
+  writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"], permission_mode: "auto" });
+}
+
+const MCP_PROMPT = "Allow this MCP tool call?";
+const exitOf = (workspace: string, n: number) => {
+  const path = join(workspace, `mcp-exit-${n}.txt`);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+};
 
 // Which prompt of main's an open approval is: the MCP tool's, or the one of
 // the command whose file `mcp-exit-<n>.txt` it names.
@@ -603,12 +753,21 @@ async function resetSessionGrants(session: TmuxSession): Promise<{ before: strin
 // and `SUB[name]` makes main start that subagent with the task GRANT_TASK_<n>
 // instead of doing it itself. `finished` is filled with each subagent turn's
 // number when its report is sent.
-function grantRuns(finished: Set<string>) {
+function grantRuns(finished: Set<string>, typed_child = false) {
   const shell = shellRun;
-  return (body: string): Response => {
+  const run = (body: string): Response => {
     const results = resultsSince(body, /GRANT_TASK_\d+ /);
     const texts = userTexts(body);
-    const task = texts.join("\n").match(/GRANT_TASK_(\d+) (RUN|FILE|MCP)\[(.*?)\]/);
+    // A typed child's first turn only makes it ready: the person then types the
+    // task on that subagent's own screen, so its approval stays with them.
+    // Each turn is answered by the text the person just sent, so a child with
+    // several typed tasks answers the newest one.
+    const latest = texts.at(-1) ?? "";
+    if (typed_child && /GRANT_READY_\d+/.test(latest)) {
+      const ready = latest.match(/GRANT_READY_(\d+)/);
+      if (ready) return text(`child_ready_${ready[1]}`, `GRANT_CHILD_READY_${ready[1]}`);
+    }
+    const task = latest.match(/GRANT_TASK_(\d+) (RUN|FILE|MCP)\[(.*?)\]/);
     if (task) {
       const [, turn, kind, what] = task as unknown as [string, string, string, string];
       if (kind === "MCP") {
@@ -622,11 +781,11 @@ function grantRuns(finished: Set<string>) {
       return text(`sub_done_${turn}`, `GRANT_CHILD_DONE_${turn}`);
     }
     // A lead starts its own subagent once, and its turn ends there.
-    const nest = texts.join("\n").match(/GRANT_NEST_(\d+) RUN\[(.*?)\]/);
+    const nest = latest.match(/GRANT_NEST_(\d+) RUN\[(.*?)\]/);
     if (nest) {
       const [, turn, what] = nest as unknown as [string, string, string];
       if (body.includes(`nest_${turn}`)) return text(`nest_done_${turn}`, `GRANT_NEST_SENT_${turn}`);
-      return call(`nest_${turn}`, "subagent", { request: { action: "message", agent: "inner", profile: "runner", message: `GRANT_TASK_${turn} RUN[${what}]` } });
+      return call(`nest_${turn}`, "subagent", { request: { action: "message", agent: "inner", profile: "runner", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} RUN[${what}]` } });
     }
     const typed = typedTurn(body);
     if (!typed) return text("ack", "GRANT_ACK");
@@ -638,15 +797,15 @@ function grantRuns(finished: Set<string>) {
     const [kind, what] = [work?.[1] ?? "RUN", work?.[2] ?? "true"];
     if (lead) {
       if (typed.results >= 1) return text(`sent_${turn}`, `GRANT_SENT_${turn}`);
-      return call(`start_${turn}`, "subagent", { request: { action: "message", agent: lead, profile: "lead", message: `GRANT_NEST_${turn} RUN[${what}]` } });
+      return call(`start_${turn}`, "subagent", { request: { action: "message", agent: lead, profile: "lead", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_NEST_${turn} RUN[${what}]` } });
     }
     if (again) {
       if (typed.results >= 1) return text(`sent_${turn}`, `GRANT_SENT_${turn}`);
-      return call(`start_${turn}`, "subagent", { request: { action: "message", agent: again, message: `GRANT_TASK_${turn} ${kind}[${what}]` } });
+      return call(`start_${turn}`, "subagent", { request: { action: "message", agent: again, message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} ${kind}[${what}]` } });
     }
     if (sub) {
       if (typed.results >= 1) return text(`sent_${turn}`, `GRANT_SENT_${turn}`);
-      return call(`start_${turn}`, "subagent", { request: { action: "message", agent: sub, profile: "runner", message: `GRANT_TASK_${turn} ${kind}[${what}]` } });
+      return call(`start_${turn}`, "subagent", { request: { action: "message", agent: sub, profile: "runner", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} ${kind}[${what}]` } });
     }
     if (kind === "MCP") {
       if (typed.results === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
@@ -657,6 +816,8 @@ function grantRuns(finished: Set<string>) {
     if (kind === "RUN") return shell(`run_${turn}`, what);
     return call(`write_${turn}`, "write_file", { path: `${what}.txt`, content: "GRANT\n" });
   };
+  run.typed_child = typed_child;
+  return run;
 }
 
 // Waits until `done()` holds, and fails with `what` when it does not.
@@ -681,6 +842,99 @@ async function waitShows(session: TmuxSession, what: string, test: (pane: string
 }
 
 const countLines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).length : 0);
+
+async function reloadShell(session: TmuxSession) {
+  await session.waitForComposer(15_000);
+  await session.sendText("/shell reload");
+  await waitShows(session, "the reload notice", (pane) => pane.includes("Remembered command approvals were reset"), 15_000);
+}
+
+describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () => {
+  test(
+    "a shell refresh retires the grant for every instance: another instance's later grant does not revive the first's",
+    async () => {
+      await withHost(runThenAnswer, { instances: 2, env: { FX_PERMISSION_MODE: "ask" } }, async ({ workspace, session }) => {
+        const marker = join(workspace, "m1");
+        expect(await runTurn(session, 1, "touch m1")).toBe("asked");
+        await approve(session, 1, "2");
+        expect(existsSync(marker)).toBe(true);
+        rmSync(marker);
+        // Before a refresh the session grant still matches.
+        expect(await runTurn(session, 2, "touch m1")).toBe("done");
+        expect(existsSync(marker)).toBe(true);
+        rmSync(marker);
+        await reloadShell(session);
+        await switchAgent(session, "next");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        expect(await runTurn(session, 3, "touch m1")).toBe("asked");
+        await approve(session, 3, "2");
+        expect(existsSync(marker)).toBe(true);
+        rmSync(marker);
+        await switchAgent(session, "previous");
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+        expect(await runTurn(session, 4, "touch m1")).toBe("asked");
+        expect(existsSync(marker)).toBe(false);
+        await approve(session, 4, "1");
+        expect(existsSync(marker)).toBe(true);
+      });
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
+  test(
+    "only the first instance offers the monitor tool, since the loop runs only its monitors",
+    async () => {
+      const bodies = await withHost(echoMarker, { instances: 2, settings: { experimental: { monitor: true } } }, async ({ session }) => {
+        await promptMarker(session, "MONITOR_FIRST");
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await promptMarker(session, "MONITOR_SECOND");
+      });
+      // Title requests carry the marker too, but no tools.
+      const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
+      expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the first instance removes its monitor record, so a later resume reports no restart",
+    async () => {
+      // The model starts one long monitor, then answers once the start is back.
+      const startThenAnswer = (body: string): Response =>
+        answered(body)
+          ? text("monitor_started", "MONITOR_CLOSE_STARTED")
+          : call("start_monitor", "monitor", { action: "start", command: "sleep 600", label: "sleeper" });
+      await withHost(startThenAnswer, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ home, session }) => {
+        await session.sendText("MONITOR_CLOSE start it");
+        await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
+        const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
+        expect(id).not.toBeNull();
+        const record = join(home, ".fx", "monitors", `${id}.json`);
+        const deadline = Date.now() + 15_000;
+        while (!existsSync(record)) {
+          if (Date.now() > deadline) throw new Error(`no monitor record at ${record}`);
+          await Bun.sleep(50);
+        }
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+        await session.waitForComposer(15_000);
+        expect(existsSync(record)).toBe(false);
+        expect(existsSync(join(home, ".fx", "monitors", id!))).toBe(false);
+      });
+    },
+    120_000,
+  );
+});
 
 describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
@@ -738,7 +992,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(shownAnswers(launched)).toEqual([]);
         await session.waitForComposer(15_000);
         await session.sendText("HOST_D launched");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_D") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_D", 30_000);
 
         // Closing it leaves the others running; the row above it, fx 2,
         // comes on screen, not the first.
@@ -758,6 +1012,68 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(refused).not.toContain("ProfileNotFound");
         expect(refused).toContain("fx 2/2");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/close on an instance whose prompt waits behind its running turn says the queued prompt was not sent",
+    async () => {
+      // The launched instance's turn runs a command that waits until the test ends, so the next prompt waits
+      // behind the turn in its worker, as a prompt sent while a tool runs does.
+      const respond = (body: string) => {
+        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        return answerByLetter(body);
+      };
+      await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B held");
+        await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+        session.sendLiteralImmediate("HOST_C behind the turn");
+        session.sendKeysImmediate(["Enter"]);
+        await session.waitForPane(
+          (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+          15_000,
+        );
+
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+        const scrollback = await session.captureFullScrollback();
+        expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+        // A closed instance's prompts are not promised back.
+        expect(scrollback).not.toContain("comes back when you reopen");
+        expect(scrollback).not.toContain("had not started");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
+    async () => {
+      const order = ["openai", "anthropic"];
+      let exit: { dead: boolean; status: number | null } = { dead: false, status: null };
+      const bodies = await withHost(answerByLetter, { settings: { provider_order: order }, remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B launched");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+        // The close frees the launched instance's worker, with its list.
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_C after the close");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_C", 30_000);
+        await quitWith(session, "/quit");
+        exit = session.paneStatus();
+      });
+      expect(exit).toEqual({ dead: true, status: 0 });
+      expect(bodies.map(letterOf)).toEqual(["B", "C"]);
+      for (const body of bodies) expect(JSON.parse(body).providerOptions?.gateway?.order).toEqual(order);
     },
     TIMEOUT,
   );
@@ -796,10 +1112,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           for (let attempt = 0; attempt < 100; attempt += 1) {
             const ids = existsSync(sessions) ? readdirSync(sessions).filter((name) => existsSync(join(sessions, name, "log.jsonl"))) : [];
             if (ids.length === 1) {
-              const records = readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8")
-                .split("\n")
-                .filter(Boolean)
-                .map((line) => JSON.parse(line))
+              const records = parseCompleteJsonlLines<{ kind?: string; type?: string; data: unknown }>(
+                readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8"),
+              )
                 .filter((line) => line.kind === "item" && line.type === "workspace_capture")
                 .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
               if (records.length === 2) return records;
@@ -854,7 +1169,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       await withHost(answerByLetter, { instances: 2 }, async ({ session }) => {
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await session.sendText("HOST_A first");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
 
         // Down shows fx 2, which has no conversation yet.
         await session.sendKeys("C-x");
@@ -889,7 +1204,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       await withHost(answerByLetter, { instances: 2 }, async ({ session }) => {
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await session.sendText("HOST_A first");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
 
         // The list opens on the first instance, the one on screen.
         await session.sendKeys("C-x");
@@ -923,7 +1238,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("HOST_B before new");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
 
         // A session command runs on any instance, as on the first.
         await session.sendText("/new");
@@ -947,14 +1262,13 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "an instance keeps working while another one is on screen",
     async () => {
-      let releaseSlow: () => void = () => {};
-      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      const slowGate = held();
       const order: string[] = [];
       await withHost(async (body) => {
         const letter = letterOf(body);
         order.push(`request ${letter}`);
         if (letter === "A") {
-          await slowGate;
+          await slowGate.promise;
           order.push("answer A");
         }
         return answerByLetter(body);
@@ -967,7 +1281,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.sendText("HOST_B fast");
         await session.waitForText("HOST_ANSWER_B", 30_000);
         order.push("B shown");
-        releaseSlow();
+        slowGate.release();
         await switchAgent(session, "previous");
         const first = await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A"), 30_000);
         expect(shownAnswers(first)).toEqual(["HOST_ANSWER_A"]);
@@ -1041,25 +1355,29 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "a subagent's always approval of a command is kept: it is not asked again, nor is its sibling or main",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set()), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "grant.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 SUB[alpha] RUN[${command}]`);
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         // Its second run comes at once after the first and is not asked.
         await waitUntil("the subagent's two runs", () => countLines(log) === 2, 30_000, session, () => `workspace: ${readdirSync(workspace).join(" ")}; log: ${existsSync(log) ? readFileSync(log, "utf8") : "none"}`);
 
         // A sibling runs the same command with no prompt.
+        await showNamedAgent(session, "main");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_2 SUB[beta] RUN[${command}]`);
+        await typeChildTask(session, "beta", "GRANT_CHILD_READY_2", `GRANT_TASK_2 RUN[${command}]`);
+        await showNamedAgent(session, "main");
         await waitUntil("the sibling's two runs", () => countLines(log) === 4, 30_000, session);
 
         // So does main, which is in ask mode itself.
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_3 RUN[${command}]`);
-        await session.waitForPane((pane) => pane.includes("GRANT_DONE_3") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("GRANT_DONE_3", 30_000);
         expect(countLines(log)).toBe(5);
 
         // The grant shows in the session's permissions.
@@ -1074,10 +1392,11 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "a subagent's always approval of a file change is kept: it is not asked again, nor is its sibling or main",
     async () => {
-      await withHost(grantRuns(new Set()), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Writes files", tools: ["write_file"], permission_mode: "ask" });
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 SUB[alpha] FILE[grant-a]");
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", "GRANT_TASK_1 FILE[grant-a]");
         await waitShows(session, "alpha's file prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes("Apply this change?"));
         await session.sendKeys("2");
         // Its second write comes at once after the first and is not asked.
@@ -1085,12 +1404,15 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(existsSync(join(workspace, "grant-a-0.txt"))).toBe(true);
 
         await session.waitForComposer(15_000);
+        await showNamedAgent(session, "main");
         await session.sendText("GRANT_2 SUB[beta] FILE[grant-b]");
+        await typeChildTask(session, "beta", "GRANT_CHILD_READY_2", "GRANT_TASK_2 FILE[grant-b]");
         await waitUntil("the sibling's two writes", () => existsSync(join(workspace, "grant-b-1.txt")), 30_000, session);
 
         await session.waitForComposer(15_000);
+        await showNamedAgent(session, "main");
         await session.sendText("GRANT_3 FILE[grant-main]");
-        await session.waitForPane((pane) => pane.includes("GRANT_DONE_3") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("GRANT_DONE_3", 30_000);
         expect(existsSync(join(workspace, "grant-main.txt"))).toBe(true);
 
         await session.sendText("/permissions");
@@ -1106,23 +1428,27 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
       const finished = new Set<string>();
-      await withHost(grantRuns(finished), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
+      await withHost(grantRuns(finished, true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
         writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
           mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
         }));
         writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 SUB[alpha] MCP[]");
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", "GRANT_TASK_1 MCP[]");
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         // Its second call comes at once after the first and is not asked.
         await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
 
         await session.waitForComposer(15_000);
+        await showNamedAgent(session, "main");
         await session.sendText("GRANT_2 SUB[beta] MCP[]");
+        await typeChildTask(session, "beta", "GRANT_CHILD_READY_2", "GRANT_TASK_2 MCP[]");
         await waitUntil("the sibling's two calls", () => finished.has("2"), 45_000, session);
 
         await session.waitForComposer(15_000);
+        await showNamedAgent(session, "main");
         await session.sendText("GRANT_3 MCP[]");
         await session.waitForText("GRANT_DONE_3", 45_000);
       });
@@ -1134,26 +1460,36 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "a nested subagent's always approval is kept: its parent subagent and main are not asked again",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set()), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         // `boss` may start subagents; `inner` runs the command.
         writeProfile(home, "lead", { description: "Starts a subagent and runs a command", tools: ["shell", "subagent"], permission_mode: "ask" });
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "grant.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LEAD[boss] RUN[${command}]`);
+        // Boss's turn is the person's, so boss starts inner from it; inner's
+        // turn is the person's too, so its approval is answered on its screen.
+        await typeChildTask(session, "boss", "GRANT_CHILD_READY_1", `GRANT_NEST_1 RUN[${command}]`);
+        // Inner exists once boss's turn has started it.
+        await session.waitForPane((pane) => pane.includes("GRANT_NEST_SENT_1"), 30_000);
+        await typeChildTask(session, "inner", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
         await waitShows(session, "inner's command prompt", (pane) => pane.includes("Subagent inner needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the nested subagent's two runs", () => countLines(log) === 2, 30_000, session, () => `workspace: ${readdirSync(workspace).join(" ")}`);
 
         // The subagent that started it runs the same command with no prompt.
         await session.waitForComposer(15_000);
+        await showNamedAgent(session, "main");
+        await session.waitForComposer(15_000);
         await session.sendText(`GRANT_2 AGAIN[boss] RUN[${command}]`);
+        await typeChildTask(session, "boss", "GRANT_CHILD_READY_2", `GRANT_TASK_2 RUN[${command}]`);
+        await showNamedAgent(session, "main");
         await waitUntil("the parent subagent's two runs", () => countLines(log) === 4, 30_000, session);
 
         // So does main, which is in ask mode itself.
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_3 RUN[${command}]`);
-        await session.waitForPane((pane) => pane.includes("GRANT_DONE_3") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("GRANT_DONE_3", 30_000);
         expect(countLines(log)).toBe(5);
 
         await session.sendText("/permissions");
@@ -1168,11 +1504,12 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "a subagent's always approval stays in its instance: another instance's subagent still asks",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set()), { instances: 2, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      await withHost(grantRuns(new Set(), true), { instances: 2, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "grant.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 SUB[alpha] RUN[${command}]`);
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the first instance's subagent's two runs", () => countLines(log) === 2, 30_000, session);
@@ -1182,6 +1519,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_2 SUB[alpha] RUN[${command}]`);
+        await showAgentAfter(session, "fx 2", "alpha");
+        await session.waitForPane((pane) => pane.includes("GRANT_CHILD_READY_2"), 30_000);
+        await session.sendText(`GRANT_TASK_2 RUN[${command}]`);
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         expect(countLines(log)).toBe(2);
         await session.sendKeys("1");
@@ -1199,12 +1539,13 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "a subagent's one-time approval is not kept: its next run, and main's, ask again",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set()), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "grant.log");
         const asking = (pane: string, who: string) => pane.includes(who) && pane.includes(COMMAND_APPROVAL_PROMPT);
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 SUB[alpha] RUN[${command}]`);
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
         await waitShows(session, "alpha's command prompt", (pane) => asking(pane, "Subagent alpha needs permission"));
         await session.sendKeys("1");
         // Its second run asks again once the first has run.
@@ -1215,10 +1556,11 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
 
         // Main asks too.
         await session.waitForComposer(15_000);
+        await showNamedAgent(session, "main");
         await session.sendText(`GRANT_2 RUN[${command}]`);
         await waitShows(session, "main's command prompt", (pane) => asking(pane, "") && !pane.includes("Subagent"));
         await session.sendKeys("1");
-        await session.waitForPane((pane) => pane.includes("GRANT_DONE_2") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("GRANT_DONE_2", 30_000);
 
         await session.sendText("/permissions");
         await waitShows(session, "no session grants", (pane) => /^ {2}Session grants {2,}none/m.test(pane), 15_000);
@@ -1232,11 +1574,17 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       const command = "echo RAN >> same.log";
       const gates = { later: held() };
-      await withHost(sameTurn(grantRuns(new Set()), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      const child = held();
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${command}]`);
+        // The child's turn is the person's; its first request waits until they
+        // are back on main, so the prompt is lent there during main's turn.
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
+        await showNamedAgent(session, "main");
+        child.release();
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the subagent's two runs", () => countLines(log) === 2, 30_000, session);
@@ -1253,11 +1601,17 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       const granted = "echo RAN >> same.log";
       const other = "echo OTHER >> other.log";
       const gates = { later: held() };
-      await withHost(sameTurn(grantRuns(new Set()), gates), { env: { FX_PERMISSION_MODE: "auto" } }, async ({ home, workspace, session, classifierRequests }) => {
+      const child = held();
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "auto" } }, async ({ home, workspace, session, classifierRequests }) => {
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${granted}] THEN[${other}]`);
+        // The child's turn is the person's; the visit happens before the
+        // subject event, and its request waits until the person is back.
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${granted}]`);
+        await showNamedAgent(session, "main");
+        child.release();
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the subagent's two runs", () => countLines(log) === 2, 30_000, session);
@@ -1281,11 +1635,17 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       const command = "echo RAN >> same.log";
       const gates = { later: held() };
-      await withHost(sameTurn(grantRuns(new Set()), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      const child = held();
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
-        await session.sendText(`GRANT_1 LATER[alpha] RUN[${command}]`);
+        await session.sendText(`GRANT_1 LATER[alpha] RUN[${command}]`)
+        // The child's turn is the person's; its first request waits until
+        // they are back on main, so the prompt is lent there.
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
+        await showNamedAgent(session, "main");
+        child.release();;
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the subagent's two runs", () => countLines(log) === 2, 30_000, session);
@@ -1334,10 +1694,16 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "a subagent's always approval of a file change reaches main's running turn: main writes later in that turn with no prompt",
     async () => {
       const gates = { later: held() };
-      await withHost(sameTurn(grantRuns(new Set()), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      const child = held();
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Writes files", tools: ["write_file"], permission_mode: "ask" });
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] FILE[same-a]");
+        // The child's turn is the person's; its first request waits until
+        // they are back on main, so the prompt is lent there.
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 FILE[same-a]`);
+        await showNamedAgent(session, "main");
+        child.release();
         await waitShows(session, "alpha's file prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes("Apply this change?"));
         await session.sendKeys("2");
         await waitUntil("the subagent's two writes", () => existsSync(join(workspace, "same-a-1.txt")), 30_000, session);
@@ -1354,13 +1720,19 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
       const finished = new Set<string>();
       const gates = { later: held() };
-      await withHost(sameTurn(grantRuns(finished), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
+      const child = held();
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
         writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
           mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
         }));
         writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCP[]");
+        // The child's turn is the person's; its first request waits until
+        // they are back on main, so the prompt is lent there.
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
+        await showNamedAgent(session, "main");
+        child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
@@ -1375,12 +1747,16 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       const finished = new Set<string>();
       const gates = { later: held() };
-      await withHost(sameTurn(grantRuns(finished), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      const child = held();
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         useMcpFixture(home);
         // Main's commands do not wait: the call is made as soon as they start.
         writeFileSync(join(workspace, "go"), "");
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
+        await showNamedAgent(session, "main");
+        child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
@@ -1398,14 +1774,18 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
-    "a subagent's always approval given while main's command runs does not reach that command's fx mcp call, which asks, and main's next command's call does not",
+    "a subagent's always approval given while main's command runs reaches that command's later fx mcp call, which runs with no prompt, and main's next command's call too",
     async () => {
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         useMcpFixture(home);
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 BEFORE[alpha] MCPCALL[]");
+        // The child's turn is the person's; its first request waits until
+        // they are back on main, so the prompt is lent there.
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_2 MCP[]`);
+        await showNamedAgent(session, "main");
         // Main's first command asks for itself, then runs and waits for `go`.
         await allowOnce(session, await waitShows(session, "main's command prompt", (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) && !pane.includes("Subagent"), 45_000));
         // The subagent's approval comes while that command runs.
@@ -1416,10 +1796,11 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
         expect(existsSync(join(workspace, "mcp-exit-1.txt"))).toBe(false);
         writeFileSync(join(workspace, "go"), "");
-        // The command began before the approval, so its own call asks.
-        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the approval runs its call with no prompt.
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        // Main's next command starts after the approval, so its call does not.
+        expect(await session.capturePane()).not.toContain("Allow this MCP tool call?");
+        // Main's next command's call does not ask either.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 0 });
         for (const n of [1, 2]) expect(readFileSync(join(workspace, `mcp-exit-${n}.txt`), "utf8").trim()).toBe("exit=0");
       });
@@ -1428,14 +1809,18 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
-    "/permissions reset while main's command runs does not reach that command's fx mcp call, and main's next command's call asks",
+    "/permissions reset while main's command runs reaches that command's later fx mcp call, which asks, and main's next command's call asks too",
     async () => {
       const finished = new Set<string>();
       const gates = { later: held() };
-      await withHost(sameTurn(grantRuns(finished), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      const child = held();
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         useMcpFixture(home);
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
+        await showNamedAgent(session, "main");
+        child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
@@ -1447,12 +1832,86 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(grants.before).toMatch(/Session grants +1$/);
         expect(grants.after).toMatch(/Session grants +none$/);
         writeFileSync(join(workspace, "go"), "");
-        // The command read the approvals when it started, so its call does not ask.
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the reset asks for its call.
+        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
         expect(readFileSync(join(workspace, "mcp-exit-1.txt"), "utf8").trim()).toBe("exit=0");
-        // The next command starts after the reset, so its call asks.
+        // The next command's call asks too.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call asks the person on main's screen in a run main started and after it ends, and Allow for this session lets its next call run with no prompt",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-call-${process.pid}-${Date.now()}.log`);
+      const reportedBlocked = () => existsSync(trace) && /subagent report agent=\S+ activity=blocked/.test(readFileSync(trace, "utf8"));
+      // In auto the reviewer clears the command, and the rule makes each call
+      // of the tool need a person.
+      try {
+        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status" } }, async ({ home, workspace, session }) => {
+          useMcpCallFixture(home);
+          await session.waitForComposer(15_000);
+          await session.sendText("SUBCALL_1 start alpha");
+          await waitShows(session, "main's message to alpha", (pane) => sentRow("alpha").test(pane));
+          // Alpha's run is in flight: its next request waits for `hold`. Its
+          // command's first call asks the person, on main's screen, and never
+          // main's model.
+          writeFileSync(join(workspace, "go1"), "");
+          await waitShows(session, "alpha's call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          expect(seen.childDone).toBe(false);
+          // The terminal hears that alpha waits on the person, though main's
+          // screen holds its prompt.
+          await waitUntil("alpha's blocked status report in its run", reportedBlocked, 10_000, session, () => (existsSync(trace) ? readFileSync(trace, "utf8") : "no trace"));
+          await session.sendKeys("1");
+          await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
+          expect(exitOf(workspace, 1)).toBe("exit=0");
+          // The run ends, and main hears alpha's report.
+          hold.release();
+          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
+          // The command's next call comes after the run ended: it asks the
+          // person on main's screen again, through alpha's own worker.
+          writeFileSync(join(workspace, "go2"), "");
+          await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          await session.sendKeys("2");
+          await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
+          expect(exitOf(workspace, 2)).toBe("exit=0");
+          // Allow for this session holds for the command's next call.
+          expect(exitOf(workspace, 3)).toBe("exit=0");
+          expect(approvalOpen(await session.capturePane())).toBe(false);
+        });
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent that shares main's sign-in reviews its command's fx mcp call with main's credential, and the call runs with no prompt",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      await withHost(subagentCalls(mcpCallStep(1), hold, seen), {}, async ({ home, workspace, session, classifierRequests }) => {
+        useMcpCallFixture(home);
+        await session.waitForComposer(15_000);
+        await session.sendText("SUBCALL_1 start alpha");
+        await waitUntil("the call", () => exitOf(workspace, 1) !== "", 45_000, session);
+        expect(exitOf(workspace, 1)).toBe("exit=0");
+        expect(approvalOpen(await session.capturePane())).toBe(false);
+        hold.release();
+        // The call's own review, apart from the review of the command that
+        // makes it, went out with main's key.
+        const reviews = classifierRequests.filter((request) => request.body.includes("mcp_fixture_echo") && !/target_tool_call_id: [\\"]+child_call_1/.test(request.body));
+        expect(reviews.length).toBeGreaterThanOrEqual(1);
+        for (const review of reviews) expect(review.headers.get("authorization")).toBe("Bearer fake-host-key");
       });
     },
     TIMEOUT,
@@ -1489,12 +1948,15 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       const command = "echo RAN >> same.log";
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         // Alpha asks first; beta is running, with its first request held.
         await session.sendText(`GRANT_1 PAIR RUN[${command}]`);
+        // Beta is main-started and stays running across the grant, held at its
+        // first request; alpha's turn is the person's, answered on its screen.
+        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("alpha's two runs", () => finished.has("1"), 30_000, session);
@@ -1511,12 +1973,18 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "a lead subagent's always approval reaches the subagent it starts: inner is not asked",
     async () => {
       const command = "echo RAN >> same.log";
-      await withHost(sameTurn(grantRuns(new Set()), {}), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      const backOnMain = held();
+      await withHost(sameTurn(grantRuns(new Set(), true), { boss: backOnMain, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         writeProfile(home, "lead", { description: "Runs a command and starts a subagent", tools: ["shell", "subagent"], permission_mode: "ask" });
         writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 BOSS[boss] RUN[${command}]`);
+        // The lead's turn is the person's, typed on its own screen; its request
+        // then waits until the person is back on main.
+        await typeChildTask(session, "boss", "GRANT_CHILD_READY_1", `GRANT_BOSS_1 RUN[${command}]`);
+        await showNamedAgent(session, "main");
+        backOnMain.release();
         await waitShows(session, "boss's command prompt", (pane) => pane.includes("Subagent boss needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         // Boss runs it once, then inner runs it twice, with no prompt.
@@ -1532,12 +2000,18 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       const command = "echo RAN >> same.log";
       const trace = join(tmpdir(), `fx-same-turn-${process.pid}-${Date.now()}.log`);
       const gates = { later: held() };
+      const child = held();
       try {
-        await withHost(sameTurn(grantRuns(new Set()), gates), { env: { FX_PERMISSION_MODE: "ask", FX_TRACE_LOG: trace } }, async ({ home, workspace, session }) => {
+        await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask", FX_TRACE_LOG: trace } }, async ({ home, workspace, session }) => {
           writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
           const log = join(workspace, "same.log");
           await session.waitForComposer(15_000);
           await session.sendText(`GRANT_1 TYPED RUN[${command}]`);
+        // The child's turn is the person's; the visit happens before the
+        // subject event, and its request waits until the person is back.
+        await typeChildTask(session, "giver", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
+        await showNamedAgent(session, "main");
+        child.release();
           await waitShows(session, "giver's command prompt", (pane) => pane.includes("Subagent giver needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
           await session.sendKeys("2");
           await waitUntil("giver's two runs", () => countLines(log) === 2, 30_000, session);
@@ -1561,12 +2035,12 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       await withHost(answerByLetter, { instances: 3 }, async ({ home, session }) => {
         await session.waitForPane((pane) => pane.includes("fx 1/3"), 15_000);
         await session.sendText("HOST_A first");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/3"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("HOST_B second");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
 
         // Close the first: the second takes over as fx 1, as it was.
         await switchAgent(session, 1);
@@ -1734,7 +2208,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       try {
         await withHost(answerByLetter, { remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
           await session.sendText("HOST_A alone");
-          await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A") && turnSettled(pane), 30_000);
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           expect(hostRecords(home)).toEqual([]);
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -1811,6 +2285,43 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.waitForPane(() => hostRecords(home).some((ids) => ids.length === 2 && !ids.includes(a!)), 15_000);
         });
         expect(c).not.toBeNull();
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an in-app /resume after an Esc on the startup picker into a conversation that saves no session brings back one session",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-picker-esc-")));
+      const sessions = join(home, ".fx", "sessions");
+      const aside = join(home, ".fx", "sessions-aside");
+      try {
+        await saveGroup(home, workspace);
+        await withHost(answerByLetter, { args: "-r", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("Sessions 3"), 30_000);
+          // With the store unusable, the Esc leaves a conversation that
+          // saves no session.
+          renameSync(sessions, aside);
+          writeFileSync(sessions, "not a folder\n");
+          await session.sendKeys("Escape");
+          await session.waitForText("continuing non-durably", 15_000);
+          rmSync(sessions);
+          renameSync(aside, sessions);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => /Sessions \d+/.test(pane), 15_000);
+          await session.sendLiteralText("HOST_C");
+          await session.waitForPane((pane) => pane.includes("Sessions 1"), 15_000);
+          await session.sendKeys("Enter");
+          const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_C"), 30_000);
+          expect(pane).not.toMatch(/fx \d+\/\d+/);
+          await Bun.sleep(500);
+          expect(await session.capturePane()).not.toMatch(/fx \d+\/\d+/);
+        });
       } finally {
         cleanupIsolatedTestHome(home);
         rmSync(workspace, { recursive: true, force: true });
@@ -1914,7 +2425,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("CLOSE_USER start a slow helper");
-          await session.waitForPane((pane) => pane.includes("CLOSE_MAIN_FINAL") && turnSettled(pane), 45_000);
+          await session.waitForReplyAndTurnEnd("CLOSE_MAIN_FINAL", 45_000);
           await session.waitForPane(() => releases.length > 0 && hostRecords(home).some((ids) => ids.length === 2), 15_000);
           closedId = hostRecords(home).find((ids) => ids.length === 2)![1]!;
           // Closed while slowpoke still works.
@@ -1923,15 +2434,13 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           await session.sendText("/exit");
-          await session.waitForSessionEnd(15_000);
+          expect(await session.waitForSessionEnd(15_000)).toBe(true);
         });
         expect(reportTurns).toBe(0);
         // slowpoke's work ended cancelled, and owes the closed tree nothing.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", closedId, "log.jsonl"), "utf8");
-        const finishes = log.split("\n").filter((line) => line.includes("child_finished"));
-        expect(finishes.length).toBe(1);
-        expect(finishes[0]).toContain("cancelled");
-        expect(finishes[0]).not.toMatch(/report\\?"\s*:\s*true/);
+        const finishes = (endedLogLines(home, closedId) as any[]).filter((line) => line.kind === "child_finished");
+        expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
+        expect(JSON.stringify(finishes[0])).not.toMatch(/report\\?"\s*:\s*true/);
 
         // Reopening the closed session by hand brings back its turns and
         // runs no report turn.
@@ -1984,7 +2493,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("SWITCH_USER start a slow helper");
-          await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && turnSettled(pane), 45_000);
+          await session.waitForReplyAndTurnEnd("SWITCH_MAIN_FINAL", 45_000);
           await session.waitForPane(() => releases.length > 0 && hostRecords(home).some((ids) => ids.length === 2), 15_000);
           oldId = hostRecords(home).find((ids) => ids.length === 2)![1]!;
           // A new session in fx 2 while slowpoke still works.
@@ -1992,14 +2501,14 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.waitForText("stopped 1 running subagent task", 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("AFTER_NEW go on");
-          await session.waitForPane((pane) => pane.includes("AFTER_NEW_ANSWER") && turnSettled(pane), 30_000);
+          await session.waitForReplyAndTurnEnd("AFTER_NEW_ANSWER", 30_000);
           // fx 2 moved to its new session, and fx 1 kept its own.
           await session.waitForPane(() => hostRecords(home).some((ids) => ids.length === 2 && ids[1] !== oldId), 15_000);
           await session.sendText("/exit");
           await session.waitForSessionEnd(15_000);
         });
         // slowpoke's work ended cancelled, and slowpoke stays in the old session.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        const log = endedLogLines(home, oldId) as any[];
         const finishes = log.filter((line) => line.kind === "child_finished");
         expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
         expect(JSON.stringify(finishes[0].data ?? "")).not.toContain('\\"closed\\":true');
@@ -2039,7 +2548,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("KEEP_USER start a keeper");
-          await session.waitForPane((pane) => pane.includes("KEEP_MAIN_REPORTED") && turnSettled(pane), 45_000);
+          await session.waitForReplyAndTurnEnd("KEEP_MAIN_REPORTED", 45_000);
           await session.sendText("/exit");
           await session.waitForSessionEnd(15_000);
         });
@@ -2094,7 +2603,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("TREE_USER_PLAIN start a plain helper");
-        await session.waitForPane((pane) => pane.includes("TREE_PLAIN_FINAL") && turnSettled(pane), 45_000);
+        await session.waitForReplyAndTurnEnd("TREE_PLAIN_FINAL", 45_000);
         await session.waitForComposer(15_000);
         await session.sendText("TREE_USER_BUILDER start a builder");
         await session.waitForText("TREE_BUILDER_FINAL", 45_000);
@@ -2159,17 +2668,79 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "a launched instance's subagent asks that instance's agent, not the person or main",
+    async () => {
+      // Every request: the text the turn's agent was last given, and whether the
+      // body carries the note an instance's agent gets when its child asks.
+      const requests: Array<{ note: boolean; first: boolean; second: boolean }> = [];
+      await withHost((body) => {
+        const latest = userTexts(body).at(-1) ?? "";
+        requests.push({
+          note: body.includes("I wait for your approval to run"),
+          first: body.includes("RULE_A_FIRST"),
+          second: body.includes("RULE_A_USER"),
+        });
+        if (latest.includes("I wait for your approval to run")) {
+          return call("rule_a_approve", "subagent", { request: { action: "approve", agent: "writer" } });
+        }
+        if (latest.includes("RULE_A_USER")) {
+          if (answered(body)) return text("rule_a_done", "RULE_A_DONE");
+          return call("rule_a_sub", "subagent", { request: { action: "message", agent: "writer", profile: "writer", message: "RULE_A_WRITE" } });
+        }
+        if (latest.includes("RULE_A_WRITE")) {
+          if (answered(body)) return text("rule_a_child_done", "RULE_A_CHILD_DONE");
+          return call("rule_a_write", "write_file", { path: "rule-a.txt", content: "RULE_A\n" });
+        }
+        return answerByLetter(body);
+      }, { instances: 2 }, async ({ home, workspace, session }) => {
+        writeProfile(home, "writer", { description: "Writes one file", tools: ["read_file", "write_file"], permission_mode: "ask" });
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+        // Main's conversation gets its own marker, so each request can be
+        // classified by whose conversation it belongs to.
+        await session.waitForComposer(15_000);
+        await session.sendText("RULE_A_FIRST hello");
+        await session.waitForComposer(30_000);
+        await switchAgent(session, "next");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        // fx 2's agent starts the child with its real task, so the request is
+        // parent-routed: its agent answers, and no screen shows it.
+        await session.sendText("RULE_A_USER write the file");
+        await waitUntil("the child's write", () => existsSync(join(workspace, "rule-a.txt")), 30_000, session);
+        expect(readFileSync(join(workspace, "rule-a.txt"), "utf8")).toBe("RULE_A\n");
+        const second = await session.capturePane();
+        expect(second).not.toContain("needs permission");
+        // The first instance never sees the request either.
+        await switchAgent(session, 1);
+        const first = await session.capturePane();
+        expect(first).toContain("fx 1/2");
+        expect(first).not.toContain("needs permission");
+        expect(first).not.toContain("Subagent writer needs permission");
+        // The note went to the instance's agent: some request carries it, and the
+        // text that request's agent was last given is not one of main's turns.
+        const notes = requests.filter((entry) => entry.note);
+        expect(notes.length).toBeGreaterThan(0);
+        // The note reaches the launched instance's agent, and never main.
+        expect(notes.every((entry) => entry.second && !entry.first)).toBe(true);
+        expect(requests.some((entry) => entry.first && entry.note)).toBe(false);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a launched instance's subagent asks on that instance's screen, not the first's",
     async () => {
       await withHost((body) => {
         const texts = userTexts(body).join("\n");
+        if (texts.includes("TREE_READY") && !texts.includes("TREE_LEND_TASK")) return text("lend_ready", "TREE_CHILD_READY");
         if (texts.includes("TREE_LEND_TASK")) {
           if (answered(body)) return text("lend_child_done", "TREE_LEND_CHILD_DONE");
           return call("lend_write", "write_file", { path: "lent.txt", content: "TREE_LENT\n" });
         }
         if (texts.includes("TREE_LEND_USER")) {
           if (answered(body)) return text("lend_main_done", "TREE_LEND_MAIN_DONE");
-          return call("lend_sub", "subagent", { request: { action: "message", agent: "writer", profile: "writer", message: "TREE_LEND_TASK" } });
+          return call("lend_sub", "subagent", { request: { action: "message", agent: "writer", profile: "writer", message: "TREE_READY" } });
         }
         return answerByLetter(body);
       }, { instances: 2 }, async ({ home, workspace, session }) => {
@@ -2179,6 +2750,12 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("TREE_LEND_USER write the file");
+        // The writer's turn is the person's, typed on its own screen; its
+        // approval is then lent to the launched instance's screen.
+        await showAgentAfter(session, "fx 2", "writer");
+        await session.waitForPane((pane) => pane.includes("TREE_CHILD_READY"), 30_000);
+        await session.sendText("TREE_LEND_TASK write the file");
+        await showNamedAgent(session, "fx 2");
         // fx 2's own screen, shown by its conversation, holds its subagent's
         // approval, which replaces the footer while it waits.
         await session.waitForPane((pane) => pane.includes("TREE_LEND_USER") && pane.includes("Subagent writer needs permission"), 30_000);
@@ -2345,6 +2922,34 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "an unlisted launch --model under --instances 2 runs in each instance, and each says once, on its own screen, that it is not kept",
+    async () => {
+      const requests: Array<{ body: string; headers: Headers }> = [];
+      const note = "--model openai/unlisted is not kept for this session";
+      const notes = async (session: TmuxSession) => (await session.captureFullScrollback()).split(note).length - 1;
+      await withHost(echoMarker, {
+        args: "--instances 2 --model openai/unlisted",
+        env: { FX_MODEL: undefined },
+        models: PREFERENCE_MODELS,
+        requests,
+      }, async ({ session }) => {
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_FIRST");
+        expect(await notes(session)).toBe(1);
+        await switchAgent(session, "next");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_SECOND");
+        expect(await notes(session)).toBe(1);
+      });
+      expect(preferencesOf(requests, "UNLISTED_FIRST")?.model).toBe("openai/unlisted");
+      expect(preferencesOf(requests, "UNLISTED_SECOND")?.model).toBe("openai/unlisted");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "/launch <profile> uses the profile's model unless the process chose one",
     async () => {
       for (const [fxModel, expected] of [[undefined, "profile/model"], ["openai/gpt-5", "openai/gpt-5"]] as const) {
@@ -2405,7 +3010,67 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
-    "a group started in profiles resumes in each profile's model and effort, not the run's --effort",
+    "/launch <profile> under fx --profile fits a saved effort the model does not list without a notice, as no launch --effort",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-saved-effort-")));
+      try {
+        writeProfile(home, "first", { description: "The launch profile", model: "other/model", effort: "low" });
+        writeProfile(home, "plain", { description: "Sets no model or effort" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--profile first", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "xhigh" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_PROFILE");
+          await session.sendText("/launch plain");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "PLAIN_LAUNCH");
+          expect(await session.captureFullScrollback()).not.toContain("is not available for model");
+        });
+        expect(preferencesOf(requests, "FIRST_PROFILE")).toMatchObject({ model: "other/model", reasoning: "low" });
+        // The plain instance runs in the saved model at the saved xhigh,
+        // which its requests fit to high, the model's highest level, as a
+        // saved effort always does.
+        expect(preferencesOf(requests, "PLAIN_LAUNCH")).toMatchObject({ model: "openai/gpt-5", reasoning: "high" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "/launch <profile> under a launch --effort its model does not list falls back to the profile's effort, not the saved one",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-unlisted-effort-")));
+      try {
+        writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "medium" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--effort xhigh", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "low" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_UNLISTED");
+          await session.sendText("/launch chooser");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "CHOOSER_LAUNCH");
+          // The launched instance says the level is not listed; its notice
+          // goes on to the effort it uses instead.
+          await session.waitForText('Reasoning effort "xhigh" is not available for model "profile/model"', 15_000);
+        });
+        // No model lists xhigh: the first instance falls back to the saved
+        // effort, and the launched one to its profile's.
+        expect(preferencesOf(requests, "FIRST_UNLISTED")).toMatchObject({ model: "openai/gpt-5", reasoning: "low" });
+        expect(preferencesOf(requests, "CHOOSER_LAUNCH")).toMatchObject({ model: "profile/model", reasoning: "medium" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a group started in profiles resumes each instance in its own profile and every session at the run's --effort, but not in the launch profile",
     async () => {
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-resume-profiles-")));
@@ -2413,7 +3078,8 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         writeProfile(home, "first", { description: "The launch profile", model: "other/model", effort: "low" });
         writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "high" });
         const before: Array<{ body: string; headers: Headers }> = [];
-        await withHost(echoMarker, { args: "--profile first --effort medium", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: before, remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
+        const settings = { model: "openai/gpt-5" };
+        await withHost(echoMarker, { args: "--profile first --effort medium", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: before, remainOnExit: true, reuse: { home, workspace }, settings }, async ({ session }) => {
           await promptMarker(session, "SAVED_FIRST");
           await session.sendText("/launch chooser");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -2425,7 +3091,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(preferencesOf(before, "SAVED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "medium" });
         const first = sessionHolding(home, "DONE_SAVED_FIRST")!;
         const after: Array<{ body: string; headers: Headers }> = [];
-        await withHost(echoMarker, { args: `--resume ${first}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace } }, async ({ session }) => {
+        await withHost(echoMarker, { args: `--resume ${first}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace }, settings }, async ({ session }) => {
           await session.waitForPane((pane) => pane.includes("DONE_SAVED_FIRST"), 30_000);
           await session.waitForComposer(15_000);
           await promptMarker(session, "RESUMED_FIRST");
@@ -2434,10 +3100,12 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.waitForComposer(15_000);
           await promptMarker(session, "RESUMED_CHOOSER");
         });
-        // Each session saved its profile's model and effort when it started;
-        // `--effort` shaped only the run that passed it.
-        expect(preferencesOf(after, "RESUMED_FIRST")).toMatchObject({ model: "other/model", reasoning: "low" });
-        expect(preferencesOf(after, "RESUMED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "high" });
+        // `--effort` is the person's choice, so every session the run started
+        // keeps it. The launch profile is a settings source, so the first
+        // session resumes in the settings model without it; an instance runs
+        // in its own profile, so the chooser resumes in that profile's model.
+        expect(preferencesOf(after, "RESUMED_FIRST")).toMatchObject({ model: "openai/gpt-5", reasoning: "medium" });
+        expect(preferencesOf(after, "RESUMED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "medium" });
       } finally {
         cleanupIsolatedTestHome(home);
         rmSync(workspace, { recursive: true, force: true });
@@ -2463,7 +3131,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         let resumedSent = false;
         const respond = (body: string): Response => {
           const latest = userTexts(body).at(-1) ?? "";
-          if (latest.includes("<session_resumed>")) {
+          if (latest.includes("Resuming from unexpected session interruption.")) {
             resumedSent = true;
             return text("inst_new", newReply);
           }
@@ -2764,6 +3432,39 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
 
 
   test(
+    "a secondary instance shows once that its sessions are not saved, when the sessions folder is a symlink",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      // $FX_HOME/sessions is a symlink, so the store refuses to open (D67).
+      mkdirSync(join(home, "elsewhere"));
+      symlinkSync(join(home, "elsewhere"), join(fxHome, "sessions"));
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-")));
+      const notice = "Sessions are not saved: fx could not open $FX_HOME/sessions (SessionPathUnsafe)";
+      const shownOnce = (pane: string) => pane.split(notice).length - 1 === 1;
+      try {
+        await withHost(answerByLetter, { instances: 2, remainOnExit: true, env: { FX_HOME: fxHome }, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForText(notice, 30_000);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(second)).toBe(true);
+          // Back to the first instance and again to the second: its view is built once, so the notice is not repeated.
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes(notice), 15_000);
+          await switchAgent(session, 2);
+          const again = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(again)).toBe(true);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "resuming brings each instance back in the profile it ran in",
     async () => {
       const home = createIsolatedTestHome();
@@ -2773,7 +3474,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // fx 1 runs in main, and fx 2 is launched in `limited`.
         await withHost(answerByLetter, { remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
           await session.sendText("HOST_A first run");
-          await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A") && turnSettled(pane), 30_000);
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await session.waitForComposer(15_000);
           await session.sendText("/launch limited");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -2922,12 +3623,12 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       const bodies = await withHost(answerByLetter, { instances: 3 }, async ({ session }) => {
         await session.waitForPane((pane) => pane.includes("fx 1/3"), 15_000);
         await session.sendText("HOST_A first");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
         await switchAgent(session, 2);
         await session.waitForPane((pane) => pane.includes("fx 2/3"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("HOST_B second");
-        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
         await switchAgent(session, 1);
         await session.waitForPane((pane) => pane.includes("fx 1/3"), 15_000);
         await session.waitForComposer(15_000);
@@ -2972,6 +3673,38 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       const sent = bodies.find((body) => letterOf(body) === "C")!;
       expect(userTexts(sent).join("\n")).toContain("HOST_B second");
       expect(userTexts(sent).join("\n")).not.toContain("HOST_A first");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "after the terminal shrinks, Up moves the agent list's highlight within the rows it draws",
+    async () => {
+      await withHost(answerByLetter, { instances: 6 }, async ({ session }) => {
+        await session.waitForPane((pane) => pane.includes("fx 1/6"), 30_000);
+        await session.sendKeys("C-x");
+        await waitForSelected(session, "fx 1");
+        for (let step = 2; step <= 5; step += 1) {
+          await session.sendKeys("Down");
+          await waitForSelected(session, `fx ${step}`);
+        }
+
+        // A short terminal draws only the rows up to the highlighted one.
+        await session.resizeWindow(120, 15);
+        await session.waitForPane((pane) => !instanceRow(1).test(pane) && instanceRow(5).test(pane), 10_000);
+        await waitForSelected(session, "fx 5");
+        const short = agentRows(await session.capturePaneEscapes());
+        expect(short.length).toBeGreaterThanOrEqual(2);
+        expect(short.length).toBeLessThan(6);
+        expect(short.at(-1)).toEqual({ name: "fx 5", selected: true });
+
+        // Up highlights fx 4 among the same rows: the list does not scroll.
+        // The list draws the move and its window in one frame.
+        await session.sendKeys("Up");
+        await waitForSelected(session, "fx 4");
+        const after = agentRows(await session.capturePaneEscapes());
+        expect(after.map((row) => row.name)).toEqual(short.map((row) => row.name));
+      });
     },
     TIMEOUT,
   );
@@ -3053,6 +3786,90 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "an instance launched after another closed still says its sign-in refresh failed",
+    async () => {
+      // A failure's notice shows once on each screen. An instance launched in
+      // place of a closed one is a new screen, even when it takes the same
+      // memory, so its prompt says why it waits instead of only "Thinking".
+      const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-instances-")));
+      const trace = join(home, "fx-trace.log");
+      const awaiting = () => (existsSync(trace) ? readFileSync(trace, "utf8") : "").split("pending_prompt_awaiting_auth").length - 1;
+      const notices = (pane: string) => pane.split("credential refresh failed").length - 1;
+      writeFxLogin(home, issuer.issuerUrl, "seeded-token");
+      try {
+        await withHost(answerByLetter, {
+          reuse: { home, workspace },
+          settings: { credential_source: "fx_login" },
+          env: {
+            // Empty counts as unset, so the saved fx login is the credential.
+            AI_GATEWAY_API_KEY: "",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            FX_TRACE_LOG: trace,
+            FX_TRACE_SCOPES: "input",
+          },
+        }, async ({ session }) => {
+          // One answered prompt first takes the credential fx refreshed at
+          // startup, so the prompts below refresh the saved login again.
+          await session.sendText("HOST_A warm up");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+
+          // The saved login is past its refresh deadline, and the issuer
+          // cannot refresh it: fx 1 and then fx 2 each show the failure.
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
+          let before = awaiting();
+          await session.sendText("NOTICE_ON_FX1");
+          await until("fx 1's prompt waits", () => awaiting() > before);
+          expect(notices(await session.waitForPane((pane) => notices(pane) > 0, 15_000))).toBe(1);
+          await session.sendKeys("C-c");
+
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          before = awaiting();
+          await session.sendText("NOTICE_ON_FX2");
+          await until("fx 2's prompt waits", () => awaiting() > before);
+          expect(notices(await session.waitForPane((pane) => notices(pane) > 0, 15_000))).toBe(1);
+          await session.sendKeys("C-c");
+          await session.waitForComposer(15_000);
+
+          // Close fx 2 from the agent list, then launch a new one while the
+          // same failure is still recorded.
+          await session.sendKeys("Down");
+          await waitForSelected(session, "fx 2");
+          await session.sendKeys("BSpace");
+          await session.waitForText("press delete again to close this instance", 10_000);
+          await session.sendKeys("BSpace");
+          await session.waitForPane((pane) => !instanceRow(2).test(pane) && pane.includes(LIST_HINT), 15_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+
+          before = awaiting();
+          await session.sendText("NOTICE_ON_NEW_FX2");
+          await until("the new fx 2's prompt waits", () => awaiting() > before);
+          const shown = await session.waitForPane((pane) => pane.includes("NOTICE_ON_NEW_FX2") && notices(pane) > 0, 15_000);
+          expect(notices(shown)).toBe(1);
+          expect(shown).toContain("press enter to retry. Your prompt is saved.");
+        });
+      } finally {
+        issuer.stop();
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "closing the shown instance from the agent list shows the row above it, one row at a time",
     async () => {
       await withHost(answerByLetter, { instances: 4 }, async ({ session }) => {
@@ -3065,7 +3882,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           }
           await session.waitForComposer(15_000);
           await session.sendText(`HOST_${letter} hello`);
-          await session.waitForPane((pane) => pane.includes(`HOST_ANSWER_${letter}`) && turnSettled(pane), 30_000);
+          await session.waitForReplyAndTurnEnd(`HOST_ANSWER_${letter}`, 30_000);
         }
         await switchAgent(session, 4);
         await session.waitForPane((pane) => pane.includes("fx 4/4"), 15_000);
@@ -3147,7 +3964,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("LIST_USER start a helper");
-        await session.waitForPane((pane) => pane.includes("LIST_MAIN_FINAL") && turnSettled(pane), 30_000);
+        await session.waitForReplyAndTurnEnd("LIST_MAIN_FINAL", 30_000);
         await session.waitForComposer(15_000);
         // fx 1's subagent comes right after it when switching.
         await switchAgent(session, "next");
@@ -3230,6 +4047,112 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await Bun.sleep(300);
         expect(await session.capturePane()).not.toContain("needs you");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FX_SESSION_ID identifies the calling session in user and clean shells",
+    async () => {
+      let step = 0;
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          if (step < 2) {
+            const profile = step++ === 0 ? "user" : "clean";
+            return call(`session_env_${step}`, "shell", {
+              action: "run",
+              command: "printf 'SESSION_ENV_ID=%s' \"$FX_SESSION_ID\"",
+              profile,
+            });
+          }
+          return text("session_env_done", "SESSION_ENV_VERIFIED");
+        },
+        { env: { FX_PERMISSION_MODE: "full-access" } },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_CALLING_SESSION_ENV");
+          await session.waitForReplyAndTurnEnd("SESSION_ENV_VERIFIED", 30_000);
+          const id = sessionHolding(home, "CHECK_CALLING_SESSION_ENV");
+          expect(id).not.toBeNull();
+          expect(results).toHaveLength(2);
+          for (const body of results) expect(body).toContain(`SESSION_ENV_ID=${id}`);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's commands name the chat in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID, at every depth",
+    async () => {
+      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
+      const report = (label: string, options: object = { profile: "clean" }) => ({
+        action: "run",
+        command:
+          "printf '" + label + "=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        ...options,
+      });
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          const texts = userTexts(body).join("\n");
+          // The subagent that `reviewer` starts: one plain command and one in a terminal.
+          if (texts.includes("HELPER_IDS_TASK")) {
+            if (!body.includes('"helper_ids"')) return call("helper_ids", "shell", report("HELPER_IDS"));
+            if (!body.includes('"helper_tty_ids"')) return call("helper_tty_ids", "shell", report("HELPER_TTY_IDS", { tty: true }));
+            return text("helper_ids_done", "HELPER_IDS_DONE");
+          }
+          if (texts.includes("REVIEWER_IDS_TASK")) {
+            if (!body.includes('"reviewer_ids"')) return call("reviewer_ids", "shell", report("REVIEWER_IDS"));
+            if (!body.includes('"reviewer_message"')) {
+              return call("reviewer_message", "subagent", {
+                request: { action: "message", agent: "helper", message: "HELPER_IDS_TASK" },
+              });
+            }
+            return text("reviewer_ids_done", "REVIEWER_IDS_DONE");
+          }
+          if (!body.includes('"root_ids"')) return call("root_ids", "shell", report("ROOT_IDS"));
+          if (!body.includes('"root_message"')) {
+            return call("root_message", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "REVIEWER_IDS_TASK" },
+            });
+          }
+          return text("root_ids_done", "ROOT_IDS_SENT");
+        },
+        // The outer fx's values: its chat reaches every command only as
+        // FX_PARENT_SESSION_ID, and its subagent's names reach none.
+        {
+          env: {
+            FX_PERMISSION_MODE: "full-access",
+            FX_SESSION_ID: "outer-session",
+            FX_AGENT: "outer-agent",
+            FX_PARENT_SESSION_ID: "outer-parent",
+          },
+        },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
+          await waitUntil("the helper's terminal command", () => results.some((result) => result.includes("HELPER_TTY_IDS=")), 60_000, session);
+          const v2Dir = join(home, ".fx", "sessions", "v2");
+          const sessionIds = readdirSync(v2Dir).filter(
+            (id) => !id.startsWith(".") && statSync(join(v2Dir, id)).isDirectory(),
+          );
+          const roleOf = (id: string) =>
+            parseCompleteJsonlLines<{ role?: string }>(readFileSync(join(v2Dir, id, "log.jsonl"), "utf8"))[0]?.role;
+          const rootIds = sessionIds.filter((id) => roleOf(id) !== "child");
+          expect(rootIds).toHaveLength(1);
+          expect(sessionIds.filter((id) => roleOf(id) === "child")).toHaveLength(2);
+          const chat = rootIds[0];
+          const all = results.join("\n");
+          expect(all).toContain(`ROOT_IDS=${chat}/unset/outer-session`);
+          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer/outer-session`);
+          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).not.toContain("outer-agent");
+          expect(all).not.toContain("outer-parent");
+        },
+      );
     },
     TIMEOUT,
   );

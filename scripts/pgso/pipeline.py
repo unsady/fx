@@ -6,7 +6,6 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import stat
 import sys
 import uuid
@@ -16,11 +15,50 @@ from typing import Any
 from scripts.pgso.model import (
     ArtifactEvidence,
     PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    copy_file,
+    path_error,
+    present,
     sha256_file,
     size_gate,
 )
-from scripts.pgso.runner import hermetic_environment, run_checked
-from scripts.pgso.toolchain import DEFAULT_TARGET, Toolchain
+from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
+
+# LLVM drops part of a function's profile when the function has no return path,
+# such as a loop that only exits by returning an error. It warns and goes on, so
+# profile use allows exactly this warning; any other stderr still stops the build.
+_RETURN_PATH_WARNING = re.compile(
+    r"warning: \S+: Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
+)
+# A few such functions cost little; many would mean the profile no longer fits
+# the code, so past this the build stops instead of quietly getting worse.
+MAX_RETURN_PATH_WARNINGS = 4
+
+
+def check_profile_use_stderr(stderr: str) -> None:
+    unexpected = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and _RETURN_PATH_WARNING.fullmatch(line.strip()) is None
+    ]
+    if unexpected:
+        raise PgsoError(f"profile use wrote unexpected stderr: {unexpected[0]}")
+    functions = sorted({
+        match.group(1)
+        for line in stderr.splitlines()
+        if (match := _RETURN_PATH_WARNING.fullmatch(line.strip())) is not None
+    })
+    if len(functions) > MAX_RETURN_PATH_WARNINGS:
+        raise PgsoError(
+            f"{len(functions)} functions lost part of their profile (limit {MAX_RETURN_PATH_WARNINGS}): "
+            + ", ".join(functions)
+        )
+    for line in stderr.splitlines():
+        if line.strip():
+            emit_progress(f"profile use: {line.strip()}")
+from scripts.pgso.toolchain import DEFAULT_TARGET, IR_MERGE_SIMILAR_SCRIPT, Toolchain
+from scripts.zig_imports import display
 
 
 # Zig 0.17 emits array bitcasts as per-element loops that the optimizer later
@@ -70,7 +108,7 @@ IR_OUTLINER_ROUNDS = 4
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -123,6 +161,7 @@ class ArtifactSpec:
     optimize: str = "ReleaseSafe"
     update_channel: str = "stable"
     selector: str = "fx"
+    test_filters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Platform modules import this one, so load the registry here.
@@ -140,6 +179,11 @@ class ArtifactSpec:
             )
         if self.selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {self.selector}")
+        if self.test_filters:
+            if self.selector != "unit_tests":
+                raise PgsoError("test filters apply only to unit_tests")
+            if any(not item.strip() for item in self.test_filters):
+                raise PgsoError("test filters must not be empty")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -192,7 +236,11 @@ class PipelinePaths:
         selector: str = "fx",
     ) -> "PipelinePaths":
         root = root.resolve()
-        if not root.is_dir():
+        try:
+            found = checked_is_dir(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        if not found:
             raise PgsoError(f"pipeline output directory does not exist: {root}")
         return cls._initialize(root, selector=selector, require_empty=False)
 
@@ -208,10 +256,6 @@ class PipelinePaths:
             raise PgsoError(f"unsupported pipeline artifact: {selector}")
         _, binary_name, bitcode_name = ARTIFACT_LAYOUTS[selector]
         root = root.resolve()
-        if require_empty and root.exists() and any(root.iterdir()):
-            raise PgsoError(f"pipeline output directory is not empty: {root}")
-        root.mkdir(parents=True, exist_ok=True)
-
         control_prefix = root / "control"
         ir_prefix = root / "ir"
         instrumented = root / "instrumented"
@@ -226,22 +270,36 @@ class PipelinePaths:
         ir_cache = cache / "ir"
         global_cache = cache / "global"
         logs = root / "logs"
-        for directory in (
-            control_prefix,
-            ir_prefix,
-            ir_prefix / "pgso",
-            instrumented,
-            compiler_runtime,
-            raw_profiles,
-            candidate,
-            candidate_profiles,
-            runtime_home,
-            control_cache,
-            ir_cache,
-            global_cache,
-            logs,
-        ):
-            directory.mkdir(parents=True, exist_ok=True)
+        try:
+            # exists() is False on Python 3.14 for a path it cannot check.
+            found = require_empty and present(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        try:
+            if found and any(root.iterdir()):
+                raise PgsoError(f"pipeline output directory is not empty: {root}")
+            for directory in (
+                root,
+                control_prefix,
+                ir_prefix,
+                ir_prefix / "pgso",
+                instrumented,
+                compiler_runtime,
+                raw_profiles,
+                candidate,
+                candidate_profiles,
+                runtime_home,
+                control_cache,
+                ir_cache,
+                global_cache,
+                logs,
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            # A folder of the caller's output that cannot be listed or made,
+            # such as a seed's candidate folder without write permission, is
+            # an error that names the output and the folder that failed.
+            raise PgsoError(f"could not prepare pipeline output directory: {path_error(root, error)}") from error
 
         return cls(
             selector=selector,
@@ -286,6 +344,16 @@ class PipelinePaths:
         """The startup functions in first-use order, for the candidate link."""
         return self.logs / "startup-order.txt"
 
+    @property
+    def startup_exempt(self) -> pathlib.Path:
+        """The exempted cold startup functions, marked `optsize` before profile use."""
+        return self.logs / "startup-exempt.txt"
+
+    @property
+    def no_merge_functions(self) -> pathlib.Path:
+        """Benchmark and startup functions excluded from `merge-similar-cold`."""
+        return self.logs / "no-merge-functions.txt"
+
 
 @dataclasses.dataclass(frozen=True)
 class CandidateEvidence:
@@ -297,8 +365,10 @@ class CandidateEvidence:
 
 
 # LLVM IR names, for ordering the outlined helpers after their callers.
+# LLVM's AsmWriter prints quoted identifiers via printEscapedString: `\\` for a
+# literal backslash and `\XX` for `"` (`\22`) and non-printable/non-ASCII bytes.
 _LLVM_FUNCTION_NAME = re.compile(
-    r'@("(?:[^"\\]|\\[0-9a-fA-F]{2})*"|[A-Za-z$._][A-Za-z$._0-9]*)\('
+    r'@("(?:[^"\\]|\\\\|\\[0-9a-fA-F]{2})*"|[-A-Za-z$._][-A-Za-z$._0-9]*)\('
 )
 
 
@@ -315,8 +385,17 @@ def _decode_llvm_identifier(value: str) -> str:
     index = 0
     while index < len(raw):
         if raw[index] == "\\":
-            decoded.append(int(raw[index + 1:index + 3], 16))
-            index += 3
+            if index + 1 < len(raw) and raw[index + 1] == "\\":
+                decoded.append(0x5C)
+                index += 2
+            elif index + 2 < len(raw):
+                try:
+                    decoded.append(int(raw[index + 1 : index + 3], 16))
+                except ValueError as error:
+                    raise PgsoError("invalid escape in LLVM function name") from error
+                index += 3
+            else:
+                raise PgsoError("invalid escape in LLVM function name")
         else:
             decoded.extend(raw[index].encode())
             index += 1
@@ -326,8 +405,44 @@ def _decode_llvm_identifier(value: str) -> str:
         raise PgsoError("invalid UTF-8 in LLVM function name") from error
 
 
+def _find_llvm_function_at(line: str) -> int:
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if character == '"':
+            index += 1
+            while index < length and line[index] != '"':
+                if line[index] == "\\":
+                    index += 2
+                else:
+                    index += 1
+            if index >= length:
+                raise PgsoError("invalid LLVM function definition")
+            index += 1
+        elif character == "@":
+            return index
+        else:
+            index += 1
+    raise PgsoError("invalid LLVM function definition")
+
+
+def parse_llvm_function_name(line: str) -> str:
+    at_index = _find_llvm_function_at(line)
+    match = _LLVM_FUNCTION_NAME.match(line, at_index)
+    if match is None:
+        raise PgsoError("invalid LLVM function definition")
+    return _decode_llvm_identifier(match.group(1))
+
+
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
-    if not path.is_file() or path.stat().st_size == 0:
+    # A file in a folder without search permission, or one stat() fails on,
+    # is an error that names it, not a traceback or a missing file.
+    try:
+        missing = not checked_is_file(path) or path.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
+    if missing:
         raise PgsoError(f"{label} is missing or empty: {path}")
 
 
@@ -366,6 +481,7 @@ def zig_build_argv(
             f"-Dtarget={spec.target}",
             f"-Doptimize={spec.optimize}",
             f"-Dupdate-channel={spec.update_channel}",
+            *(f"-Dtest-filter={item}" for item in spec.test_filters),
             "--prefix",
             str(prefix),
             "--cache-dir",
@@ -403,6 +519,30 @@ def ir_size_argv(
     )
 
 
+def merge_similar_cold_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    exclude_functions: pathlib.Path | None = None,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_merge_similar", IR_MERGE_SIMILAR_SCRIPT)
+    exclude_args = (
+        ("--exclude-functions", str(exclude_functions))
+        if exclude_functions is not None
+        else ()
+    )
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        *exclude_args,
+        str(source),
+        str(output),
+    )
+
+
 def instrumentation_argv(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -423,6 +563,7 @@ def profile_use_argv(
     profile_path: pathlib.Path | None = None,
     output: pathlib.Path | None = None,
     *,
+    input_bitcode: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> tuple[str, ...]:
     # A benchmark trained on its own workload uses the higher cold cutoff, so
@@ -435,7 +576,7 @@ def profile_use_argv(
         str(toolchain.opt),
         *flags,
         f"-profile-file={profile}",
-        str(paths.bitcode),
+        str(input_bitcode or paths.bitcode),
         "-o",
         str(output or paths.profile_use_base_bitcode),
     )
@@ -587,8 +728,14 @@ def emit_bitcode(
     kept = paths.ir_cache / "pgso-unoptimized" / f"{sha256_file(paths.bitcode)}.bc"
     # `pgso-ir` installed the optimized module here; it must not survive.
     paths.bitcode.unlink()
-    if kept.is_file():
-        shutil.copyfile(kept, paths.bitcode)
+    try:
+        # is_file() is False on Python 3.14 for a module it cannot check,
+        # which would compile again and keep that compile instead.
+        kept_found = checked_is_file(kept)
+    except OSError as error:
+        raise PgsoError(f"could not read kept unoptimized bitcode: {path_error(kept, error)}") from error
+    if kept_found:
+        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
     else:
         run_checked(
             compile_argv,
@@ -602,10 +749,10 @@ def emit_bitcode(
     with paths.bitcode.open("rb") as stream:
         if stream.read(4) != BITCODE_MAGICS[0]:
             raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
-    if not kept.is_file():
+    if not kept_found:
         kept.parent.mkdir(parents=True, exist_ok=True)
         staged = kept.with_name(kept.name + ".staged")
-        shutil.copyfile(paths.bitcode, staged)
+        copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
         os.replace(staged, kept)
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
@@ -627,17 +774,62 @@ def emit_bitcode(
     return digest
 
 
+def _removed(path: pathlib.Path) -> bool:
+    """Removes `path` if it is there. False when it is left."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
 def _require_bitcode_header(path: pathlib.Path) -> None:
     with path.open("rb") as stream:
         if stream.read(4) not in BITCODE_MAGICS:
             raise PgsoError(f"invalid LLVM bitcode header: {path}")
 
 
-def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
+def _check_size_pass_not_skipped(
+    pass_name: str,
+    stdout: str,
+    *,
+    selector: str,
+    allowed_reasons: Sequence[str] = (),
+) -> None:
+    """Fail loudly for the shipped `fx` artifact when a whole-module size pass
+    skips unexpectedly; for non-`fx` artifacts (unit tests, benchmarks), warn
+    and continue while keeping the skip in the pass summary log."""
+    try:
+        summary = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"{pass_name} printed no JSON: {stdout!r}") from error
+    if not isinstance(summary, dict):
+        raise PgsoError(f"{pass_name} printed a non-object JSON summary: {stdout!r}")
+    skipped = summary.get("skipped")
+    if skipped is None or skipped in allowed_reasons:
+        return
+    details = []
+    if summary.get("function"):
+        details.append(f"in {summary['function']}")
+    if summary.get("user_kind"):
+        details.append(f"user={summary['user_kind']}")
+    suffix = f" ({', '.join(details)})" if details else ""
+    if selector == "fx":
+        raise PgsoError(f"{pass_name} skipped: {skipped}{suffix}")
+    emit_progress(f"warning: {selector}: {pass_name} skipped: {skipped}{suffix}")
+
+
+def rewrite_sparse_constants(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    no_merge_functions: pathlib.Path | None = None,
+) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
-    mostly empty writable globals to zero-fill, and read error names
-    through one function over a compact table."""
+    mostly empty writable globals to zero-fill, read error names through one
+    function over a compact table, and for `fx` and `unit_tests` lower cold
+    constant-length memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )
@@ -674,7 +866,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     _require_nonempty_file(overlaid, "overlaid-constant bitcode")
     rewritten.unlink()
-    run_checked(
+    zero_fill_result = run_checked(
         ir_size_argv(toolchain, "zero-fill-globals", overlaid, zero_filled),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -683,8 +875,14 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(zero_filled, "zero-filled bitcode")
+    _check_size_pass_not_skipped(
+        "zero-fill-globals",
+        zero_fill_result.stdout,
+        selector=paths.selector,
+        allowed_reasons=() if paths.selector == "fx" else ("no main",),
+    )
     overlaid.unlink()
-    run_checked(
+    compact_result = run_checked(
         ir_size_argv(toolchain, "compact-error-names", zero_filled, compacted),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -693,12 +891,82 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(compacted, "compacted-error-name bitcode")
+    _check_size_pass_not_skipped(
+        "compact-error-names",
+        compact_result.stdout,
+        selector=paths.selector,
+        allowed_reasons=("no error name table",),
+    )
     zero_filled.unlink()
+    cleanup_input = compacted
+    if paths.selector in ("fx", "unit_tests"):
+        tail_merged = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".tail-merged"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "tail-merge-strings.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
+        compacted.unlink()
+        memops = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".memops"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "cold-memops", tail_merged, memops),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-memops.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(memops, "cold-memops bitcode")
+        tail_merged.unlink()
+        cleanup_input = memops
+    if paths.selector in ("fx", "unit_tests"):
+        merged_similar = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".merged-similar"
+        )
+        exclude_path: pathlib.Path | None = None
+        if no_merge_functions is not None:
+            try:
+                if not checked_is_file(no_merge_functions):
+                    raise PgsoError(f"no-merge function list is missing: {display(str(no_merge_functions))}")
+                listed = no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape")
+            except OSError as error:
+                # The same rule as the opt-size list in apply_profile: a list
+                # that cannot be read, or one in a folder without search
+                # permission (`checked_is_file`), is an error that names it.
+                raise PgsoError(
+                    f"could not read no-merge function list: {display(str(no_merge_functions))}: {error.strerror or error}"
+                ) from error
+            if listed.strip():
+                exclude_path = no_merge_functions
+        run_checked(
+            merge_similar_cold_argv(
+                toolchain,
+                cleanup_input,
+                merged_similar,
+                exclude_functions=exclude_path,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "merge-similar-cold.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
+        cleanup_input.unlink()
+        cleanup_input = merged_similar
     run_checked(
         (
             str(toolchain.opt),
             *SPARSE_CLEANUP_FLAGS,
-            str(compacted),
+            str(cleanup_input),
             "-o",
             str(paths.profile_use_bitcode),
         ),
@@ -709,7 +977,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    compacted.unlink()
+    cleanup_input.unlink()
 
 
 def validate_bitcode_hash(path: pathlib.Path, expected_sha256: str) -> None:
@@ -924,7 +1192,13 @@ def merge_profile_batch(
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
     inputs: list[pathlib.Path] = []
-    if merged_profile.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check, which
+        # would merge without the profiles merged so far.
+        accumulated = present(merged_profile)
+    except OSError as error:
+        raise PgsoError(f"could not read merged profile accumulator: {path_error(merged_profile, error)}") from error
+    if accumulated:
         _require_nonempty_file(merged_profile, "merged profile accumulator")
         inputs.append(merged_profile)
     inputs.extend(raw_profiles)
@@ -973,7 +1247,12 @@ def keep_startup_profile(
     """
     if not raw_profiles:
         raise PgsoError("startup scenario produced no raw profile")
-    if output.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        kept = present(output)
+    except OSError as error:
+        raise PgsoError(f"could not read startup profile: {path_error(output, error)}") from error
+    if kept:
         raise PgsoError(f"startup profile already exists: {output}")
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
@@ -1078,14 +1357,14 @@ def exempt_cold_startup_functions(
         raise PgsoError("startup profiles executed no functions")
 
     probe = paths.candidate / f"{paths.binary_name}.startup-probe.bc"
-    run_checked(
+    probe_result = run_checked(
         profile_use_argv(toolchain, paths, paths.merged_profile, output=probe),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "startup-probe-profile-use.json",
-        require_empty_stderr=True,
     )
+    check_profile_use_stderr(probe_result.stderr)
     _require_bitcode_header(probe)
     attributes_path = paths.logs / "startup-probe-attributes.json"
     run_checked(
@@ -1097,6 +1376,10 @@ def exempt_cold_startup_functions(
         require_empty_stderr=True,
     )
     attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
+    if not isinstance(attributes, dict):
+        raise PgsoError(
+            f"minsize-functions wrote a non-object JSON summary: {attributes!r}"
+        )
     defined = set(attributes["defined"])
     cold = set(attributes["minsize"])
     benchmark_functions: set[str] = set()
@@ -1119,7 +1402,7 @@ def exempt_cold_startup_functions(
     filtered_text = paths.logs / "production-startup-exempt.proftext"
     filtered_text.write_text(filtered, encoding="utf-8")
     original = paths.profiles / "merged-before-startup-exemption.profdata"
-    shutil.copy2(paths.merged_profile, original)
+    copy_file(paths.merged_profile, original, "merged profile", "profile before startup exemption")
     _merge_profiles(toolchain, (filtered_text,), paths.merged_profile, paths.logs / "production-startup-exempt.json")
 
     startup_order = paths.logs / "startup-profile.order"
@@ -1131,6 +1414,7 @@ def exempt_cold_startup_functions(
     ]
     order = first_use + sorted(startup - set(first_use))
     paths.startup_order.write_text("".join(f"{name}\n" for name in order), encoding="utf-8")
+    paths.startup_exempt.write_text("".join(f"{name}\n" for name in sorted(exempt)), encoding="utf-8")
     return {
         "scenarios": list(scenarios),
         "startup_profile_sha256": sha256_file(startup_profile),
@@ -1144,7 +1428,59 @@ def exempt_cold_startup_functions(
         "profile_sha256": sha256_file(paths.merged_profile),
         "startup_order_functions": len(order),
         "startup_order_sha256": sha256_file(paths.startup_order),
+        "startup_exempt_sha256": sha256_file(paths.startup_exempt),
     }
+
+
+def collect_no_merge_functions(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    benchmark_profiles: Sequence[pathlib.Path] = (),
+    startup_scenarios: Sequence[str] = (),
+) -> pathlib.Path | None:
+    """Write every function executed by a benchmark or startup profile to
+    `paths.no_merge_functions` so `merge-similar-cold` leaves them untouched."""
+    profiles: list[tuple[str, pathlib.Path]] = []
+    for index, profile in enumerate(benchmark_profiles):
+        _require_nonempty_file(profile, "benchmark training profile")
+        profiles.append((f"benchmark-{index}", profile))
+    for name in startup_scenarios:
+        profile = paths.startup_profiles / f"{name}.profdata"
+        _require_nonempty_file(profile, "startup profile")
+        profiles.append((f"startup-{name}", profile))
+    if not profiles:
+        return None
+    excluded: set[str] = set()
+    for tag, profile in profiles:
+        listing = paths.logs / f"no-merge-{tag}.txt"
+        run_checked(
+            (
+                str(toolchain.llvm_profdata),
+                "show",
+                "--all-functions",
+                "--counts",
+                str(profile),
+                "-o",
+                str(listing),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / f"no-merge-{tag}.json",
+            require_empty_stderr=True,
+        )
+        excluded |= executed_functions(listing.read_text(encoding="utf-8", errors="surrogateescape"))
+    if not excluded:
+        if paths.selector == "fx":
+            raise PgsoError("benchmark and startup profiles executed no functions")
+        return None
+    paths.no_merge_functions.write_text(
+        "".join(f"{name}\n" for name in sorted(excluded)),
+        encoding="utf-8",
+        errors="surrogateescape",
+    )
+    return paths.no_merge_functions
 
 
 def _defined_external_symbols(
@@ -1191,32 +1527,89 @@ def apply_profile(
     expected_bitcode_sha256: str,
     *,
     profile_path: pathlib.Path | None = None,
+    opt_size_functions: pathlib.Path | None = None,
     no_outline_functions: pathlib.Path | None = None,
+    no_merge_functions: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
+    The functions listed in `opt_size_functions`, one per line, are marked
+    `optsize` (never `minsize`) before profile use so exempted cold startup
+    functions compile for size at `-Os` without `minsize` or `cold-memops`.
     The functions listed in `no_outline_functions`, one per line, are marked
-    `nooutline` first, so neither outliner moves their code into shared
-    helpers placed elsewhere. `production_flags` gives a benchmark the
+    `nooutline` before outlining, so neither outliner moves their code into
+    shared helpers placed elsewhere. `production_flags` gives a benchmark the
     production profile-use flags.
     """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
     _require_nonempty_file(profile, "merged profile")
-    run_checked(
-        profile_use_argv(
-            toolchain,
-            paths,
-            profile,
-            production_flags=production_flags,
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "profile-use.json",
-        require_empty_stderr=True,
-    )
+    profile_use_input: pathlib.Path | None = None
+    staged_opt_size: pathlib.Path | None = None
+    if opt_size_functions is not None:
+        try:
+            if not checked_is_file(opt_size_functions):
+                raise PgsoError(f"opt-size function list is missing: {display(str(opt_size_functions))}")
+            listed = opt_size_functions.read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            # The same rule as ir_size.py's opt-size: a list that is not UTF-8
+            # is an error that names the file, not a traceback. display()
+            # escapes a line feed in the path too, so the error stays one line.
+            raise PgsoError(
+                f"opt-size function list is not UTF-8: {display(str(opt_size_functions))}: {error}"
+            ) from error
+        except OSError as error:
+            # A list that cannot be read, such as one without read permission
+            # or in a folder without search permission (`checked_is_file`),
+            # is an error that names the file too.
+            raise PgsoError(
+                f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
+            ) from error
+        if listed.strip():
+            staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
+            run_checked(
+                ir_size_argv(
+                    toolchain,
+                    "opt-size",
+                    paths.bitcode,
+                    staged_opt_size,
+                    ("--functions", str(opt_size_functions)),
+                ),
+                cwd=paths.root,
+                env=os.environ.copy(),
+                timeout_s=900,
+                log_path=paths.logs / "opt-size.json",
+                require_empty_stderr=True,
+            )
+            _require_bitcode_header(staged_opt_size)
+            profile_use_input = staged_opt_size
+    try:
+        profile_use = run_checked(
+            profile_use_argv(
+                toolchain,
+                paths,
+                profile,
+                input_bitcode=profile_use_input,
+                production_flags=production_flags,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "profile-use.json",
+        )
+        check_profile_use_stderr(profile_use.stderr)
+    except BaseException as error:
+        # The first error stays the one raised; a staged module left behind
+        # is noted on it.
+        if staged_opt_size is not None and not _removed(staged_opt_size):
+            error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
+        raise
+    if staged_opt_size is not None:
+        try:
+            staged_opt_size.unlink(missing_ok=True)
+        except OSError as error:
+            raise PgsoError(f"could not remove staged opt-size bitcode: {path_error(staged_opt_size, error)}") from error
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",
@@ -1274,7 +1667,7 @@ def apply_profile(
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    rewrite_sparse_constants(toolchain, paths)
+    rewrite_sparse_constants(toolchain, paths, no_merge_functions=no_merge_functions)
     outlined_symbols = _defined_external_symbols(
         toolchain,
         paths.profile_use_bitcode,
@@ -1288,13 +1681,12 @@ def apply_profile(
     return paths.profile_use_bitcode
 
 
-def _outline_without_folded_constants(
+def _rewrite_outliner_input(
     toolchain: Toolchain,
     paths: PipelinePaths,
     source: pathlib.Path,
-    output: pathlib.Path,
     name: str,
-) -> None:
+) -> pathlib.Path:
     expanded = source.with_name(source.name + ".expanded.bc")
     run_checked(
         ir_size_argv(toolchain, "expand-constant-exprs", source, expanded),
@@ -1325,7 +1717,17 @@ def _outline_without_folded_constants(
         require_empty_stderr=True,
     )
     _require_bitcode_header(widened)
-    _outline_excluding_dropped_outputs(toolchain, paths, widened, output, name)
+    return widened
+
+
+def _outline_and_check(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    name: str,
+) -> None:
+    _outline_excluding_dropped_outputs(toolchain, paths, source, output, name)
     run_checked(
         ir_size_argv(toolchain, "check-outlined", output, None),
         cwd=paths.root,
@@ -1334,6 +1736,17 @@ def _outline_without_folded_constants(
         log_path=paths.logs / f"check-outlined-{name}.json",
         require_empty_stderr=True,
     )
+
+
+def _outline_without_folded_constants(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    name: str,
+) -> None:
+    widened = _rewrite_outliner_input(toolchain, paths, source, name)
+    _outline_and_check(toolchain, paths, widened, output, name)
 
 
 def _outline_excluding_dropped_outputs(
@@ -1417,8 +1830,10 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
             r"llvm\.[su](?:add|sub|mul)\.with\.overflow"
         ),
         "integer overflow panic": re.compile(r"integer overflow"),
-        "bounds panic": re.compile(r"index out of bounds: index "),
-        "error-unwrapping panic": re.compile(r"attempt to unwrap error: "),
+        # Release builds panic through crash_panic.SimplePanic, whose messages
+        # are whole string constants; FullPanic formats a value after a colon.
+        "bounds panic": re.compile(r'index out of bounds(?:: index |\\00")'),
+        "error-unwrapping panic": re.compile(r'attempt to unwrap error(?:: |\\00")'),
         "null-unwrapping panic": re.compile(r"attempt to use null value"),
         "unreachable panic": re.compile(r"reached unreachable code"),
     }

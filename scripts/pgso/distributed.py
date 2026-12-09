@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import dataclasses
 import argparse
+import errno
 import json
 import os
 import pathlib
 import re
-import shutil
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.corpus import (
     Corpus,
     CorpusRunError,
@@ -24,6 +25,15 @@ from scripts.pgso.corpus import (
 from scripts.pgso.model import (
     BuildIdentity,
     PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    copy_executable,
+    copy_file,
+    path_error,
+    present,
+    read_sha256,
+    read_size,
+    resolve_executable,
     sha256_file,
     verify_identity,
 )
@@ -31,6 +41,7 @@ from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
     apply_profile,
+    collect_no_merge_functions,
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
@@ -39,9 +50,10 @@ from scripts.pgso.pipeline import (
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
     STARTUP_COMMANDS,
-    STARTUP_MINIMUM_SAMPLES,
+    TAIL_SAMPLES,
     BenchmarkPair,
     build_profile_linked_benchmarks,
+    heavy_workload_samples,
     measure_heavy_workloads,
     measure_startup,
     measurement_payload,
@@ -49,9 +61,10 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -346,7 +359,9 @@ def aggregate_measurement_shards(
             raise PgsoError(f"duplicate {phase} measurement: {name}")
         if measurement.get("passed") is not True:
             raise PgsoError(f"{phase} measurement failed: {name}")
-        required_samples = STARTUP_MINIMUM_SAMPLES if phase == "startup" else 50
+        required_samples = (
+            TAIL_SAMPLES if phase == "startup" else heavy_workload_samples(name)
+        )
         if measurement.get("requested_samples") != required_samples:
             raise PgsoError(
                 f"{phase} measurement requires exactly {required_samples} samples: {name}"
@@ -398,24 +413,52 @@ def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
 
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
-    if not path.is_file():
-        raise PgsoError(f"{label} does not exist: {path}")
     try:
+        # A file in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(path):
+            raise PgsoError(f"{label} does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read {label}: {error}") from error
     return _mapping(payload, label)
 
 
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
-    if path.exists():
-        if not path.is_dir():
-            raise PgsoError(f"output is not a directory: {path}")
-        if any(path.iterdir()):
-            raise PgsoError(f"output directory is not empty: {path}")
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        found = present(path)
+    except OSError as error:
+        raise PgsoError(f"could not read output directory: {path_error(path, error)}") from error
+    try:
+        if found:
+            if not path.is_dir():
+                raise PgsoError(f"output is not a directory: {path}")
+            if any(path.iterdir()):
+                raise PgsoError(f"output directory is not empty: {path}")
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        # A folder that cannot be listed or made is an error that names it,
+        # as __main__.ensure_fresh_output gives, not only the command's net.
+        raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
+
+
+def _copy_seed_control_link(seed_logs: pathlib.Path, logs: pathlib.Path) -> None:
+    """Linux links the candidate by replaying the seed control's link, which
+    names the seed's C runtime and libc by path and checks their hashes. A
+    seed with no record has none to copy; a record that cannot be checked or
+    read, such as one without read permission, is an error that names it, and
+    so is a copy that cannot be written to `logs`, also for a full disk
+    (`copy_file`)."""
+    control_link = seed_logs / "control-link.json"
+    try:
+        recorded = checked_is_file(control_link)
+    except OSError as error:
+        raise PgsoError(f"could not read seed control link record: {path_error(control_link, error)}") from error
+    if recorded:
+        copy_file(control_link, logs / control_link.name, "seed control link record", "seed control link copy")
 
 
 def _parse_names(value: str) -> tuple[str, ...]:
@@ -443,9 +486,15 @@ def _manifest_evidence(
 def _require_hash(path: pathlib.Path, expected: object, label: str) -> str:
     if not isinstance(expected, str) or len(expected) != 64:
         raise PgsoError(f"{label} has an invalid expected hash")
-    if not path.is_file() or path.stat().st_size == 0:
+    try:
+        # A file in a folder without search permission, or one that cannot
+        # be read for its hash, is an error that names it.
+        missing = not checked_is_file(path) or path.stat().st_size == 0
+        actual = "" if missing else sha256_file(path)
+    except OSError as error:
+        raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
+    if missing:
         raise PgsoError(f"{label} is missing or empty: {path}")
-    actual = sha256_file(path)
     if actual != expected:
         raise PgsoError(f"{label} hash mismatch: expected {expected}, got {actual}")
     return actual
@@ -532,7 +581,7 @@ def collect_startup_profiles(
         raise PgsoError("missing startup profile: " + ", ".join(missing))
     destination.mkdir(parents=True, exist_ok=True)
     for name, (profile, _digest) in found.items():
-        shutil.copy2(profile, destination / f"{name}.profdata")
+        copy_file(profile, destination / f"{name}.profdata", f"{name} startup profile", f"{name} startup profile copy")
     return {name: found[name][1] for name in expected_names}
 
 
@@ -542,10 +591,7 @@ def _require_version(
     label: str,
     log: pathlib.Path,
 ) -> pathlib.Path:
-    resolved = shutil.which(command)
-    if resolved is None:
-        raise PgsoError(f"missing runtime executable: {label}")
-    executable = pathlib.Path(resolved).resolve()
+    executable = resolve_executable(command, "runtime executable", label)
     result = run_checked(
         (str(executable), "--version") if label != "tmux" else (str(executable), "-V"),
         cwd=REPO_ROOT,
@@ -753,7 +799,49 @@ def _artifact_document_paths(
     root: pathlib.Path,
     filename: str = "manifest.json",
 ) -> tuple[pathlib.Path, ...]:
-    if not root.is_dir():
+    try:
+        return _artifact_documents_under(root, filename)
+    except OSError as error:
+        # A shard folder that cannot be listed, or one in a folder without
+        # search permission, is an error that names the artifacts' root and
+        # the folder that failed.
+        raise PgsoError(f"could not read shard artifacts under {path_error(root, error)}") from error
+
+
+def _documents_in(directory: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
+    """Every entry named `filename` in `directory` and the folders under it,
+    as `directory.glob(f"**/{filename}")` finds them: hidden folders count,
+    and a symlinked folder is not entered. Path.glob skips a folder that it
+    cannot list without a word, so a locked shard was dropped and failed
+    later as a missing scenario; this walk raises that folder's OSError."""
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    found = []
+    for folder, folders, files in os.walk(directory, onerror=stop):
+        if filename in files or filename in folders:
+            found.append(pathlib.Path(folder) / filename)
+    return tuple(found)
+
+
+def _root_document(direct: pathlib.Path) -> bool:
+    """Whether the shard root holds its own document. A link to a file counts,
+    as it did with `is_file()`; a link that loops, like a dangling one, is a
+    stray link and not a document, not an error (`checked_is_file` raises for
+    it). Any other failure, such as a locked folder, raises."""
+    try:
+        return checked_is_file(direct)
+    except OSError as error:
+        if error.errno == errno.ELOOP and direct.is_symlink():
+            return False
+        raise
+
+
+def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
+    # Every check here raises for a folder it cannot search (`checked_is_dir`),
+    # so a shard is not called missing or dropped for it on Python 3.14.
+    if not checked_is_dir(root):
         raise PgsoError(f"no shard manifests found under {root}")
     selected: dict[str, tuple[int, pathlib.Path]] = {}
     for entry in sorted(root.iterdir()):
@@ -762,7 +850,9 @@ def _artifact_document_paths(
             name, attempt = version.group(1), int(version.group(2))
             if attempt < 1:
                 raise PgsoError(f"invalid artifact attempt: {entry.name}")
-        elif entry.is_dir() and not entry.is_symlink():
+        # A link is skipped before its target is checked, so a stray link,
+        # even a loop, in the shard root is not a shard and not an error.
+        elif not entry.is_symlink() and checked_is_dir(entry):
             name, attempt = entry.name, 0
         else:
             continue
@@ -773,11 +863,11 @@ def _artifact_document_paths(
             selected[name] = attempt, entry
 
     direct = root / filename
-    paths = [direct] if direct.is_file() else []
+    paths = [direct] if _root_document(direct) else []
     for attempt, directory in selected.values():
-        if attempt and (directory.is_symlink() or not directory.is_dir()):
+        if attempt and (directory.is_symlink() or not checked_is_dir(directory)):
             raise PgsoError(f"unsafe artifact directory: {directory}")
-        documents = tuple(directory.glob(f"**/{filename}"))
+        documents = _documents_in(directory, filename)
         if attempt and not documents:
             raise PgsoError(f"latest artifact has no {filename}: {directory}")
         paths.extend(documents)
@@ -882,12 +972,18 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": instrumented_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
-            "error": str(error),
+            "error": error_with_notes(error),
         }
         _write_json(manifest_path, payload)
         raise
     _write_json(manifest_path, payload)
     return manifest_path
+
+
+def _hash_and_size(path: pathlib.Path, what: str) -> dict[str, object]:
+    """The `sha256` and `size_bytes` of `path` for a manifest. A read that
+    fails is PgsoError `could not read <what>: <path>: ...`."""
+    return {"sha256": read_sha256(path, what), "size_bytes": read_size(path, what)}
 
 
 def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
@@ -917,8 +1013,8 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     )
 
     paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(seed_paths.control_binary, paths.control_binary)
-    shutil.copy2(seed_paths.merged_profile, paths.merged_profile)
+    copy_executable(seed_paths.control_binary, paths.control_binary, "seed control binary", "candidate control binary")
+    copy_file(seed_paths.merged_profile, paths.merged_profile, "seed merged profile", "candidate merged profile")
     shard_profiles: list[pathlib.Path] = []
     for manifest_path, document in zip(manifest_paths, documents, strict=True):
         profile = manifest_path.parent / "profile.profdata"
@@ -940,11 +1036,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         paths.startup_profiles,
     )
 
-    # Linux links the candidate by replaying the seed control's link, which
-    # names the seed's C runtime and libc by path and checks their hashes.
-    control_link = seed_paths.logs / "control-link.json"
-    if control_link.is_file():
-        shutil.copy2(control_link, paths.logs / control_link.name)
+    _copy_seed_control_link(seed_paths.logs, paths.logs)
 
     linked_benchmarks = build_profile_linked_benchmarks(
         toolchain,
@@ -955,13 +1047,13 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     # Zig 0.17 can number anonymous symbols differently on another runner, so
     # rebuilding the same commit is not byte-identical. Profile the seed's
     # verified bitcode, which the training profiles were collected from.
-    shutil.copy2(seed_paths.bitcode, paths.bitcode)
+    copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
     _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
     startup_exemption = None
+    benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+    if not benchmark_profiles or any(profile is None for profile in benchmark_profiles):
+        raise PgsoError("benchmark training profile is incomplete")
     if startup_scenarios:
-        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
-        if any(profile is None for profile in benchmark_profiles):
-            raise PgsoError("benchmark training profile is incomplete")
         startup_exemption = exempt_cold_startup_functions(
             toolchain,
             paths,
@@ -969,11 +1061,19 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
             startup_scenarios,
             benchmark_profiles=benchmark_profiles,
         )
+    no_merge_functions = collect_no_merge_functions(
+        toolchain,
+        paths,
+        benchmark_profiles=benchmark_profiles,
+        startup_scenarios=startup_scenarios,
+    )
     apply_profile(
         toolchain,
         paths,
         identity.bitcode_sha256,
+        opt_size_functions=paths.startup_exempt if startup_scenarios else None,
         no_outline_functions=paths.startup_order if startup_scenarios else None,
+        no_merge_functions=no_merge_functions,
     )
     link_candidate(toolchain, paths)
     linked_benchmarks = relink_profile_linked_benchmarks(
@@ -990,8 +1090,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         )
     artifacts = {
         "control": {
-            "sha256": sha256_file(paths.control_binary),
-            "size_bytes": paths.control_binary.stat().st_size,
+            **_hash_and_size(paths.control_binary, "candidate control binary"),
             **control_identity,
         },
         "candidate": {
@@ -1016,8 +1115,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         production_ir,
     )
     profile = {
-        "sha256": sha256_file(paths.merged_profile),
-        "size_bytes": paths.merged_profile.stat().st_size,
+        **_hash_and_size(paths.merged_profile, "merged profile"),
         "merged_raw_profiles": int(training["merged_raw_profiles"])
         + int(smoke_profile.get("merged_raw_profiles", 0)),
         "supplements": supplement_evidence,
@@ -1088,7 +1186,7 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": candidate_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
-            "error": str(error),
+            "error": error_with_notes(error),
         }
         _write_json(manifest_path, payload)
         raise
@@ -1265,8 +1363,8 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         raise PgsoError("candidate manifest is missing aggregated training evidence")
     destination = output / "candidate" / "fx"
     destination.parent.mkdir(parents=True)
-    shutil.copy2(candidate_paths.candidate_binary, destination)
-    if sha256_file(destination) != candidate_hash:
+    copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
+    if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
     payload = {
         "schema_version": 1,
@@ -1347,7 +1445,7 @@ def _parser() -> argparse.ArgumentParser:
     measurement.add_argument("--name", required=True)
     measurement.add_argument("--hyperfine", default="hyperfine")
     measurement.add_argument("--samples", type=int, default=50)
-    measurement.add_argument("--timeout-seconds", type=float, default=1800)
+    measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
 
     aggregate = subparsers.add_parser("aggregate")
     _add_common(aggregate)
@@ -1369,7 +1467,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     arguments.corpus,
                     arguments.maximum_shards,
                 )
-                print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+                show_result(json_result(payload, separators=(",", ":"), sort_keys=True))
                 return 0
             if arguments.command == "train-shard":
                 manifest = run_training_shard(arguments)
@@ -1383,24 +1481,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest = run_measurement_shard(arguments)
             else:
                 manifest = run_aggregate(arguments)
-            print(manifest)
+            show_result(f"{manifest}\n")
             return 0
-    except PgsoError as error:
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
         output = getattr(arguments, "output_dir", None)
         if isinstance(output, pathlib.Path):
-            output.mkdir(parents=True, exist_ok=True)
-            failure = output / "failure.json"
-            _write_json(
-                failure,
-                {
-                    "schema_version": 1,
-                    "status": "failed",
-                    "eligible": False,
-                    "command": arguments.command,
-                    "error": str(error),
-                },
-            )
-        print(f"Distributed PGSO failed: {error}", file=sys.stderr)
+            try:
+                output.mkdir(parents=True, exist_ok=True)
+                failure = output / "failure.json"
+                _write_json(
+                    failure,
+                    {
+                        "schema_version": 1,
+                        "status": "failed",
+                        "eligible": False,
+                        "command": arguments.command,
+                        "error": error_with_notes(error),
+                    },
+                )
+            except OSError as write_error:
+                # The error still prints when its record cannot be written.
+                show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
+        show(sys.stderr, f"Distributed PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 

@@ -29,8 +29,8 @@ const mutants: Mutant[] = [
   {
     name: "wait-never-crosses",
     file: "src/core/execution/managed_execution.zig",
-    from: "prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;",
-    to: "prepared.snapshot.quiet_crossed = false;",
+    from: "        var prepared = try self.prepareSnapshotForEntry(alloc, entry);\n        // A command that ended as the wait finished is no crossing.\n        if (quiet_crossed) prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;",
+    to: "        var prepared = try self.prepareSnapshotForEntry(alloc, entry);\n        prepared.snapshot.quiet_crossed = false;",
   },
   {
     name: "memory-drops-crossing",
@@ -95,7 +95,7 @@ const unitFilters = [
   "a call ends only itself",
   "the quiet note names",
   "a quiet note for a child",
-  "only a running result that ended",
+  "only a result whose wait ended past the limit after seeing it under",
   "working subagent's row",
   "dupeToolResultMemory",
   "command sidebands merge",
@@ -108,13 +108,13 @@ const commands: Array<{ name: string; argv: string[]; cwd: string }> = [
 ];
 
 const buildFile = join(REPO_ROOT, "build.zig");
-const buildAnchor = "    const run_exe_tests = b.addRunArtifact(exe_tests);\n";
+const buildAnchor = "    const run_exe_tests = runTests(b, exe_tests);\n";
 const unitStep = [
   "    const quiet_relay_tests = b.addTest(.{",
   "        .root_module = exe.root_module,",
   "        .filters = b.option([]const []const u8, \"quiet-relay-filter\", \"\") orelse &.{},",
   "    });",
-  "    b.step(\"quiet-relay-unit\", \"\").dependOn(&b.addRunArtifact(quiet_relay_tests).step);",
+  "    b.step(\"quiet-relay-unit\", \"\").dependOn(&runTests(b, quiet_relay_tests).step);",
   "",
 ].join("\n");
 

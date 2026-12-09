@@ -120,7 +120,7 @@ await command("/skills list", "Skills are unavailable in this host");
 runtime.write("/model\r");
 await waitFor(() => grid().includes("feature-model") && grid().includes("other-model"), "model catalog menu");
 runtime.write("\x1b");
-await waitFor(() => !grid().includes("tab provider"), "model catalog close");
+await waitFor(() => !/^models\s/m.test(grid()), "model catalog close");
 
 runtime.write("/exit\r");
 const code = await Promise.race([runtime.exited, new Promise((_, reject) => setTimeout(() => reject(new Error("exit timeout")), 5000))]);
@@ -291,6 +291,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
   const host = xtermAdapter(terminal);
   const released = { data: 0, resize: 0, key: 0 };
   const decoder = new TextDecoder();
+  const stderrBytes = new TextDecoder();
   let output = "";
   let stderr = "";
   const adapter = {
@@ -370,7 +371,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
       set() { throw new Error("Fast must not write a host config preference"); },
     },
     sessionStore,
-    stderr(bytes) { stderr += new TextDecoder().decode(bytes); },
+    stderr(bytes) { stderr += stderrBytes.decode(bytes, { stream: true }); },
   });
   const grid = () => {
     const lines = [];

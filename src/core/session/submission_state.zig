@@ -1,0 +1,260 @@
+//! What an agent's prompt submission is waiting on: the prompt the composer
+//! handed over and how far it got. The agents folder holds one per agent, so
+//! this file imports nothing from the screen;
+//! `src/core/app/input_submit_runtime.zig` runs it.
+
+const std = @import("std");
+const types = @import("../shared/types.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
+const compaction_activity = @import("../output/compaction_activity.zig");
+const Wait = @import("../wait/wait.zig").Wait;
+
+pub const PendingPhase = enum {
+    awaiting_frame,
+    awaiting_adoption,
+    adopted,
+    awaiting_auth,
+    /// The prompt is adopted and waits for a setting change's ConfigChange check to finish (R2.1). Nothing starts
+    /// until the check is applied, and the turn-start hold stays with the prompt.
+    awaiting_hook_check,
+    queued,
+};
+
+pub const PendingPhaseError = error{InvalidPendingPhase};
+
+/// Where the agent of a waiting prompt is: on screen, or hidden behind another agent.
+pub const PromptView = enum { on_screen, off_screen };
+
+pub const PendingPromptDraft = struct {
+    turn_id: u64,
+    prompt: []u8,
+    images: []types.ImageAttachment,
+    skill_display_spans: []worker_runtime.SkillDisplaySpan,
+
+    pub fn deinit(self: PendingPromptDraft, alloc: std.mem.Allocator) void {
+        alloc.free(self.prompt);
+        types.freeImageAttachmentSlice(alloc, self.images);
+        worker_runtime.freeSkillDisplaySpans(alloc, self.skill_display_spans);
+    }
+};
+
+pub const PendingSubmission = struct {
+    draft: PendingPromptDraft,
+    phase: PendingPhase = .awaiting_frame,
+    credential_admitted: bool = false,
+    skill_refresh_generation: ?u64 = null,
+    /// When the prompt began to wait for its skill refresh, on the awake
+    /// clock; null until it waits.
+    skill_refresh_wait_started_ms: ?i64 = null,
+    /// What the prompt waits for now, which the activity row names. Cleared
+    /// when it leaves a state that shows itself, so its next wait starts
+    /// then.
+    wait: ?Wait = null,
+
+    pub fn init(draft: PendingPromptDraft) PendingSubmission {
+        std.debug.assert(draft.turn_id != 0);
+        return .{ .draft = draft };
+    }
+
+    pub fn deinit(self: *PendingSubmission, alloc: std.mem.Allocator) void {
+        self.draft.deinit(alloc);
+        self.* = undefined;
+    }
+
+    /// Whether the prompt waits in a state that shows itself: a sign-in, or
+    /// the hook check's working line.
+    pub fn showsOwnState(self: PendingSubmission) bool {
+        return self.phase == .awaiting_auth or self.phase == .awaiting_hook_check;
+    }
+
+    pub fn ownsTurnStartHold(self: PendingSubmission) bool {
+        return self.phase != .queued;
+    }
+
+    pub fn markFrameCommitted(self: *PendingSubmission) bool {
+        if (self.phase != .awaiting_frame) return false;
+        self.phase = .awaiting_adoption;
+        return true;
+    }
+
+    pub fn markAdopted(self: *PendingSubmission) PendingPhaseError!void {
+        if (self.phase != .awaiting_adoption) return error.InvalidPendingPhase;
+        self.phase = .adopted;
+    }
+
+    pub fn markQueued(self: *PendingSubmission) bool {
+        if (self.phase != .adopted) return false;
+        self.phase = .queued;
+        return true;
+    }
+};
+
+pub const PendingSkillRefresh = enum {
+    pending,
+    current,
+};
+
+/// How long a prompt waits for the skill refresh it asked for. A prompt
+/// holds the turn start while it waits, so a refresh that never finishes
+/// would hold every turn behind it (R2.3).
+pub const skill_refresh_wait_ms: i64 = 5_000;
+
+/// Whether a prompt that began to wait for its skill refresh at `started_ms`
+/// still waits at `now_ms`. After that it goes with the catalog fx already
+/// has.
+pub fn waitsForSkillRefresh(started_ms: i64, now_ms: i64) bool {
+    return now_ms - started_ms < skill_refresh_wait_ms;
+}
+
+test "a prompt waits for its skill refresh only until the limit" {
+    try std.testing.expect(waitsForSkillRefresh(1_000, 1_000));
+    try std.testing.expect(waitsForSkillRefresh(1_000, 1_000 + skill_refresh_wait_ms - 1));
+    try std.testing.expect(!waitsForSkillRefresh(1_000, 1_000 + skill_refresh_wait_ms));
+    // A clock that moved back counts as no wait yet.
+    try std.testing.expect(waitsForSkillRefresh(1_000, 500));
+}
+
+/// What the composer sends when Enter is pressed.
+pub const Composer = enum {
+    /// No text but blanks. Each image the composer shows is a placeholder
+    /// in its text, so an image staged without one does not count.
+    empty,
+    /// A known slash command that needs no prompt credential, so it starts no turn.
+    local_command,
+    /// A known slash command that needs a prompt credential, such as `/credits`.
+    credential_command,
+    /// Text, or images alone, which show as their placeholders.
+    prompt,
+};
+
+/// What Enter does while a prompt waits to start.
+pub const PendingEnter = enum {
+    /// A command that starts no turn runs at once, whatever the prompt waits for (R2.1).
+    run_local_command,
+    /// An empty Enter on a prompt held for a sign-in tries the sign-in again.
+    retry_sign_in,
+    /// The worker does not have the waiting prompt yet, so the new prompt waits behind it in `State.held` (R3.8).
+    hold_behind,
+    /// The worker has the waiting prompt, so the new prompt queues behind it there, as during a running turn.
+    queue_behind,
+    /// Anything else stays in the composer until the prompt starts.
+    keep_waiting,
+};
+
+pub fn pendingEnter(phase: PendingPhase, composer: Composer) PendingEnter {
+    return switch (composer) {
+        .local_command => .run_local_command,
+        .empty => if (phase == .awaiting_auth) .retry_sign_in else .keep_waiting,
+        .credential_command => .keep_waiting,
+        .prompt => if (phase == .queued) .queue_behind else .hold_behind,
+    };
+}
+
+test "a local command runs in every phase of a waiting prompt" {
+    for (std.enums.values(PendingPhase)) |phase| {
+        try std.testing.expectEqual(PendingEnter.run_local_command, pendingEnter(phase, .local_command));
+        const empty_enter: PendingEnter = if (phase == .awaiting_auth) .retry_sign_in else .keep_waiting;
+        try std.testing.expectEqual(empty_enter, pendingEnter(phase, .empty));
+        try std.testing.expectEqual(PendingEnter.keep_waiting, pendingEnter(phase, .credential_command));
+    }
+}
+
+test "a prompt sent while another waits is held behind it until the worker has that one" {
+    for (std.enums.values(PendingPhase)) |phase| {
+        const expected: PendingEnter = if (phase == .queued) .queue_behind else .hold_behind;
+        try std.testing.expectEqual(expected, pendingEnter(phase, .prompt));
+    }
+}
+
+/// How many prompts can wait behind a prompt that has not started. One past it stays in the composer (R3.7).
+pub const held_prompt_cap: usize = 64;
+
+pub const State = struct {
+    pending: ?PendingSubmission = null,
+    /// Prompts sent while `pending` waits and the worker does not have it yet, in the order the person sent them.
+    /// Non-empty only then: the flush that queues `pending` sends them after it, so none goes ahead of it
+    /// (`tests/tla/submit_gate/SubmitGate.tla` InOrder). Owned by the app allocator.
+    held: std.ArrayList(PendingPromptDraft) = .empty,
+    /// The prompt from `fx "<prompt>"`, sent once the first frame is on
+    /// screen. Owned by the app allocator.
+    launch_prompt: ?[]u8 = null,
+    retry_after_auth: bool = false,
+    compaction_pending: bool = false,
+    /// Identity only; auth retains its existing pending execution flag.
+    compaction_operation: ?compaction_activity.OperationId = null,
+
+    /// What the waiting prompt waits for, or null when no prompt waits or it
+    /// waits in a state that shows itself.
+    pub fn wait(self: *const State) ?Wait {
+        const pending = self.pending orelse return null;
+        if (pending.showsOwnState()) return null;
+        return pending.wait;
+    }
+
+    /// Frees the held prompts' memory and leaves their image snapshot files; the caller decides who owns those.
+    pub fn freeHeld(self: *State, alloc: std.mem.Allocator) void {
+        for (self.held.items) |draft| draft.deinit(alloc);
+        self.held.deinit(alloc);
+        self.held = .empty;
+    }
+
+    /// Adds the held prompts to the worker's steering snapshot, after its own messages and in the order they
+    /// will go. They wait for the prompt in front of them, so they show as waiting `┋` rows, as steering that
+    /// waits for a tool does.
+    pub fn addHeldToSteering(
+        self: *const State,
+        alloc: std.mem.Allocator,
+        snapshot: *worker_runtime.SteeringPresentationSnapshot,
+    ) !void {
+        if (self.held.items.len == 0) return;
+        const first_held = snapshot.messages.len;
+        const messages = try alloc.alloc([]u8, first_held + self.held.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (messages[first_held..][0..copied]) |message| alloc.free(message);
+            alloc.free(messages);
+        }
+        for (self.held.items) |draft| {
+            messages[first_held + copied] = try alloc.dupe(u8, draft.prompt);
+            copied += 1;
+        }
+        @memcpy(messages[0..first_held], snapshot.messages);
+        if (first_held > 0) alloc.free(snapshot.messages);
+        snapshot.messages = messages;
+        snapshot.waits_for_boundary = true;
+    }
+};
+
+test "a prompt that waits for a sign-in or a hook check publishes no wait, since those show their own state" {
+    var state: State = .{ .pending = PendingSubmission.init(.{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }) };
+    const switching: Wait = .{ .name = .switching_provider, .started_ms = 1_000 };
+    state.pending.?.phase = .adopted;
+    state.pending.?.wait = switching;
+    try std.testing.expectEqual(@as(?Wait, switching), state.wait());
+    for ([_]PendingPhase{ .awaiting_auth, .awaiting_hook_check }) |phase| {
+        state.pending.?.phase = phase;
+        try std.testing.expectEqual(@as(?Wait, null), state.wait());
+    }
+    state.pending = null;
+    try std.testing.expectEqual(@as(?Wait, null), state.wait());
+}
+
+test "held prompts show after the worker's steering, as waiting rows" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.freeHeld(alloc);
+    try state.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "second"), .images = &.{}, .skill_display_spans = &.{} });
+    try state.held.append(alloc, .{ .turn_id = 3, .prompt = try alloc.dupe(u8, "third"), .images = &.{}, .skill_display_spans = &.{} });
+
+    var snapshot: worker_runtime.SteeringPresentationSnapshot = .{};
+    defer snapshot.deinit(alloc);
+    snapshot.messages = try alloc.alloc([]u8, 1);
+    snapshot.messages[0] = try alloc.dupe(u8, "from the worker");
+    try state.addHeldToSteering(alloc, &snapshot);
+
+    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 3), snapshot.messages.len);
+    try std.testing.expectEqualStrings("from the worker", snapshot.messages[0]);
+    try std.testing.expectEqualStrings("second", snapshot.messages[1]);
+    try std.testing.expectEqualStrings("third", snapshot.messages[2]);
+}

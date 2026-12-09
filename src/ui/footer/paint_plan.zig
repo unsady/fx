@@ -1,7 +1,7 @@
 const std = @import("std");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const display_width = @import("../../core/shared/display_width.zig");
+const doctor_areas = @import("../../core/cli/doctor_areas.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
@@ -9,7 +9,6 @@ const types = @import("../../core/shared/types.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const visual_layout = @import("../input/visual_layout.zig");
-const user_message_card = @import("../assistant/user_message_card.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
@@ -17,21 +16,26 @@ const footer_viewport = @import("viewport.zig");
 const approval_ui = @import("approval_ui.zig");
 const compact_command_menu_presentation = @import("compact_command_menu_presentation.zig");
 const input_presentation = @import("input_presentation.zig");
-const interaction_state = @import("interaction_state.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const model_menu_presentation = @import("model_menu_presentation.zig");
 const skills_menu_presentation = @import("skills_menu_presentation.zig");
+const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const help_menu_presentation = @import("help_menu_presentation.zig");
 const settings_menu_presentation = @import("settings_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const menu_frame = @import("menu_frame.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
 const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const agents_menu_presentation = @import("agents_menu_presentation.zig");
+const usage_presentation = @import("usage_presentation.zig");
 const question_ui = @import("question_ui.zig");
+const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
+const list_window = @import("../../core/shared/list_window.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const activity_overlay = render_engine.activity_overlay;
@@ -95,6 +99,7 @@ pub const FooterPlannerInput = struct {
     picker_kind: input_presentation.PickerKind = .model_stage,
     picker_items: []const []const u8 = &.{},
     picker_annotations: []const []const u8 = &.{},
+    picker_detail_lines: []const []const u8 = &.{},
     file_picker_items: []const file_index.SearchResult = &.{},
     picker_selection_index: usize = 0,
     picker_window_start: usize = 0,
@@ -382,6 +387,12 @@ fn initialFooterReservation(
     };
 }
 
+/// The footer's last row on screen. A short terminal can plan the hint row
+/// below the screen when a prompt keeps its minimum rows.
+fn lastFooterRowOnScreen(rows: FooterRows, terminal_rows: u16) u16 {
+    return @min(rows.hint, terminal_rows);
+}
+
 pub noinline fn planFooterPaint(shell: *TranscriptRuntime, input: FooterPlannerInput) FooterFramePlan {
     const cursor_row = plannerCursorRow(shell, input);
     const cursor_col = plannerCursorCol(shell, input);
@@ -434,7 +445,7 @@ pub noinline fn planFooterPaint(shell: *TranscriptRuntime, input: FooterPlannerI
     const activity_band = engine_paint_plan.activityBand(activity);
     const footer_band = engine_paint_plan.FrameBand{
         .top = rows.top,
-        .bottom = @min(rows.hint, shell.layout.rows),
+        .bottom = lastFooterRowOnScreen(rows, shell.layout.rows),
         .owner = .footer,
     };
     const gap_bands = reservedGapBands(shell.owned_top_row, transcript_band, activity_band, footer_band);
@@ -576,28 +587,33 @@ fn pushSteeringRows(
 
     const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
     const steering_row_budget = plan.footer.banner_rows -| gap_rows;
-    var visible_start = ctx.steering_messages.len;
-    var remaining_rows = steering_row_budget;
-    var oldest_row_limit: u16 = 0;
-    while (visible_start > 0 and remaining_rows > 0) {
-        const candidate = visible_start - 1;
-        const candidate_rows = render_input.steering_message_layout(
-            ctx.steering_messages[candidate],
+    const layout = render_input.bannerLayout(
+        ctx.steering_messages,
+        width,
+        ctx.steering_waits_for_boundary,
+        steering_row_budget,
+    );
+    var painted: u16 = 0;
+    if (layout.hidden_count) |hidden_count| {
+        var count_buf: [render_input.hidden_count_buf_len]u8 = undefined;
+        var count_rows = try input_presentation.composeSteeringMessageRows(
+            alloc,
+            render_input.hiddenCountText(&count_buf, hidden_count),
             width,
+            1,
             ctx.steering_waits_for_boundary,
-            render_input.max_steering_message_rows,
-        ).row_count;
-        visible_start = candidate;
-        oldest_row_limit = @min(candidate_rows, remaining_rows);
-        if (candidate_rows >= remaining_rows) break;
-        remaining_rows -= candidate_rows;
+        );
+        defer count_rows.deinit(alloc);
+        for (count_rows.rows.items) |*row| {
+            try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+            painted +|= 1;
+        }
     }
 
-    var painted: u16 = 0;
-    for (ctx.steering_messages[visible_start..], visible_start..) |message, index| {
+    for (layout.shown, 0..) |message, index| {
         if (painted >= steering_row_budget) break;
-        const row_limit = if (index == visible_start)
-            oldest_row_limit
+        const row_limit = if (index == 0)
+            layout.oldest_row_limit
         else
             render_input.max_steering_message_rows;
         var rows = try input_presentation.composeSteeringMessageRows(
@@ -644,7 +660,9 @@ pub fn composeFooterFrame(
     const approval_active = input.approval != null;
     const question_projection = if (!approval_active) ctx.question else null;
     const question_active = question_projection != null;
-    const compact_command_menu = if (!approval_active and !question_active)
+    const wait_card = if (!approval_active and !question_active) ctx.wait_card else null;
+    const wait_card_active = wait_card != null;
+    const compact_command_menu = if (!approval_active and !question_active and !wait_card_active)
         render_input.activeCompactCommandMenu(ctx)
     else
         null;
@@ -694,7 +712,7 @@ pub fn composeFooterFrame(
         cursor_col = cursor.col;
     }
 
-    if (approval_active or question_active or compact_command_active or input.show_picker) {
+    if (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker) {
         if (input.input_visible) {
             var picker_divider = try row_text.composeDividerRow(alloc, shell.layout.cols);
             try pushFooterBandRow(alloc, &frame, plan, rows.picker_divider, &picker_divider);
@@ -714,6 +732,12 @@ pub fn composeFooterFrame(
             }
         } else if (question_projection) |projection| {
             try pushQuestionPanelRows(alloc, &frame, plan, rows.picker_start, input.picker_rows, projection, shell.layout.cols);
+        } else if (wait_card) |card| {
+            var card_row_index: u16 = 0;
+            while (card_row_index < input.picker_rows) : (card_row_index += 1) {
+                var card_row = try wait_card_ui.composeRow(alloc, card, card_row_index, shell.layout.cols);
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + card_row_index, &card_row);
+            }
         } else if (compact_command_menu) |menu| {
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
@@ -739,16 +763,20 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .mcp and ctx.mcp_host_menu.active()) {
-            var menu_row_index: u16 = 0;
-            while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try mcp_host_menu_presentation.composeRow(
-                    alloc,
-                    ctx.mcp_host_menu,
-                    menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
-                );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+            frame.loading_marker_visible = input.picker_rows > 0 and ctx.mcp_host_menu.showsLoading();
+            // All at once, so a confirmation prepares its lines once a frame.
+            const menu_rows = try mcp_host_menu_presentation.composeRows(
+                alloc,
+                ctx.mcp_host_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer {
+                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
+                alloc.free(menu_rows);
+            }
+            for (menu_rows, 0..) |*menu_row, menu_row_index| {
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
             }
         } else if (input.picker_kind == .help and ctx.help_menu.active) {
             var menu_row_index: u16 = 0;
@@ -763,6 +791,7 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .sessions and ctx.session_menu.active) {
+            frame.loading_marker_visible = input.picker_rows > 0 and ctx.session_menu.showsOpening();
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
                 var menu_row = try resume_menu_presentation.composeSessionMenuRow(
@@ -822,6 +851,8 @@ pub fn composeFooterFrame(
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
+        } else if (input.picker_kind == .usage and ctx.usage_menu.active) {
+            try composeAndPushUsageMenuRows(alloc, &frame, plan, rows.picker_start, input.picker_rows, shell.layout.cols, ctx.usage_menu);
         } else if (input.picker_kind == .skills and ctx.skills_menu.active) {
             var prepared = try skills_menu_presentation.prepareInlineSkillsMenu(
                 alloc,
@@ -869,62 +900,29 @@ pub fn composeFooterFrame(
                 picker_presentation.mixedSlashCompletionCount(ctx.slash_registry, slash_prefix, ctx.skills_menu.items);
             if (count > 0) {
                 if (input.slash_menu_layout) |layout| {
-                    var row = rows.picker_start;
-                    if (layout.show_header) {
-                        var header = try picker_presentation.composeSlashMenuHeaderRow(alloc, slash_prefix, layout, shell.layout.cols);
-                        try pushFooterBandRow(alloc, &frame, plan, row, &header);
-                        row += 1;
-
-                        var gap: std.ArrayList(u8) = .empty;
-                        try pushFooterBandRow(alloc, &frame, plan, row, &gap);
-                        row += 1;
-                    }
-
-                    const column_widths = if (input.prepared_slash_menu) |prepared|
-                        picker_presentation.preparedSlashMenuColumnWidths(
-                            prepared,
-                            layout.window,
-                            ctx.input.slash_menu_categories,
-                        )
+                    const source: picker_presentation.SlashMenuFrame = if (input.prepared_slash_menu) |prepared|
+                        .{ .prepared = prepared, .include_metadata = ctx.input.slash_menu_categories }
                     else
-                        picker_presentation.mixedSlashMenuColumnWidths(
-                            ctx.slash_registry,
-                            slash_prefix,
-                            ctx.skills_menu.items,
-                            layout.window,
-                            ctx.input.slash_menu_categories,
-                        );
-                    var match_idx = layout.window.start;
-                    while (match_idx < layout.window.end) : (match_idx += 1) {
-                        var slash_row = if (input.prepared_slash_menu) |prepared|
-                            try picker_presentation.composePreparedSlashMenuOptionRow(
-                                alloc,
-                                prepared,
-                                match_idx,
-                                match_idx == layout.selected,
-                                column_widths,
-                                shell.layout.cols,
-                                ctx.input.slash_menu_categories,
-                            )
-                        else
-                            try picker_presentation.composeSlashMenuOptionRow(
-                                alloc,
-                                ctx.slash_registry,
-                                slash_prefix,
-                                ctx.skills_menu.items,
-                                match_idx,
-                                match_idx == layout.selected,
-                                column_widths,
-                                shell.layout.cols,
-                                ctx.input.slash_menu_categories,
-                            );
-                        try pushFooterBandRow(alloc, &frame, plan, row, &slash_row);
-                        row += 1;
+                        .{
+                            .registry = ctx.slash_registry,
+                            .prefix = slash_prefix,
+                            .skills = ctx.skills_menu.items,
+                            .include_metadata = ctx.input.slash_menu_categories,
+                        };
+                    const spec = source.spec(layout);
+                    const menu_layout = menu_frame.prepare(spec, shell.layout.cols, layout.row_count);
+                    var menu_row_index: u16 = 0;
+                    while (menu_row_index < layout.row_count) : (menu_row_index += 1) {
+                        var menu_row = try menu_frame.composePreparedRow(alloc, spec, menu_layout, menu_row_index);
+                        try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
                     }
                 } else {
                     const selected = input.picker_selection_index % count;
-                    const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, count, selected, input.picker_rows);
-                    const window = picker_presentation.edgeScrollPickerWindowFromStart(count, window_start, input.picker_rows);
+                    // An overflowing list gives its last row to `↓ N more`,
+                    // as navigation counts it (`slashCompletionVisibleRows`).
+                    const item_rows = list_window.visibleRowsWithMore(count, input.picker_rows);
+                    const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, count, selected, item_rows);
+                    const window = picker_presentation.edgeScrollPickerWindowFromStart(count, window_start, item_rows);
                     const command_width = picker_presentation.mixedSlashCompletionCommandColumnWidth(ctx.slash_registry, slash_prefix, ctx.skills_menu.items, window);
                     var row = rows.picker_start;
                     var match_idx = window.start;
@@ -932,6 +930,10 @@ pub fn composeFooterFrame(
                         var slash_row = try picker_presentation.composeMixedSlashCompletionOptionRow(alloc, ctx.slash_registry, slash_prefix, ctx.skills_menu.items, match_idx, match_idx == selected, input.picker_start_col, command_width, shell.layout.cols);
                         try pushFooterBandRow(alloc, &frame, plan, row, &slash_row);
                         row += 1;
+                    }
+                    if (item_rows < input.picker_rows) {
+                        var more_row = try picker_presentation.composeListMoreRow(alloc, input.picker_start_col, count - window.end, shell.layout.cols);
+                        try pushFooterBandRow(alloc, &frame, plan, row, &more_row);
                     }
                 }
             }
@@ -958,11 +960,22 @@ pub fn composeFooterFrame(
             const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.picker_items.len, selected, input.picker_rows);
             const window = picker_presentation.edgeScrollPickerWindowFromStart(input.picker_items.len, window_start, input.picker_rows);
             var row = rows.picker_start;
+            const label_column_width = picker_presentation.annotatedLabelColumnWidth(input.picker_items, input.picker_annotations);
             for (input.picker_items[window.start..window.end], window.start..) |item, i| {
                 const annotation = if (i < input.picker_annotations.len) input.picker_annotations[i] else "";
-                var picker_row = try picker_presentation.composePickerOptionRowAnnotated(alloc, input.picker_kind, input.picker_start_col, item, annotation, i == selected, shell.layout.cols);
+                var picker_row = try picker_presentation.composePickerOptionRowAnnotated(alloc, input.picker_kind, input.picker_start_col, item, annotation, label_column_width, i == selected, shell.layout.cols);
                 try pushFooterBandRow(alloc, &frame, plan, row, &picker_row);
                 row += 1;
+            }
+            const picker_end = rows.picker_start + input.picker_rows;
+            if (input.picker_detail_lines.len > 0 and row < picker_end) {
+                if (picker_end - row > input.picker_detail_lines.len) row += 1;
+                for (input.picker_detail_lines) |detail| {
+                    if (row >= picker_end) break;
+                    var detail_row = try picker_presentation.composePickerDetailRow(alloc, input.picker_start_col, detail, shell.layout.cols);
+                    try pushFooterBandRow(alloc, &frame, plan, row, &detail_row);
+                    row += 1;
+                }
             }
         } else {
             var status_row = if (input.picker_kind == .file and ctx.file_completion_status != null)
@@ -973,7 +986,7 @@ pub fn composeFooterFrame(
         }
     }
 
-    const needs_bottom_divider = !input.input_visible or approval_active or question_active or compact_command_active or input.show_picker;
+    const needs_bottom_divider = !input.input_visible or approval_active or question_active or wait_card_active or compact_command_active or input.show_picker;
     var bottom_row: std.ArrayList(u8) = if (needs_bottom_divider)
         try row_text.composeDividerRow(alloc, shell.layout.cols)
     else
@@ -990,9 +1003,12 @@ pub fn composeFooterFrame(
     else if (compact_command_menu) |menu|
         try input_presentation.composeCompactCommandMenuHintRow(alloc, shell.layout.cols, menu)
     else if (input.show_picker and input.picker_kind == .skills)
-        try input_presentation.composeSkillsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeSkillsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, .{
+            .has_items = ctx.skills_menu.itemCount() > 0,
+            .can_tab = skill_runtime.skillMenuHasOtherSource(ctx.skills_menu.items, ctx.skills_menu.source_filter),
+        })
     else if (input.show_picker and input.picker_kind == .settings)
-        try input_presentation.composeSettingsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeSettingsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.settings_menu.models.active)
     else if (input.show_picker and input.picker_kind == .mcp and ctx.mcp_host_menu.active())
         try input_presentation.composeVariantHintRow(
             alloc,
@@ -1002,18 +1018,25 @@ pub fn composeFooterFrame(
         )
     else if (input.show_picker and input.picker_kind == .help)
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+    else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.folder_question != null)
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.folder_question_hint_variants)
     else if (input.show_picker and input.picker_kind == .sessions)
         try input_presentation.composeResumeMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .fork and ctx.fork_menu.question != null)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &fork_menu_presentation.question_hint_variants)
     else if (input.show_picker and input.picker_kind == .fork)
-        try input_presentation.composeForkMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &fork_menu_presentation.list_hint_variants)
     else if (input.show_picker and input.picker_kind == .agents)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, agents_menu_presentation.hintVariants(ctx.agents_menu))
     else if (input.show_picker and input.picker_kind == .models)
-        try input_presentation.composeModelsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeModelsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, .{
+            .has_items = ctx.model_menu.load_state == .ready and ctx.model_menu.filteredItemCount() > 0,
+            .can_tab = model_menu_presentation.hasOtherProvider(ctx.model_menu),
+        })
     else if (input.show_picker and input.picker_kind == .effort)
         try input_presentation.composeEffortMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+    else if (input.show_picker and input.picker_kind == .usage)
+        try input_presentation.composeUsageMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.usage_menu)
     else if (input.show_picker and input.picker_kind == .slash and input.slash_menu_layout != null)
         try input_presentation.composeSlashMenuHintRow(alloc, shell.layout.cols)
     else blk: {
@@ -1032,8 +1055,15 @@ pub fn composeFooterFrame(
     frame.danger_status_visible = danger_status_visible;
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
-    frame.cursor = .{ .row = cursor_row, .col = cursor_col };
-    if (!input.input_visible) frame.cursor_visible = false;
+    if (input.input_visible) {
+        frame.cursor = .{ .row = cursor_row, .col = cursor_col };
+    } else {
+        // Phone terminal apps scroll the view only far enough to keep the
+        // cursor above the on-screen keyboard, so a hidden cursor waits on the
+        // footer's last row to keep the whole prompt in view.
+        frame.cursor = .{ .row = lastFooterRowOnScreen(rows, shell.layout.rows), .col = 1 };
+        frame.cursor_visible = false;
+    }
     return frame;
 }
 
@@ -1053,7 +1083,7 @@ fn composeTranscriptViewerFooterFrame(
             // fx doctor names the session and the command that copies its
             // good turns; the scroll hint goes, as for a failed read, so it
             // fits 80 columns.
-            "part of older history couldn't be read · fx doctor · esc close"
+            "part of older history couldn't be read · " ++ doctor_areas.Area.command(.sessions) ++ " · esc close"
         else
             "esc close · pgup/pgdn scroll",
         .inline_mode => unreachable,
@@ -1064,6 +1094,8 @@ fn composeTranscriptViewerFooterFrame(
     // composer and to prompts. An armed Ctrl+C says so in their place.
     const keys = if (input.ctx.ctrl_c_pending) "press ctrl+c again to exit" else navigation;
     var keys_row: std.ArrayList(u8) = .empty;
+    // The push takes the row or frees it, and leaves it empty either way.
+    defer keys_row.deinit(alloc);
     if (width > 2) {
         try keys_row.appendSlice(alloc, "  ");
         try keys_row.appendSlice(alloc, ui_render.statusline_style);
@@ -1131,6 +1163,22 @@ fn composeAndPushVisibleInputRows(
     return placement;
 }
 
+fn composeAndPushUsageMenuRows(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    picker_start: u16,
+    picker_rows: u16,
+    cols: u16,
+    usage_menu: usage_presentation.Projection,
+) !void {
+    var menu_row_index: u16 = 0;
+    while (menu_row_index < picker_rows) : (menu_row_index += 1) {
+        var menu_row = try usage_presentation.composeRow(alloc, usage_menu, menu_row_index, picker_rows, cols);
+        try pushFooterBandRow(alloc, frame, plan, picker_start + menu_row_index, &menu_row);
+    }
+}
+
 fn pushFooterBandRow(
     alloc: Allocator,
     frame: *footer_viewport.ComposedFooterFrame,
@@ -1196,6 +1244,8 @@ fn pushQuestionPanelRows(
     while (row_index < row_count) : (row_index += 1) {
         const line = question_ui.nextPanelLine(text, &line_start);
         var row: std.ArrayList(u8) = .empty;
+        // The push takes the row or frees it, and leaves it empty either way.
+        defer row.deinit(alloc);
         try row_text.appendClipped(alloc, &row, line, width);
         try row.appendSlice(alloc, ui_render.reset_style);
         try pushFooterBandRow(alloc, frame, plan, start_row + row_index, &row);
@@ -1385,7 +1435,7 @@ test "transcript viewer footer says when older history could not load or is dama
         .{ .failed = true, .damaged = false, .text = "  couldn't load older history · pgup to retry · esc close" },
         // A failed read says to retry even when an earlier read hit damage.
         .{ .failed = true, .damaged = true, .text = "  couldn't load older history · pgup to retry · esc close" },
-        .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor · esc close" },
+        .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor sessions · esc close" },
         .{ .failed = false, .damaged = false, .text = "  esc close · pgup/pgdn scroll" },
     }) |case| {
         shell.transcript_archive_failed = case.failed;
@@ -1395,6 +1445,80 @@ test "transcript viewer footer says when older history could not load or is dama
         defer frame.deinit(alloc);
         try expectFrameRowTextTrimmed(&frame, frame_plan.paint.footer.hint, shell.layout.cols, case.text);
     }
+}
+
+fn composeFooterFrameAndFree(alloc: Allocator, shell: *TranscriptRuntime, planner_input: FooterPlannerInput) !void {
+    const frame_plan = planFooterPaint(shell, planner_input);
+    var frame = try composeFooterFrame(alloc, shell, planner_input, frame_plan.paint);
+    frame.deinit(alloc);
+}
+
+fn pushQuestionPanelRowsAndFree(alloc: Allocator, plan: PaintPlan, projection: question_state.Projection) !void {
+    var frame = footer_viewport.ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    try pushQuestionPanelRows(alloc, &frame, plan, plan.footer.hint, 3, projection, 200);
+}
+
+test "a footer row that runs out of memory before its push is freed" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 12,
+            .cols = 80,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 8,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(std.testing.allocator);
+    var ctx = testContext(&input);
+    ctx.transcript_depth = .full;
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = false,
+        .composer_top_chrome_rows = 0,
+        .picker_rows = 0,
+        .banner_active = false,
+        .allocated_rows = footer_layout.transcript_viewer_rows,
+    };
+    // The transcript viewer's keys row.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, planner_input });
+
+    // A question panel's rows. The writer of the panel's text reports a failed
+    // allocation as WriteFailed, which `checkAllAllocationFailures` does not
+    // take, so each allocation fails in turn here, and the leak check after
+    // the test finds a row that is not freed.
+    var prompt = question_state.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    // Rows long enough to grow their list after the first append.
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes, ship the release now", .description = "the gate passed on every check that the release needs" },
+        .{ .label = "No, wait for the next build", .description = "the macOS check still runs on the release branch" },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Should we ship the release that the team prepared for this week, now that the gate passed on every check and the notes for the changes that people will see are written and read?", .options = &options }};
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    const plan = planFooterPaint(&shell, planner_input).paint;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        pushQuestionPanelRowsAndFree(failing.allocator(), plan, prompt.projection().?) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => {},
+            else => return err,
+        };
+        if (!failing.has_induced_failure) break;
+    }
+    // The rows' own appends come after the panel's text.
+    try std.testing.expect(fail_index > 2);
 }
 
 test "footer paints an inline completion suffix without moving the composer cursor" {
@@ -1523,6 +1647,58 @@ test "steering banner keeps two clean lines and a composer gap in both delivery 
         try expectFrameRowTextTrimmed(&frame, banner + 2, shell.layout.cols, "");
         try expectFrameCellForeground(&frame, banner, shell.layout.cols, 1, .{ .indexed = if (waiting) 245 else 255 });
     }
+}
+
+test "a steering banner too short for its newest messages counts every one it hides" {
+    const alloc = std.testing.allocator;
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 16,
+            .cols = 60,
+            .content_bottom = 10,
+            .divider_top_row = 11,
+            .input_row = 12,
+            .divider_bottom_row = 13,
+            .hint_row = 14,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 4,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+
+    const messages = [_][]const u8{ "long-1\nmore", "long-2\nmore", "long-3\nmore", "long-4\nmore", "long-5\nmore" };
+    var ctx = testContext(&input);
+    ctx.steering_messages = &messages;
+    ctx.steering_waits_for_boundary = true;
+    // Five rows for the banner, after its composer gap: the count row and two messages of two rows each.
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .composer_top_chrome_rows = composerTopChromeRows(),
+        .picker_rows = 0,
+        .footer_extra_rows = 6,
+        .banner_active = true,
+        .banner_rows = 6,
+    };
+
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+
+    const banner = frame_plan.paint.footer.banner;
+    try expectFrameRowContains(&frame, banner, shell.layout.cols, "┋ … 3 more queued");
+    try expectFrameRowContains(&frame, banner + 1, shell.layout.cols, "┋ long-4");
+    try expectFrameRowContains(&frame, banner + 3, shell.layout.cols, "┋ long-5");
+    try expectFrameRowTextTrimmed(&frame, banner + 5, shell.layout.cols, "");
 }
 
 test "current composer renders a white connected rail across its rows" {

@@ -4,16 +4,19 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
-const submission_state = @import("../app/submission_state.zig");
+const wait_card = @import("../agent/wait_card.zig");
+const submission_state = @import("../session/submission_state.zig");
 const session_runtime = @import("../session/session.zig");
-const session_persistence = @import("../app/session_persistence.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const child_run_mod = @import("child_run.zig");
+const mcp_call_agent = @import("mcp_call_agent.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 
@@ -23,6 +26,26 @@ pub const max_history_turns: usize = 8;
 /// What an agent is to its host: a top-level fx instance, or a subagent an
 /// instance or another subagent started.
 pub const Role = enum { instance, subagent };
+
+/// A cancel whose "Cancelled" waits until the turn's durable cancel mark is
+/// synced, or the turn's own end is saved (D108,
+/// `tests/tla/recovery/Resume.tla` ShownCancelKept): the turn it cancelled,
+/// and where its "Cancelling…" shows.
+pub const CancelNotice = struct {
+    turn_id: u64,
+    shown_on: enum {
+        /// A line of its own, after the turn's text.
+        line,
+        /// The turn's running tools' rows.
+        tool_rows,
+        /// The question the turn waited on, as its resolution.
+        question,
+    },
+    /// What the main loop did with the turn's finish: saved its end in the
+    /// session's log, or did not, as after a failed write or a finish it
+    /// dropped. Only a saved end keeps the cancel without its mark.
+    end: enum { waiting, saved, not_saved } = .waiting,
+};
 
 pub const Agent = struct {
     /// The app that owns this agent, opaque because this folder never
@@ -34,8 +57,13 @@ pub const Agent = struct {
     worker_thread: ?std.Thread = null,
     worker: worker_runtime.WorkerRuntime = .{},
     stream: types.StreamState = .{},
+    /// The cancel whose transcript still says "Cancelling…", or null.
+    cancel_notice: ?CancelNotice = null,
     approval_prompt: approval_prompt.ApprovalPrompt = .{},
     question_prompt: question_prompt.QuestionPrompt = .{},
+    /// The card a view shows for a wait only the person can continue, while
+    /// the view holds it; empty on the subagent that waits.
+    wait_card_prompt: wait_card.WaitCardPrompt = .{},
     /// The work id the next prompt queued for this agent carries: main's
     /// message to a subagent, so its saved turn can be found. Set only
     /// while that prompt is queued. Borrowed.
@@ -58,6 +86,11 @@ pub const Agent = struct {
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     next_image_id: usize = 1,
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
+    /// Commands this agent started as monitors; they run in `managed_executions`.
+    monitors: monitor.Registry = .{},
+    /// What its commands' `fx mcp call` asks of this agent, which the app builds
+    /// on its own thread. Ended before `managed_executions` stops.
+    mcp_call: mcp_call_agent.McpCallAgent = .{},
     change_tracker: change_tracker.ChangeTracker = .{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     effort: types.ReasoningEffort = .auto,
@@ -71,6 +104,11 @@ pub const Agent = struct {
     total_web_search_requests: u64 = 0,
     /// A top-level instance, every one alike, or a subagent.
     role: Role = .instance,
+    /// Names this agent's screen for the app's whole run. Unlike the agent's
+    /// address, which an agent created after this one closes can take, no
+    /// later agent gets it again. 0 for the first instance; the app gives
+    /// every other agent the next number when it creates it.
+    screen_id: u64 = 0,
     /// Whether one of its turns was going when the host last looked, so the
     /// host can tell when one ends. Main loop only.
     was_working: bool = false,

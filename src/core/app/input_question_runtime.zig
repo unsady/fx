@@ -136,21 +136,36 @@ pub fn QuestionRuntime(comptime App: type) type {
         }
 
         fn finalizeQuestionTranscript(app: *App, agent: *AppAgent, cancelled: bool) !void {
-            const text = try question_ui.composeQuestionResolutions(
-                app.alloc,
-                &agent.question_prompt,
-                cancelled,
-                app.shell.layout.cols,
-            );
-            defer app.alloc.free(text);
-            try appendQuestionResolution(app, text, cancelled);
-        }
-
-        fn appendQuestionResolution(app: *App, body: []const u8, cancelled: bool) !void {
-            _ = if (cancelled)
-                try app.appendReplaceableTranscriptLineClassified(body, .question_resolution)
-            else
-                try app.appendReplaceableTranscriptLine(body);
+            // A turn whose session keeps the cancel's mark says "Cancelling…"
+            // until the mark is synced; the worker's tick then says
+            // "Cancelled" (D108, `tests/tla/recovery/Resume.tla`
+            // ShownCancelKept).
+            if (cancelled and comptime @hasField(AppAgent, "cancel_notice")) {
+                if (interrupt.cancelMarkDue(agent)) {
+                    const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
+                    defer app.alloc.free(text);
+                    _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                    agent.cancel_notice = .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question };
+                    app.shell.render_requests.request(.modal);
+                    return;
+                }
+            }
+            if (cancelled) {
+                const text = try question_ui.composeQuestionResolutions(
+                    app.alloc,
+                    &agent.question_prompt,
+                    true,
+                    app.shell.layout.cols,
+                );
+                defer app.alloc.free(text);
+                _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+            } else {
+                // The transcript keeps the answers, not rows, so the block
+                // re-wraps when the terminal is resized.
+                const answers = try question_ui.resolvedAnswers(app.alloc, &agent.question_prompt);
+                defer app.alloc.free(answers);
+                _ = try app.appendQuestionAnswers(answers);
+            }
             app.shell.render_requests.request(.modal);
         }
 
@@ -183,26 +198,16 @@ pub fn QuestionRuntime(comptime App: type) type {
                         try rerenderQuestionBlock(app);
                         return;
                     },
-                    .history_up => {
-                        agent.question_prompt.moveChoice(-1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
-                    .history_down => {
-                        agent.question_prompt.moveChoice(1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
                     else => {},
                 }
             }
 
             switch (action) {
-                .history_up, .cursor_up => {
+                .cursor_up => {
                     agent.question_prompt.moveChoice(-1);
                     try rerenderQuestionBlock(app);
                 },
-                .history_down, .cursor_down => {
+                .cursor_down => {
                     agent.question_prompt.moveChoice(1);
                     try rerenderQuestionBlock(app);
                 },

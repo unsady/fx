@@ -6,6 +6,8 @@
 //! billed, so its usage is tokens, shares of usage and limit windows.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 
@@ -253,11 +255,12 @@ pub fn surfaceLabel(key: []const u8) []const u8 {
 }
 
 /// `<breakdown_path>?start_date=YYYY-MM-DD`: `first_day` through today.
-pub fn breakdownPath(buf: []u8, first_day: i64) error{NoSpaceLeft}![]const u8 {
+pub fn breakdownPath(buf: []u8, first_day: i64) error{ NoSpaceLeft, YearOutOfRange }![]const u8 {
+    if (first_day > report.last_formattable_day) return error.YearOutOfRange;
     const epoch: std.time.epoch.EpochDay = .{ .day = @intCast(@max(first_day, 0)) };
     const year_day = epoch.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{s}?start_date={d}-{d:0>2}-{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{s}?start_date={d}-{d:0>2}-{d:0>2}", .{
         breakdown_path,
         year_day.year,
         month_day.month.numeric(),
@@ -346,7 +349,7 @@ pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
     if (root != .object) return error.InvalidResponse;
     const plan = try text(root.object.get("plan_type") orelse return error.InvalidResponse);
 
-    var limits: std.ArrayList(Limit) = .empty;
+    var limits: collections.List(Limit) = .empty;
     if (try limitOf(root.object.get("rate_limit"), "codex", now_ms)) |limit| try limits.append(alloc, limit);
     if (try limitOf(root.object.get("code_review_rate_limit"), "code review", now_ms)) |limit| try limits.append(alloc, limit);
     if (root.object.get("additional_rate_limits")) |extra| switch (extra) {
@@ -473,7 +476,7 @@ pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     if (stats.get("daily_usage_buckets")) |buckets| switch (buckets) {
         .null => {},
         .array => |items| {
-            var days: std.ArrayList(Day) = .empty;
+            var days: collections.List(Day) = .empty;
             for (items.items) |item| {
                 if (item != .object) return error.InvalidResponse;
                 const date = item.object.get("start_date") orelse return error.InvalidResponse;
@@ -521,7 +524,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
     const data = root.object.get("data") orelse return error.InvalidResponse;
     if (data != .array) return error.InvalidResponse;
 
-    var days: std.ArrayList(BreakdownDay) = .empty;
+    var days: collections.List(BreakdownDay) = .empty;
     for (data.array.items) |item| {
         if (item != .object) return error.InvalidResponse;
         const o = item.object;
@@ -532,7 +535,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
         if (o.get("models")) |list| switch (list) {
             .null => {},
             .array => |entries| {
-                var models: std.ArrayList(ModelValue) = .empty;
+                var models: collections.List(ModelValue) = .empty;
                 for (entries.items) |entry| {
                     if (entry != .object) return error.InvalidResponse;
                     const model = try optionalText(entry.object.get("model")) orelse continue;
@@ -549,7 +552,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
         if (o.get("product_surface_usage_values")) |values| switch (values) {
             .null => {},
             .object => |map| {
-                var surfaces: std.ArrayList(SurfaceValue) = .empty;
+                var surfaces: collections.List(SurfaceValue) = .empty;
                 var it = map.iterator();
                 while (it.next()) |entry| {
                     const value = try number(entry.value_ptr.*);
@@ -835,6 +838,17 @@ test "the breakdown gives each model's and surface's share of a period" {
     defer arena.deinit();
     const copy = try b.clone(arena.allocator());
     try testing.expectEqualStrings("gpt-6-luna", copy.days[1].models[2].model);
+}
+
+test "breakdownPath formats 9999-12-31 and refuses the day after instead of panicking" {
+    var buf: [160]u8 = undefined;
+    const last_day = 2_932_896; // 9999-12-31
+    try testing.expectEqualStrings(
+        "/backend-api/wham/usage/daily-token-usage-breakdown?start_date=9999-12-31",
+        try breakdownPath(&buf, last_day),
+    );
+    try testing.expectError(error.YearOutOfRange, breakdownPath(&buf, last_day + 1));
+    try testing.expectError(error.YearOutOfRange, breakdownPath(&buf, std.math.maxInt(i64)));
 }
 
 test "a malformed breakdown is rejected" {

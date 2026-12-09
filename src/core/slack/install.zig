@@ -1,9 +1,13 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const oauth = @import("../auth/oauth.zig");
 const io = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const browser = @import("../auth/browser_callback.zig");
+const login_flow = @import("../auth/login_flow.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const transport_mod = @import("../auth/oauth_transport.zig");
 const host = @import("../hosts/host.zig");
 const output = @import("../output/output_contracts.zig");
@@ -20,7 +24,7 @@ pub const Options = struct { action: Action, format: output.OutputFormat = .text
 pub fn parse(args: []const [:0]const u8) !Options {
     var action: ?Action = null;
     var format: output.OutputFormat = .text;
-    var parser: cli_flags.Parser = .init(&command_specs.slack_options, args);
+    var parser: cli_flags.Parser = .init(command_specs.packed_slack_options, args);
     while (parser.next() catch return error.InvalidSlackArguments) |item| switch (item) {
         .positional => |word| {
             if (action != null) return error.InvalidSlackArguments;
@@ -68,11 +72,15 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         if (!std.mem.eql(u8, value.bridge_origin, origin)) return error.SlackInstallationOriginMismatch;
     }
     if (action == .refresh and previous == null) return error.SlackInstallationMissing;
-    const config_url = try alloc.print("{s}/api/slack/install/config", .{origin});
-    const config = (try json_decode.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
+    // Checked before the config request, so a hung-up terminal ends the install with no request.
+    if (action == .install) try failIfTerminalsHungUp();
+    const config_url = try fmt_rt.allocPrint(alloc, "{s}/api/slack/install/config", .{origin});
+    // fx.sh answers with JSON strings, which `validate_config` then checks,
+    // so a field as an array of numbers is refused.
+    const config = (try json_decode.text_only.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null, .stops_at_cancel), .{ .allocate = .alloc_always })).value;
     try validate_config(config);
-    const token_url = if (test_origin(origin)) try alloc.print("{s}/api/oauth.v2.access", .{origin}) else "https://slack.com/api/oauth.v2.access";
-    const identity_url = if (test_origin(origin)) try alloc.print("{s}/api/auth.test", .{origin}) else "https://slack.com/api/auth.test";
+    const token_url = if (test_origin(origin)) try fmt_rt.allocPrint(alloc, "{s}/api/oauth.v2.access", .{origin}) else "https://slack.com/api/oauth.v2.access";
+    const identity_url = if (test_origin(origin)) try fmt_rt.allocPrint(alloc, "{s}/api/auth.test", .{origin}) else "https://slack.com/api/auth.test";
     var form: std.Io.Writer.Allocating = .init(alloc);
     try append(&form.writer, "client_id", config.client_id, true);
     var accepted: ?browser.Accepted(oauth.FormCallback) = null;
@@ -89,20 +97,22 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var entropy: [32]u8 = undefined;
         try io.getIo().randomSecure(&entropy);
         var verifier_buf: [43]u8 = undefined;
-        const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &entropy);
+        const verifier = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&verifier_buf, &entropy);
         defer std.crypto.secureZero(u8, @volatileCast(verifier_buf[0..]));
         defer std.crypto.secureZero(u8, @volatileCast(entropy[0..]));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
         var challenge_buf: [43]u8 = undefined;
-        const challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &digest);
+        const challenge = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&challenge_buf, &digest);
         try io.getIo().randomSecure(&entropy);
         var state_buf: [43]u8 = undefined;
-        const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &entropy);
-        const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
-        try std.Io.File.stderr().writeStreamingAll(io.getIo(), "Authorize the workspace installation in your browser. Keep fx running.\n");
+        const state = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&state_buf, &entropy);
+        const start_url = try fmt_rt.allocPrint(alloc, "{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
+        // Checked before the message, so a hung-up terminal ends quietly with no output and no browser.
+        try failIfTerminalsHungUp();
+        try writeProgress("Authorize the workspace installation in your browser. Keep fx running.\n");
         if (io.getenv("FX_NO_OPEN_BROWSER") != null or !try opener.open(alloc, start_url)) {
-            try std.Io.File.stderr().writeStreamingAll(io.getIo(), try alloc.print("Open on this computer: {s}\n", .{start_url}));
+            try writeProgress(try fmt_rt.allocPrint(alloc, "Open on this computer: {s}\n", .{start_url}));
         }
         var context = oauth.FormCallbackContext{
             .expected_state = state,
@@ -113,6 +123,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var cancelled: std.atomic.Value(bool) = .init(false);
         while (accepted == null) {
             if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
+            try failIfTerminalsHungUp();
             accepted = try browser.await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, &cancelled, null, origin);
         }
         if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
@@ -129,22 +140,42 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         try append(&form.writer, "refresh_token", refresh, false);
     }
     const issued_at = io.milliTimestamp();
-    const exchange = try request(alloc, transport, .post_form, token_url, form.written(), null);
+    const exchange = try request(alloc, transport, .post_form, token_url, form.written(), null, .runs_once_sent);
     var record = try installation(alloc, exchange, config, origin, if (action == .refresh) previous else null, issued_at);
-    const authorization = try alloc.print("Bearer {s}", .{record.access_token});
-    const identity = try request(alloc, transport, .post_form, identity_url, "", authorization);
+    const authorization = try fmt_rt.allocPrint(alloc, "Bearer {s}", .{record.access_token});
+    const identity = try request(alloc, transport, .post_form, identity_url, "", authorization, .runs_once_sent);
     try validate_identity(alloc, identity, &record, if (action == .refresh) previous else null);
     var serialized: std.Io.Writer.Allocating = .init(alloc);
-    try std.json.Stringify.value(record, .{}, &serialized.writer);
+    try text_utils.writeJsonCompact(record, &serialized.writer);
     try io.durableReplaceVerified(alloc, &dir, "installation.json", serialized.written());
     saved = true;
     return snapshot(action, record);
 }
 
+/// Writes a prompt to stderr, which carries it because `--json` owns stdout. A
+/// terminal that hung up ends the run, and so does a closed reader, as the
+/// `login` writes do (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn writeProgress(text: []const u8) !void {
+    std.Io.File.stderr().writeStreamingAll(io.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
+}
+
+/// Ends the browser wait when stdin, stdout, or stderr is a terminal that hung
+/// up. stdin and stdout are checked as `login` checks them; stderr is checked
+/// too, because the prompt goes there.
+fn failIfTerminalsHungUp() error{TerminalHungUp}!void {
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    if (terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO)) return error.TerminalHungUp;
+}
+
 fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool) !void {
     var buffer: [1024]u8 = undefined;
     var writer = stream.writer(io.getIo(), &buffer);
-    try writer.interface.print(
+    try fmt_rt.print(
+        &writer.interface,
         "HTTP/1.1 303 See Other\r\n" ++
             "Location: {s}/api/slack/install/complete?result={s}\r\n" ++
             "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n" ++
@@ -156,12 +187,31 @@ fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool
 
 fn test_origin(value: []const u8) bool {
     if (!std.mem.startsWith(u8, value, "http://127.0.0.1:")) return false;
-    const port = std.fmt.parseInt(u16, value[17..], 10) catch return false;
+    const digits = value[17..];
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return false;
     return port >= 1024;
 }
 
-fn request(alloc: Allocator, transport: transport_mod.Provider, method: transport_mod.Method, url: []const u8, payload: ?[]const u8, authorization: ?[]const u8) ![]u8 {
-    var response = try transport.execute(alloc, .{ .method = method, .url = url, .payload = payload, .authorization = authorization, .deadline = .{ .raw = std.Io.Clock.awake.now(io.getIo()).addDuration(.fromSeconds(15)), .clock = .awake } });
+/// How a cancel from the caller's transport ends a request.
+const OnCancel = enum {
+    stops_at_cancel,
+    /// The code or refresh exchange and the identity check after it. Once
+    /// the exchange is sent, Slack has spent the code or rotated the refresh
+    /// token, so both run to their end and the new tokens are saved
+    /// (`transport_mod.Request.outlives_cancel`).
+    runs_once_sent,
+};
+
+fn request(alloc: Allocator, transport: transport_mod.Provider, method: transport_mod.Method, url: []const u8, payload: ?[]const u8, authorization: ?[]const u8, on_cancel: OnCancel) ![]u8 {
+    var response = try transport.execute(alloc, .{
+        .method = method,
+        .url = url,
+        .payload = payload,
+        .authorization = authorization,
+        .deadline = .{ .raw = std.Io.Clock.awake.now(io.getIo()).addDuration(.fromSeconds(15)), .clock = .awake },
+        .outlives_cancel = on_cancel == .runs_once_sent,
+    });
     if (response.disposition != .accepted or response.body.len > 65536) {
         response.deinit(alloc);
         return error.SlackRequestFailed;
@@ -262,10 +312,84 @@ fn load(alloc: Allocator, dir: *io.VerifiedDir) !?Installation {
     const stat = try file.stat(io.getIo());
     if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o777 != 0o600) return error.UnsafeSlackCredentialFile;
     const bytes = try io.readFileToEnd(alloc, &file, 65536);
-    const record = (try json_decode.parseFromSlice(Installation, alloc, bytes, .{ .allocate = .alloc_always })).value;
+    return try decode(alloc, bytes);
+}
+
+/// The installation a saved `installation.json` holds, when fx could have
+/// written it. Every text fx saves here is visible ASCII (`string`,
+/// `validate_config`), written as a JSON string, so one saved as an array of
+/// numbers is not fx's. The result belongs to `alloc`, an arena.
+fn decode(alloc: Allocator, bytes: []const u8) !Installation {
+    const record = (try json_decode.text_only.parseFromSlice(Installation, alloc, bytes, .{ .allocate = .alloc_always })).value;
     if (record.version != 1 or !valid_id(record.app_id, "A") or !valid_id(record.team_id, "T") or !valid_id(record.bot_user_id, "UW") or !valid_id(record.bot_id, "B") or !valid_id(record.installed_by, "UW") or !std.mem.eql(u8, record.scope, bot_scope) or record.access_token.len == 0 or
         (record.refresh_token != null) != (record.expires_at_ms != null) or (record.refresh_token != null) != (record.refresh_expires_at_ms != null)) return error.InvalidSlackCredentialFile;
     return record;
+}
+
+/// The most bytes of a saved installation.json the fuzz test reads. A longer one reads as empty.
+const fuzz_input_buffer_bytes = 8192;
+
+/// A fuzzed `installation.json`: it loads or is refused, and one that loads
+/// writes back as fx saves it, with every text a JSON string, to bytes that
+/// load the same.
+fn fuzzDecode(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [fuzz_input_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const record = decode(alloc, buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    var saved: std.Io.Writer.Allocating = .init(alloc);
+    try text_utils.writeJsonCompact(record, &saved.writer);
+    _ = try json_decode.text_only.parseFromSliceLeaky(Installation, alloc, saved.written(), .{});
+    const again = try decode(alloc, saved.written());
+    try std.testing.expectEqualDeep(record, again);
+    var resaved: std.Io.Writer.Allocating = .init(alloc);
+    try text_utils.writeJsonCompact(again, &resaved.writer);
+    try std.testing.expectEqualStrings(saved.written(), resaved.written());
+}
+
+test "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same" {
+    const fields = "\"bridge_origin\":\"https://fx.sh\",\"client_id\":\"123.456\",\"app_id\":\"A1\",\"team_id\":\"T1\",\"bot_user_id\":\"U1\",\"bot_id\":\"B1\",\"installed_by\":\"U2\",\"scope\":\"" ++ bot_scope ++ "\"";
+    try std.testing.fuzz({}, fuzzDecode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxe.xoxb-1\",\"refresh_token\":\"xoxe-1\",\"expires_at_ms\":1700000000000,\"refresh_expires_at_ms\":1702592000000}",
+            // A token as an array of its bytes, and one that is not UTF-8,
+            // which fx never writes.
+            "{\"version\":1," ++ fields ++ ",\"access_token\":[120,111,120,98],\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            "{\"version\":1," ++ fields ++ ",\"access_token\":[255],\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            // A refresh token with no expiry, and another version.
+            "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":\"xoxe-1\",\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            "{\"version\":2," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+        }) ++ @import("fuzz_corpus").slack_installation.*),
+    });
+}
+
+test "every saved input of the slack_installation fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").slack_installation, fuzz_input_buffer_bytes);
+}
+
+test "a saved Slack installation loads only as fx writes it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const fields = "\"bridge_origin\":\"https://fx.sh\",\"client_id\":\"123.456\",\"app_id\":\"A1\",\"team_id\":\"T1\",\"bot_user_id\":\"U1\",\"bot_id\":\"B1\",\"installed_by\":\"U2\",\"scope\":\"" ++ bot_scope ++ "\"";
+    const record = try decode(alloc, "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}");
+    try std.testing.expectEqualStrings("xoxb-1", record.access_token);
+    try std.testing.expectEqualStrings("U2", record.installed_by);
+    for ([_][]const u8{
+        "{\"version\":1," ++ fields ++ ",\"access_token\":[120,111,120,98],\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+        "{\"version\":1," ++ fields ++ ",\"access_token\":\"\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+        "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":\"xoxe-1\",\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+    }) |bytes| {
+        if (decode(alloc, bytes)) |_| return error.TestUnexpectedResult else |_| {}
+    }
 }
 
 fn snapshot(action: Action, record: ?Installation) output.SlackSnapshot {

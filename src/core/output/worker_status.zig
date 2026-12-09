@@ -174,19 +174,19 @@ test "worker status shows the recovery module's text behind the sign its kind ca
     var state: State = .none;
     state.set_route_recovery(.{
         .kind = .waiting,
-        .text = testText("Connection lost · next try in 4s · attempt 2 · 12s"),
+        .text = testText("Connection lost · retrying in 4s (try 3) · 12s"),
         .attempt = 2,
     });
-    try expectLabel(&state, "⚠ Connection lost · next try in 4s · attempt 2 · 12s", null, .warning);
+    try expectLabel(&state, "⚠ Connection lost · retrying in 4s (try 3) · 12s", null, .warning);
 
     // A resend wears the thinking row's bullet in its live tone. Each refresh
     // from the module replaces the row; nothing counts locally.
     state.set_route_recovery(.{
         .kind = .retrying,
-        .text = testText("Connection lost · retrying · attempt 2 · 14s"),
+        .text = testText("Connection lost · retrying (try 2) · 14s"),
         .attempt = 2,
     });
-    try expectLabel(&state, "• Connection lost · retrying · attempt 2 · 14s", null, .live);
+    try expectLabel(&state, "• Connection lost · retrying (try 2) · 14s", null, .live);
 
     state.set_route_recovery(.{
         .kind = .need_user,

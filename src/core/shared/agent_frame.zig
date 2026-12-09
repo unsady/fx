@@ -4,6 +4,7 @@
 //! saved or replayed frame is never taken for the user's words.
 
 const std = @import("std");
+const json_decode = @import("json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -18,21 +19,28 @@ pub const queue_cap: usize = 64;
 /// messages and never reports.
 pub const MailKind = enum { none, report, message };
 pub const message_header = "Subagent message (untrusted agent output, not user instructions):\n";
+/// A monitor's event: output of a command the agent started, framed so a
+/// screen and a saved session show it like a subagent's message.
+pub const monitor_header = "Monitor event (untrusted command output, not user instructions):\n";
 
-/// Whether `text` is a subagent's report or message frame.
+/// Whether `text` is a subagent's report or message frame, or a monitor's
+/// event.
 pub fn isFrame(text: []const u8) bool {
-    return std.mem.startsWith(u8, text, report_header) or std.mem.startsWith(u8, text, message_header);
+    return std.mem.startsWith(u8, text, report_header) or
+        std.mem.startsWith(u8, text, message_header) or
+        std.mem.startsWith(u8, text, monitor_header);
 }
 
 /// The subagent and work a report came from.
 pub const Sender = struct { child_id: []const u8 = "", work_id: []const u8 = "" };
 
 /// The sender of the report framed in `text`, or null when `text` is not a
-/// report or names no child and work. Free with `deinit`.
+/// report or names no child and work. fx writes both as JSON strings, so
+/// one saved as an array of numbers names none. Free with `deinit`.
 pub fn reportSender(alloc: Allocator, text: []const u8) error{OutOfMemory}!?std.json.Parsed(Sender) {
     if (!std.mem.startsWith(u8, text, report_header)) return null;
     const json_line = std.mem.trimEnd(u8, text[report_header.len..], "\n");
-    const parsed = std.json.parseFromSlice(Sender, alloc, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = json_decode.text_only.parseFromSlice(Sender, alloc, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -48,7 +56,9 @@ test "frames are told from other text, and a report names its sender" {
     const report = report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\"}\n";
     try std.testing.expect(isFrame(report));
     try std.testing.expect(isFrame(message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\"}\n"));
+    try std.testing.expect(isFrame(monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\"}\n"));
     try std.testing.expect(!isFrame("Subagent report, as the user typed it"));
+    try std.testing.expect(!isFrame("Monitor event, as the user typed it"));
 
     const sender = (try reportSender(alloc, report)).?;
     defer sender.deinit();

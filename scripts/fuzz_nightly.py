@@ -14,6 +14,10 @@ the output folder with the log and `result.json`.
 `report` opens the target's GitHub issue, or comments on it when one is
 already open.
 
+`check` runs one Debug fuzz search (`zig build fuzz --fuzz=<iterations>`,
+without `-Doptimize=`) and verifies the registered `Fuzz test:` and a
+non-zero `Coverage:` line, used by `.github/workflows/fuzz-debug-search.yml`.
+
 Two Zig 0.17 behaviors shape this script. `zig build --fuzz` exits 0 even
 when it finds a failure, so a round is judged by its `error: test` line. The
 input it copies to `.zig-cache/f/crash` can be empty, so the inputs are also
@@ -26,15 +30,17 @@ import argparse
 import dataclasses
 import hashlib
 import json
-import os
+import math
 import pathlib
 import re
-import signal
 import struct
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+
+from scripts import child_process
+from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY_PATH = pathlib.PurePosixPath("tests/fuzz/targets.json")
@@ -43,20 +49,36 @@ CORPUS_PATH = pathlib.PurePosixPath("tests/fuzz/corpus")
 # Zig 0.17 `std.Build.abi.fuzz.MmapInputHeader`, little-endian: pc_digest
 # (u64), instance_id (u32), test_i (u32), len (u32). The input follows it.
 INPUT_HEADER = struct.Struct("<QIII")
+# Zig 0.17 `std.Build.abi.fuzz.SeenPcsHeader`, at the start of each coverage
+# file in the cache's `v` folder: n_runs, unique_runs, and pcs_len, each a
+# usize, little-endian on the 64-bit hosts that fuzz. The test process adds
+# one to n_runs for each run of the fuzz test (`lib/fuzzer.zig` `Fuzzer.run`).
+COVERAGE_HEADER = struct.Struct("<QQQ")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
+DEFAULT_CHECK_ITERATIONS = 1000
 # Compiling the instrumented test binary has taken up to about seven minutes
 # on a hosted runner, so it gets its own limit instead of a round's.
 DEFAULT_BUILD_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_ROUND_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REPLAY_TIMEOUT_SECONDS = 10 * 60
+# How long one `gh` call may take, so a network that does not answer fails the
+# report instead of the job's own time limit.
+GH_SECONDS = 2 * 60
 
 STATUS_OK = "ok"
 STATUS_FAILURE = "failure"
 STATUS_HANG = "hang"
 STATUS_BUILD_ERROR = "build-error"
 STATUS_MISSING_TEST = "missing-test"
+STATUS_ZERO_COVERAGE = "zero-coverage"
+
+COVERAGE_LINE = re.compile(r"^Coverage:\s+(?:\d+/\d+\s+->\s+)?(?P<covered>\d+)/(?P<total>\d+)\b")
+# The lines of the report `zig build fuzz --fuzz=N` prints at its end: its
+# header, then one entry for each fuzz test it heard from.
+REPORT_HEADER = "======= FUZZING REPORT ======="
+REPORT_ENTRY = 'Fuzz test: "'
 
 
 class FuzzNightlyError(Exception):
@@ -116,37 +138,53 @@ def matrix_names(targets: Sequence[Target], only: str = "") -> list[str]:
     return [target.name for target in targets]
 
 
-def fuzz_command(name: str, iterations: int | None) -> list[str]:
+def fuzz_command(
+    name: str,
+    iterations: int | None,
+    *,
+    optimize: str | None = "ReleaseSafe",
+) -> list[str]:
     """`zig build fuzz` for one target. Without iterations it only replays the
     target's saved inputs."""
-    command = ["zig", "build", "fuzz", "-Doptimize=ReleaseSafe", f"-Dfuzz-target={name}"]
+    command = ["zig", "build", "fuzz"]
+    if optimize is not None:
+        command.append(f"-Doptimize={optimize}")
+    command.append(f"-Dfuzz-target={name}")
     if iterations is not None:
         command.append(f"--fuzz={iterations}")
     return command
 
 
 def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Outcome:
-    """Runs `command` in its own process group, so a timeout also stops the
-    fuzzer processes the build runner started."""
-    process = subprocess.Popen(
-        list(command),
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
+    """Runs `command` in its own process group, so a timeout, Ctrl-C, or
+    SIGTERM also stops the fuzzer processes the build runner started."""
     try:
-        output, _ = process.communicate(timeout=timeout)
-        return Outcome(output, process.returncode)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-        return Outcome(output, None)
+        done = child_process.run(
+            list(command), timeout_s=timeout, cwd=cwd, stderr=subprocess.STDOUT, text=True, errors="replace"
+        )
+    except subprocess.TimeoutExpired as late:
+        return Outcome(late.output or "", None)
+    except OSError as error:
+        # A tool that cannot start, such as one whose interpreter is missing,
+        # fails the run with the reason, not a traceback.
+        raise FuzzNightlyError(f"cannot run {command[0]}: {error.strerror or error}") from None
+    return Outcome(done.stdout, done.returncode)
 
 
-def classify(outcome: Outcome, test: str) -> str:
+def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
+    """How one `zig build fuzz` run of `test` ended. A run that exits 0 found
+    no failure. It is a clean run only when the test ran, which `ran` says
+    (`fuzz_run` reads it from the coverage files' run counts), and its report
+    names the test or has no entry at all; else it is missing-test.
+
+    A test that skips in fuzz mode, such as with `error.SkipZigTest`, runs
+    nothing, but its report still names it. A report with no entry at all
+    comes from Zig 0.17's build runner (`lib/compiler/Maker/Step/Run.zig`,
+    `FuzzTestRunner.listen`), which stops reading the test process once its
+    stderr ends, so the message that names the test can be left unread when
+    the process exits right after it sends it, as a one-iteration run can. A
+    test that returns before it fuzzes leaves the same empty report, but runs
+    nothing."""
     if outcome.returncode is None:
         return STATUS_HANG
     lines = outcome.output.splitlines()
@@ -154,9 +192,73 @@ def classify(outcome: Outcome, test: str) -> str:
         return STATUS_FAILURE
     if outcome.returncode != 0:
         return STATUS_BUILD_ERROR
-    if not any(line.startswith('Fuzz test: "') and test in line for line in lines):
+    if not ran:
         return STATUS_MISSING_TEST
-    return STATUS_OK
+    entries = [line for line in lines if line.startswith(REPORT_ENTRY)]
+    if any(test in line for line in entries):
+        return STATUS_OK
+    if not entries and REPORT_HEADER in lines:
+        return STATUS_OK
+    return STATUS_MISSING_TEST
+
+
+def run_counts(cache: pathlib.Path) -> dict[str, int]:
+    """The run count of each coverage file in `cache`'s `v` folder, by name."""
+    counts: dict[str, int] = {}
+    folder = cache / "v"
+    if not folder.is_dir():
+        return counts
+    for path in folder.iterdir():
+        if not path.is_file():
+            continue
+        with path.open("rb") as file:
+            header = file.read(COVERAGE_HEADER.size)
+        if len(header) == COVERAGE_HEADER.size:
+            counts[path.name] = COVERAGE_HEADER.unpack(header)[0]
+    return counts
+
+
+def fuzz_run(
+    target: Target,
+    root: pathlib.Path,
+    iterations: int,
+    timeout: float,
+    runner: Runner,
+    *,
+    optimize: str | None = "ReleaseSafe",
+) -> tuple[str, Outcome]:
+    """Runs `zig build fuzz` on `target` and classifies how it ended. The
+    test ran when a coverage file's run count grew while it ran: the test
+    process writes that count, and the build runner can lose its report."""
+    cache = root / ".zig-cache"
+    before = run_counts(cache)
+    outcome = runner(fuzz_command(target.name, iterations, optimize=optimize), root, timeout)
+    ran = any(count > before.get(name, 0) for name, count in run_counts(cache).items())
+    return classify(outcome, target.test, ran=ran), outcome
+
+
+def has_nonzero_coverage(output: str) -> bool:
+    for line in output.splitlines():
+        match = COVERAGE_LINE.match(line)
+        if match and int(match.group("covered")) > 0 and int(match.group("total")) > 0:
+            return True
+    return False
+
+
+def check_debug_fuzz(
+    target: Target,
+    root: pathlib.Path,
+    *,
+    iterations: int = DEFAULT_CHECK_ITERATIONS,
+    timeout: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
+    runner: Runner = run_process,
+) -> tuple[str, Outcome]:
+    if iterations <= 0:
+        raise FuzzNightlyError("iterations must be positive")
+    status, outcome = fuzz_run(target, root, iterations, timeout, runner, optimize=None)
+    if status == STATUS_OK and not has_nonzero_coverage(outcome.output):
+        status = STATUS_ZERO_COVERAGE
+    return status, outcome
 
 
 def clear_fuzzer_inputs(cache: pathlib.Path) -> None:
@@ -257,16 +359,14 @@ def fuzz_target(
     rounds = 0
     # One iteration compiles the binary that every round reuses. A build that
     # runs out of time has not started fuzzing, so it is not a hang.
-    outcome = runner(fuzz_command(target.name, 1), root, build_timeout)
-    status = classify(outcome, target.test)
+    status, outcome = fuzz_run(target, root, 1, build_timeout, runner)
     if status == STATUS_HANG:
         status = STATUS_BUILD_ERROR
     log.append(f"=== build: {status} ===\n{outcome.output}")
     print(f"{target.name}: build: {status}", flush=True)
     while status == STATUS_OK:
-        outcome = runner(fuzz_command(target.name, target.iterations), root, round_timeout)
+        status, outcome = fuzz_run(target, root, target.iterations, round_timeout, runner)
         rounds += 1
-        status = classify(outcome, target.test)
         log.append(f"=== round {rounds}: {status} ===\n{outcome.output}")
         print(f"{target.name}: round {rounds}: {status}", flush=True)
         if clock() >= deadline:
@@ -304,12 +404,16 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         STATUS_FAILURE: f"found an input that fails `{result['test']}`",
         STATUS_HANG: (
             f"found an input that hangs `{result['test']}`: a round ran past "
-            f"{int(result['round_timeout_seconds'])} seconds"
+            f"{int(result.get('round_timeout_seconds', 0))} seconds"
         ),
         STATUS_BUILD_ERROR: "could not build or start the fuzz target",
         STATUS_MISSING_TEST: (
             f"ran no fuzz test named `{result['test']}`, so the entry in "
             f"`{REGISTRY_PATH}` no longer matches a test"
+        ),
+        STATUS_ZERO_COVERAGE: (
+            f"ran `{result['test']}` with no coverage, so the fuzzer had "
+            "nothing to guide its search"
         ),
     }.get(status, "failed before it started fuzzing")
     lines = [
@@ -319,6 +423,8 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         f"- Commit: `{commit}`",
         f"- Rounds: {result['rounds']}",
     ]
+    if result.get("unreadable"):
+        lines.append("- Result: `result.json` in the artifact could not be read, so the run is reported as one that did not start.")
     reproducer = result.get("reproducer")
     if reproducer:
         lines += [
@@ -335,25 +441,70 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         lines += [
             "- Reproducer: none of the recovered inputs reproduced it on replay. `fuzz.log` in the artifact has the failure.",
         ]
+    elif status == "setup" and not result.get("unreadable"):
+        # The run stopped before it wrote result.json; fuzz.log may or may not
+        # be there, but the workflow run's log has the output either way.
+        lines += ["", "The run wrote no `result.json`; the workflow run's log has the output."]
     else:
         lines += ["", "`fuzz.log` in the artifact has the output."]
     return "\n".join(lines) + "\n"
 
 
 def read_result(out_dir: pathlib.Path, target: str) -> dict:
+    """The run's `result.json`, or, when the run wrote none or one that
+    `issue_body` cannot read, the result of a run that did not start."""
+    not_started = {"target": target, "test": "", "status": "setup", "rounds": 0, "reproducer": None}
     path = out_dir / "result.json"
-    if path.is_file():
-        return json.loads(path.read_text())
-    return {"target": target, "test": "", "status": "setup", "rounds": 0, "reproducer": None}
+    if not path.is_file():
+        return not_started
+    try:
+        result = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        # A file that cannot be read, or not JSON, such as a file cut short
+        # or bytes that are not UTF-8.
+        result = None
+    if not _is_result(result):
+        return {**not_started, "unreadable": True}
+    return result
+
+
+def _is_result(value: object) -> bool:
+    """Whether `value` holds each field `issue_body` reads, with the type
+    `fuzz_target` writes."""
+    if not isinstance(value, dict):
+        return False
+    rounds = value.get("rounds")
+    timeout = value.get("round_timeout_seconds", 0)
+    reproducer = value.get("reproducer")
+    return (
+        all(isinstance(value.get(field), str) for field in ("target", "test", "status"))
+        # JSON's true and false load as bool, which isinstance counts as int.
+        and isinstance(rounds, int)
+        and not isinstance(rounds, bool)
+        # JSON can hold NaN and Infinity, which int() refuses.
+        and isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and math.isfinite(timeout)
+        and (reproducer is None or isinstance(reproducer, str))
+    )
 
 
 GhRunner = Callable[[Sequence[str], str | None], str]
 
 
 def run_gh(args: Sequence[str], stdin: str | None) -> str:
-    completed = subprocess.run(
-        ["gh", *args], input=stdin, text=True, capture_output=True, check=True
-    )
+    try:
+        completed = child_process.run(
+            ["gh", *args], timeout_s=GH_SECONDS, input=stdin, text=True, check=True
+        )
+    except subprocess.TimeoutExpired:
+        raise FuzzNightlyError(f"gh {args[0]} did not finish in {GH_SECONDS} s") from None
+    except OSError as error:
+        raise FuzzNightlyError(f"cannot run gh {args[0]}: {error.strerror or error}") from None
+    except subprocess.CalledProcessError as error:
+        # main prints it through show_error, which makes gh's words safe.
+        reason = (error.stderr or "").strip()
+        raise FuzzNightlyError(f"gh {args[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
     return completed.stdout
 
 
@@ -365,7 +516,10 @@ def report(
     commit: str,
     gh: GhRunner = run_gh,
 ) -> str:
-    """Comments on the target's open issue, or opens one. Returns the action."""
+    """Comments on the target's open issue, or opens one. Returns the action.
+    A run that passed has nothing to report, so it touches no issue."""
+    if result["status"] == STATUS_OK:
+        return "nothing to report: the run passed"
     title = issue_title(result["target"])
     body = issue_body(result, run_url, commit)
     listed = gh(
@@ -383,6 +537,25 @@ def report(
     return "opened an issue"
 
 
+def _run_debug_check(
+    target_name: str,
+    iterations: int,
+) -> int:
+    target = find_target(load_targets(), target_name)
+    status, outcome = check_debug_fuzz(
+        target, REPO_ROOT, iterations=iterations, runner=run_process
+    )
+    if outcome.output:
+        sys.stdout.write(outcome.output)
+        if not outcome.output.endswith("\n"):
+            sys.stdout.write("\n")
+    if status != STATUS_OK:
+        # The target's name comes from tests/fuzz/targets.json.
+        print(f"error: Debug fuzz check failed ({display(status)}) for {display(target.name)}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m scripts.fuzz_nightly")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -393,8 +566,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run = commands.add_parser("run", help="fuzz one target")
     run.add_argument("--target", required=True)
     run.add_argument("--out", required=True, type=pathlib.Path)
-    run.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_SECONDS)
-    run.add_argument("--round-timeout-seconds", type=float, default=DEFAULT_ROUND_TIMEOUT_SECONDS)
+    run.add_argument("--budget-seconds", type=child_process.time_limit_option, default=DEFAULT_BUDGET_SECONDS)
+    run.add_argument("--round-timeout-seconds", type=child_process.time_limit_option, default=DEFAULT_ROUND_TIMEOUT_SECONDS)
 
     report_parser = commands.add_parser("report", help="open or update the target's issue")
     report_parser.add_argument("--target", required=True)
@@ -403,12 +576,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_parser.add_argument("--run-url", required=True)
     report_parser.add_argument("--commit", required=True)
 
+    check = commands.add_parser("check", help="run one Debug fuzz search and verify output and coverage")
+    check.add_argument("--target", required=True)
+    check.add_argument("--iterations", type=int, default=DEFAULT_CHECK_ITERATIONS)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "matrix":
             names = matrix_names(load_targets(), args.only)
             print(f"targets={json.dumps(names)}")
             return 0
+        if args.command == "check":
+            return _run_debug_check(args.target, args.iterations)
         if args.command == "run":
             target = find_target(load_targets(), args.target)
             result = fuzz_target(
@@ -423,7 +602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(report(result, repo=args.repo, run_url=args.run_url, commit=args.commit))
         return 0
     except FuzzNightlyError as error:
-        print(f"error: {error}", file=sys.stderr)
+        show_error("error", error)
         return 2
 
 

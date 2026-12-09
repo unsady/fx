@@ -1,20 +1,26 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
+const gemini_api_key = @import("gemini_api_key.zig");
+const google_oauth = @import("google_oauth.zig");
+const google_session = @import("google_session.zig");
 const grok_oauth = @import("grok_oauth.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
+const native_keychain = @import("../hosts/native_keychain.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
-const provider_keys = @import("provider_keys.zig");
 const oauth = @import("oauth.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
+const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
 
 pub const Source = types.CredentialSource;
@@ -65,6 +71,8 @@ pub const CatalogAuthenticatedSource = enum {
     stored_key,
     chatgpt_subscription,
     grok_subscription,
+    gemini_api_key,
+    google_subscription,
 
     fn credentialSource(self: CatalogAuthenticatedSource) Source {
         return switch (self) {
@@ -74,6 +82,8 @@ pub const CatalogAuthenticatedSource = enum {
             .stored_key => .stored_key,
             .chatgpt_subscription => .chatgpt_subscription,
             .grok_subscription => .grok_subscription,
+            .gemini_api_key => .gemini_api_key,
+            .google_subscription => .google_subscription,
         };
     }
 };
@@ -122,7 +132,9 @@ pub const CatalogAccess = union(enum) {
             .public_only => null,
             .authenticated => |access| if (access.authority == .explicit or
                 access.source == .chatgpt_subscription or
-                access.source == .grok_subscription)
+                access.source == .grok_subscription or
+                access.source == .gemini_api_key or
+                access.source == .google_subscription)
                 null
             else
                 .{
@@ -234,6 +246,8 @@ pub fn catalogAccessForCredentialAndAccount(
         .stored_key => .stored_key,
         .chatgpt_subscription => .chatgpt_subscription,
         .grok_subscription => .grok_subscription,
+        .gemini_api_key => .gemini_api_key,
+        .google_subscription => .google_subscription,
         .host_managed => unreachable,
         .configured => return .{ .public_only = .no_credential },
         .fx_login => blk: {
@@ -248,15 +262,39 @@ pub fn catalogAccessForCredentialAndAccount(
         .authenticated = .{
             .source = authenticated_source,
             .credential = credential,
-            .team_context = if (authenticated_source == .chatgpt_subscription or authenticated_source == .grok_subscription) null else team_context,
-            .account_id = if (authenticated_source == .grok_subscription) account_id else null,
+            .team_context = if (authenticated_source == .chatgpt_subscription or
+                authenticated_source == .grok_subscription or
+                authenticated_source == .gemini_api_key or
+                authenticated_source == .google_subscription)
+                null
+            else
+                team_context,
+            .account_id = if (authenticated_source == .grok_subscription or
+                authenticated_source == .google_subscription) account_id else null,
         },
     };
 }
 
-/// Current native product copy. Store mechanics and availability come from the
-/// injected host port; Core retains the stable user-facing source name.
-pub const stored_key_backend_label = if (builtin.target.os.tag == .macos) "macOS Keychain" else "profile file";
+pub const keychain_backend_label = "macOS Keychain";
+pub const profile_file_backend_label = "profile file";
+
+/// Platform default backend label for struct defaults where no runtime env is read.
+pub const stored_key_backend_label = if (builtin.target.os.tag == .macos) keychain_backend_label else profile_file_backend_label;
+
+pub fn storedKeyBackendLabel() []const u8 {
+    return storedKeyBackendLabelFor(native_keychain.mayUseKeychain());
+}
+
+pub fn storedKeyBackendLabelFor(uses_keychain: bool) []const u8 {
+    return if (uses_keychain) keychain_backend_label else profile_file_backend_label;
+}
+
+pub fn unreadableStoreMessage() []const u8 {
+    return if (native_keychain.mayUseKeychain())
+        "fx could not read the stored API key from " ++ keychain_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY."
+    else
+        "fx could not read the stored API key from " ++ profile_file_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
+}
 
 /// Both modes resolve the same source set; the mode selects only whether an expired
 /// fx login session is refreshed first.
@@ -279,13 +317,16 @@ pub const missing_chatgpt_credential_message = "fx needs a Codex subscription lo
 pub const missing_chatgpt_interactive_credential_message = "Codex needs a subscription login. Run /login, open Connections, then choose Codex subscription.";
 pub const missing_grok_credential_message = "fx needs a Grok subscription login for this model. Run fx login grok.";
 pub const missing_grok_interactive_credential_message = "Grok needs a subscription login. Run /login, open Connections, then choose Grok subscription.";
-pub const unreadable_store_message = "fx could not read the stored API key from " ++ stored_key_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
+pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run fx login google, fx login google --api-key, or set GEMINI_API_KEY.";
+pub const google_sign_in_required_message = "Sign in with Google again: run fx login google.";
+pub const google_session_damaged_message = "Your saved Google sign-in is damaged. Run fx login google to sign in again.";
 pub const host_managed_auth_message = "Authentication is managed by the host.";
 
 test "public credential guidance spells fx lowercase" {
     try std.testing.expect(std.mem.startsWith(u8, missing_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, missing_interactive_credential_message, "fx needs"));
-    try std.testing.expect(std.mem.startsWith(u8, unreadable_store_message, "fx could"));
+    try std.testing.expect(std.mem.startsWith(u8, missing_google_credential_message, "fx needs"));
+    try std.testing.expect(std.mem.startsWith(u8, unreadableStoreMessage(), "fx could"));
 }
 
 test "auth mode accepts only local and host-managed process values" {
@@ -410,32 +451,74 @@ pub fn resolveForProvider(
         const definition = registry.get(bound.label()).?;
         return switch (definition.auth) {
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
-            .bearer => |env| {
-                if (try loadEnvCredential(alloc, env, .configured)) |credential| return .{ .credential = credential };
-                const saved = provider_keys.load(alloc, bound.label()) catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    return .{ .failure = .{ .source = .configured, .err = err } };
-                };
-                return .{ .credential = if (saved) |key| .{ .token = key, .source = .configured } else null };
-            },
+            .bearer => |env| .{ .credential = try loadEnvCredential(alloc, env, .configured) },
+            // Startup never runs the helper (RULES.md R2.2); the transport asks
+            // `command_auth` at request time.
+            .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
         };
+    }
+    if (provider == .google) {
+        if (effectivePreferred(.google, preferred)) |explicit| {
+            const chosen = loadPreferredSource(alloc, transport, secret_store, mode, explicit) catch |err| {
+                if (err == error.OutOfMemory or err == error.Cancelled) return err;
+                debug_trace.logf("auth", "provider source load failed source={t} err={t}", .{ explicit, err });
+                return .{ .failure = .{ .source = explicit, .err = err } };
+            };
+            return .{ .credential = chosen };
+        }
+        // Prefer the Google AI Ultra plan login over a Gemini API key when both exist,
+        // and never fall back between sources once the plan login fails (SEC-31).
+        const plan = loadPreferredSource(alloc, transport, secret_store, mode, .google_subscription) catch |err| {
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
+            debug_trace.logf("auth", "provider source load failed source=google_subscription err={t}", .{err});
+            return .{ .failure = .{ .source = .google_subscription, .err = err } };
+        };
+        if (plan) |credential| return .{ .credential = credential };
+
+        const api_key = loadPreferredSource(alloc, transport, secret_store, mode, .gemini_api_key) catch |err| {
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
+            debug_trace.logf("auth", "provider source load failed source=gemini_api_key err={t}", .{err});
+            return .{ .failure = .{ .source = .gemini_api_key, .err = err } };
+        };
+        return .{ .credential = api_key };
     }
     if (provider != .gateway) {
         const source = provider_catalog.find(provider).login_source;
         const credential = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            debug_trace.logf("auth", "provider source load failed source={t} err={s}", .{ source, @errorName(err) });
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
+            debug_trace.logf("auth", "provider source load failed source={t} err={t}", .{ source, err });
             return .{ .failure = .{ .source = source, .err = err } };
         };
         return .{ .credential = credential };
     }
-    return resolvePreferring(
-        alloc,
-        transport,
-        secret_store,
-        mode,
-        if (preferred == .chatgpt_subscription or preferred == .grok_subscription) null else preferred,
-    );
+    return resolvePreferring(alloc, transport, secret_store, mode, effectivePreferred(.gateway, preferred));
+}
+
+test "a preference reads as resolveForProvider acts on it" {
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.gateway, .chatgpt_subscription));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.gateway, .google_subscription));
+    try std.testing.expectEqual(@as(?Source, .fx_login), effectivePreferred(.gateway, .fx_login));
+    // The Gateway still asks for a custom connection's credential by name.
+    try std.testing.expectEqual(@as(?Source, .configured), effectivePreferred(.gateway, .configured));
+    try std.testing.expectEqual(@as(?Source, .gemini_api_key), effectivePreferred(.google, .gemini_api_key));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.google, .host_managed));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.codex, .chatgpt_subscription));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.gateway, null));
+}
+
+/// The source preference `resolveForProvider` acts on for `provider`: null
+/// where it reads as none, such as a Codex login preferred for the Gateway
+/// or any preference for a provider with one login source.
+pub fn effectivePreferred(provider: model_provider.ProviderId, preferred: ?Source) ?Source {
+    const source = preferred orelse return null;
+    return switch (provider) {
+        .gateway => switch (source) {
+            .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription => null,
+            else => source,
+        },
+        .google => if (model_provider.authorizesCredential(.google, source) and source != .host_managed) source else null,
+        .codex, .grok, .configured => null,
+    };
 }
 
 /// `preferred` is the source the user last chose in the hub. It is an exact
@@ -450,14 +533,9 @@ pub fn resolvePreferring(
     preferred: ?Source,
 ) !Resolution {
     if (preferred) |source| {
-        if (source == .stored_key and secret_store.isDisabled()) {
-            debug_trace.logf("auth", "explicit source unavailable source={t} reason=disabled", .{source});
-            return .{};
-        }
-
         const chosen = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            debug_trace.logf("auth", "explicit source load failed source={t} err={s}", .{ source, @errorName(err) });
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
+            debug_trace.logf("auth", "explicit source load failed source={t} err={t}", .{ source, err });
             return unavailableExplicitResolution(source, err);
         };
         if (chosen) |credential| return .{ .credential = credential };
@@ -471,26 +549,25 @@ pub fn resolvePreferring(
     // A login that cannot be loaded or refreshed is one silent source, not a
     // reason to abandon resolution: the sources on either side of it already
     // fall through on failure, and a rejected refresh token must not hide a
-    // stored key that works. OutOfMemory stays fatal, as it does for them.
+    // stored key that works. OutOfMemory stays fatal, as it does for them,
+    // and a cancel ends resolution, so a stopped fx reads no stored key.
     var fx_login_status: FxLoginReadStatus = .absent;
     var failure: ?LoadFailure = null;
     const fx_login = loadFxLoginForPrecedence(alloc, transport, mode) catch |err| blk: {
-        if (err == error.OutOfMemory) return err;
+        if (err == error.OutOfMemory or err == error.Cancelled) return err;
         fx_login_status = .unavailable;
         failure = .{ .source = .fx_login, .err = err };
-        debug_trace.logf("auth", "fx login load failed mode={t} err={s}; using precedence", .{ mode, @errorName(err) });
+        debug_trace.logf("auth", "fx login load failed mode={t} err={t}; using precedence", .{ mode, err });
         break :blk null;
     };
     if (fx_login) |credential| return .{ .credential = credential };
-
-    if (secret_store.isDisabled()) return .{ .fx_login_status = fx_login_status, .failure = failure };
 
     var status: StoredKeyReadStatus = .not_found;
     const stored = loadSource(alloc, transport, secret_store, .stored_key) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         status = .unavailable;
         failure = .{ .source = .stored_key, .err = err };
-        debug_trace.logf("auth", "stored key load failed err={s} status={t}", .{ @errorName(err), status });
+        debug_trace.logf("auth", "stored key load failed err={t} status={t}", .{ err, status });
         break :blk null;
     };
     if (stored) |credential| return .{ .credential = credential, .fx_login_status = fx_login_status };
@@ -501,7 +578,15 @@ fn missingExplicitResolution(source: Source) Resolution {
     return switch (source) {
         .fx_login => .{ .fx_login_status = .absent },
         .stored_key => .{ .stored_key_status = .not_found },
-        else => .{},
+        .vercel_oidc_token,
+        .ai_gateway_api_key,
+        .chatgpt_subscription,
+        .grok_subscription,
+        .gemini_api_key,
+        .google_subscription,
+        .host_managed,
+        .configured,
+        => .{},
     };
 }
 
@@ -509,7 +594,15 @@ fn unavailableExplicitResolution(source: Source, err: anyerror) Resolution {
     var resolution: Resolution = switch (source) {
         .fx_login => .{ .fx_login_status = .unavailable },
         .stored_key => .{ .stored_key_status = .unavailable },
-        else => .{},
+        .vercel_oidc_token,
+        .ai_gateway_api_key,
+        .chatgpt_subscription,
+        .grok_subscription,
+        .gemini_api_key,
+        .google_subscription,
+        .host_managed,
+        .configured,
+        => .{},
     };
     resolution.failure = .{ .source = source, .err = err };
     return resolution;
@@ -549,7 +642,17 @@ fn loadPreferredSource(
             .stored => loadStoredGrokCredential(alloc),
             .refresh_if_needed => loadGrokCredential(alloc, transport, .if_needed),
         },
-        else => loadSource(alloc, transport, secret_store, source),
+        .google_subscription => switch (mode) {
+            .stored => loadStoredGoogleCredential(alloc),
+            .refresh_if_needed => loadGoogleCredential(alloc, transport, .if_needed),
+        },
+        .vercel_oidc_token,
+        .ai_gateway_api_key,
+        .stored_key,
+        .gemini_api_key,
+        .host_managed,
+        .configured,
+        => loadSource(alloc, transport, secret_store, source),
     };
 }
 
@@ -566,6 +669,8 @@ pub fn loadSource(
         .stored_key => loadStoredKeyCredential(alloc, secret_store),
         .chatgpt_subscription => loadChatGptCredential(alloc, transport, .if_needed),
         .grok_subscription => loadGrokCredential(alloc, transport, .if_needed),
+        .gemini_api_key => loadGeminiApiKeyCredential(alloc),
+        .google_subscription => loadGoogleCredential(alloc, transport, .if_needed),
         .host_managed, .configured => null,
     };
 }
@@ -583,7 +688,7 @@ pub fn sourceExists(
             const loaded = oauth_session.load(alloc) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
-                    debug_trace.logf("auth", "source probe failed source=fx_login err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", "source probe failed source=fx_login err={t}", .{err});
                     break :blk false;
                 },
             };
@@ -594,31 +699,51 @@ pub fn sourceExists(
         .chatgpt_subscription => chatgpt_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("auth", "source probe failed source=chatgpt err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "source probe failed source=chatgpt err={t}", .{err});
                 break :blk false;
             },
         },
         .grok_subscription => grok_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("auth", "source probe failed source=grok err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "source probe failed source=grok err={t}", .{err});
                 break :blk false;
             },
         },
-        .stored_key => blk: {
-            if (secret_store.isDisabled()) break :blk false;
-            break :blk switch (secret_store.presence()) {
+        .stored_key => switch (secret_store.presence()) {
+            .present => true,
+            .missing => false,
+            .unavailable => {
+                debug_trace.logf(
+                    "auth",
+                    "source probe failed source=stored_key err=StoredKeyUnreadable",
+                    .{},
+                );
+                return error.StoredKeyUnreadable;
+            },
+        },
+        .gemini_api_key => blk: {
+            if (!experiments.on(.google)) break :blk false;
+            if (nonEmptyEnvValue("GEMINI_API_KEY") != null) break :blk true;
+            break :blk switch (gemini_api_key.presence()) {
                 .present => true,
                 .missing => false,
                 .unavailable => {
                     debug_trace.logf(
                         "auth",
-                        "source probe failed source=stored_key err=StoredKeyUnreadable",
+                        "source probe failed source=gemini_api_key err=StoredKeyUnreadable",
                         .{},
                     );
                     return error.StoredKeyUnreadable;
                 },
             };
+        },
+        .google_subscription => if (!experiments.on(.google)) false else google_oauth.sourceExists(alloc) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => blk: {
+                debug_trace.logf("auth", "source probe failed source=google err={t}", .{err});
+                break :blk false;
+            },
         },
         .host_managed, .configured => false,
     };
@@ -638,12 +763,16 @@ pub fn sourcePresence(
         else
             .missing,
         .fx_login => oauth_session.presence(),
-        .stored_key => if (secret_store.isDisabled())
-            .missing
-        else
-            secret_store.presence(),
+        .stored_key => secret_store.presence(),
         .chatgpt_subscription => chatgpt_session.presence(),
         .grok_subscription => grok_session.presence(),
+        .gemini_api_key => if (!experiments.on(.google))
+            .missing
+        else if (nonEmptyEnvValue("GEMINI_API_KEY") != null)
+            .present
+        else
+            gemini_api_key.presence(),
+        .google_subscription => if (!experiments.on(.google)) .missing else google_session.presence(),
         .host_managed, .configured => .missing,
     };
 }
@@ -662,7 +791,14 @@ pub fn requireSignInStorage(source: Source) error{CredentialStorageUnavailable}!
         .fx_login => try oauth_session.requireSignInStorage(),
         .chatgpt_subscription => try chatgpt_session.requireSignInStorage(),
         .grok_subscription => try grok_session.requireSignInStorage(),
-        else => {},
+        .google_subscription => try google_session.requireSignInStorage(),
+        .vercel_oidc_token,
+        .ai_gateway_api_key,
+        .stored_key,
+        .gemini_api_key,
+        .host_managed,
+        .configured,
+        => {},
     }
 }
 
@@ -682,9 +818,17 @@ fn loadStoredKeyCredential(
     alloc: std.mem.Allocator,
     secret_store: host.SecretStore,
 ) !?Credential {
-    if (secret_store.isDisabled()) return null;
     const value = (try secret_store.load(alloc)) orelse return null;
     return .{ .token = value, .source = .stored_key };
+}
+
+fn loadGeminiApiKeyCredential(alloc: std.mem.Allocator) !?Credential {
+    if (!experiments.on(.google)) return null;
+    if (try loadEnvCredential(alloc, "GEMINI_API_KEY", .gemini_api_key)) |env_credential| {
+        return env_credential;
+    }
+    const value = (try gemini_api_key.load(alloc)) orelse return null;
+    return .{ .token = value, .source = .gemini_api_key };
 }
 
 fn loadChatGptCredential(
@@ -735,6 +879,31 @@ fn loadStoredGrokCredential(alloc: std.mem.Allocator) !?Credential {
     return loadGrokCredential(alloc, oauth_transport.unavailable_provider, .stored);
 }
 
+fn loadGoogleCredential(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    mode: google_oauth.RefreshMode,
+) !?Credential {
+    if (!experiments.on(.google)) return null;
+    try requireSourceStorage(.google_subscription);
+    var access = (try google_oauth.loadAccess(alloc, transport, mode)) orelse return null;
+    defer access.deinit(alloc);
+    const token = access.access_token;
+    access.access_token = &.{};
+    const account_id = access.account_id;
+    access.account_id = &.{};
+    return .{
+        .token = token,
+        .source = .google_subscription,
+        .account_id = account_id,
+        .refresh_after_ms = access.refresh_after_ms,
+    };
+}
+
+fn loadStoredGoogleCredential(alloc: std.mem.Allocator) !?Credential {
+    return loadGoogleCredential(alloc, oauth_transport.unavailable_provider, .stored);
+}
+
 fn nonEmptyEnvValue(name: []const u8) ?[]const u8 {
     return nonEmptyValue(io_mod.getenv(name));
 }
@@ -775,7 +944,8 @@ pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
         .fx_login => loadStoredFxLoginCredential(alloc),
         .chatgpt_subscription => loadStoredChatGptCredential(alloc),
         .grok_subscription => loadStoredGrokCredential(alloc),
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .host_managed, .configured => null,
+        .google_subscription => loadStoredGoogleCredential(alloc),
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => null,
     };
 }
 
@@ -816,27 +986,81 @@ pub fn refreshGrokCredential(
     return loadGrokCredential(alloc, transport, mode);
 }
 
+/// Refreshes the saved Google plan login after Gemini rejected `rejected_token`.
+/// Null forces a refresh of the active account regardless of its current token.
+pub fn refreshGoogleCredential(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    rejected_token: ?[]const u8,
+) !?Credential {
+    const mode: google_oauth.RefreshMode = if (rejected_token) |token| .{ .replace_rejected = token } else .force;
+    return loadGoogleCredential(alloc, transport, mode);
+}
+
 fn refreshFxLoginCredentialLocked(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     mode: FxLoginRefreshMode,
 ) !?Credential {
+    const started = io_mod.awakeMilliTimestamp();
+    var step: FxLoginRefreshStep = .storage;
+    return refreshFxLoginCredentialSteps(alloc, transport, mode, started, &step) catch |err| {
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.refresh, !cancelled, "mode={t} outcome={s} step={t} err={s} ms={d}", .{
+            mode,
+            if (cancelled) "cancelled" else "failed",
+            step,
+            @errorName(err),
+            io_mod.awakeMilliTimestamp() - started,
+        });
+        return err;
+    };
+}
+
+/// `refreshFxLoginCredentialLocked`'s work, which keeps `step` at the step
+/// it reached so a failure's record names it.
+fn refreshFxLoginCredentialSteps(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    mode: FxLoginRefreshMode,
+    started: i64,
+    step: *FxLoginRefreshStep,
+) !?Credential {
     try requireSourceStorage(.fx_login);
-    var mutation = (try oauth_session.beginExistingMutation()) orelse return null;
+    step.* = .lock;
+    var mutation = (try oauth_session.beginExistingMutation()) orelse {
+        sign_in_trace.record(.refresh, true, "mode={t} outcome=no_saved_login step=lock", .{mode});
+        return null;
+    };
     defer mutation.deinit();
 
-    var session = (try mutation.load(alloc)) orelse return null;
+    step.* = .load;
+    var session = (try mutation.load(alloc)) orelse {
+        sign_in_trace.record(.refresh, true, "mode={t} outcome=no_saved_login step=load", .{mode});
+        return null;
+    };
     defer session.deinit(alloc);
 
     var refreshed_at_ms: ?i64 = null;
-    if (fxLoginNeedsRotation(mode, session.access_token, session.expired(io_mod.milliTimestamp()))) {
+    const saved_expired = session.expired(io_mod.milliTimestamp());
+    if (fxLoginNeedsRotation(mode, session.access_token, saved_expired)) {
+        step.* = .issuer;
         try refreshFxSession(alloc, transport, &mutation, &session);
         refreshed_at_ms = io_mod.milliTimestamp();
     } else if (mode == .replace_rejected) {
         debug_trace.logf("auth", "fx login refresh skipped reason=saved_login_replaced", .{});
     }
+    sign_in_trace.record(.refresh, false, "mode={t} outcome={s} saved_expired={} ms={d}", .{
+        mode,
+        if (refreshed_at_ms != null) "rotated" else "saved_login_used",
+        saved_expired,
+        io_mod.awakeMilliTimestamp() - started,
+    });
     return takeCredentialFromSession(&session, refreshed_at_ms);
 }
+
+/// How far a refresh of the saved fx login got, for its `/trace` record.
+const FxLoginRefreshStep = enum { storage, lock, load, issuer };
 
 /// Whether a refresh in `mode` rotates the saved login, which holds
 /// `saved_access_token` and is `saved_expired` when past its refresh deadline.
@@ -855,6 +1079,31 @@ pub fn refreshFxSession(
     session: *oauth_session.Session,
 ) !void {
     try mutation.requireWritable();
+    const started = io_mod.awakeMilliTimestamp();
+    var progress: IssuerProgress = .{};
+    refreshFxSessionSteps(alloc, transport, mutation, session, &progress) catch |err| {
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.issuer, !cancelled, "outcome={s} step={t} err={s} ms={d} login_deleted={}", .{
+            if (cancelled) "cancelled" else "failed",
+            progress.step,
+            @errorName(err),
+            io_mod.awakeMilliTimestamp() - started,
+            progress.login_deleted,
+        });
+        return err;
+    };
+    sign_in_trace.record(.issuer, false, "outcome=rotated ms={d}", .{io_mod.awakeMilliTimestamp() - started});
+}
+
+/// `refreshFxSession`'s work, which keeps `progress` at the step it reached
+/// and notes when it deleted the saved login.
+fn refreshFxSessionSteps(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    mutation: *oauth_session.Mutation,
+    session: *oauth_session.Session,
+    progress: *IssuerProgress,
+) !void {
     const issuer_url = session.issuer;
     // Each request to the issuer has its whole budget from a fresh stamp, so
     // another fx waits for this one however slowly the issuer answers.
@@ -863,6 +1112,7 @@ pub fn refreshFxSession(
     defer metadata.deinit(alloc);
     try oauth_session.validateE2EEndpoint(issuer_url, metadata.token_endpoint);
 
+    progress.step = .token;
     mutation.restamp();
     var refreshed = oauth.refreshToken(
         alloc,
@@ -874,19 +1124,23 @@ pub fn refreshFxSession(
         if (err == error.InvalidOAuthResponse) {
             debug_trace.logf("auth", "retiring fx login session reason={s}", .{@errorName(err)});
             try retire_fx_session(alloc, mutation, session);
+            progress.login_deleted = true;
             return error.NoRefreshToken;
         }
         if (refresh_rejection_requires_sign_in(err)) {
             debug_trace.logf("auth", "retiring terminal fx login session reason={s}", .{@errorName(err)});
             try retire_fx_session(alloc, mutation, session);
+            progress.login_deleted = true;
         }
         return err;
     };
     defer refreshed.deinit(alloc);
+    progress.step = .save;
 
     const rotated_refresh_token = refreshed.refresh_token orelse {
         debug_trace.logf("auth", "retiring fx login session reason=NoRefreshToken", .{});
         try retire_fx_session(alloc, mutation, session);
+        progress.login_deleted = true;
         return error.NoRefreshToken;
     };
     const expires_at_ms = oauth.expiryTimestampMs(
@@ -895,6 +1149,7 @@ pub fn refreshFxSession(
     ) catch |err| {
         debug_trace.logf("auth", "retiring fx login session reason={s}", .{@errorName(err)});
         try retire_fx_session(alloc, mutation, session);
+        progress.login_deleted = true;
         return error.NoRefreshToken;
     };
 
@@ -911,9 +1166,11 @@ pub fn refreshFxSession(
     };
     mutation.save(alloc, replacement) catch |err| {
         debug_trace.logf("auth", "retiring fx login session after refresh save failed err={s}", .{@errorName(err)});
-        retire_fx_session(alloc, mutation, session) catch |cleanup_err| {
+        if (retire_fx_session(alloc, mutation, session)) |_| {
+            progress.login_deleted = true;
+        } else |cleanup_err| {
             debug_trace.logf("auth", "fx login session retirement failed err={s}", .{@errorName(cleanup_err)});
-        };
+        }
         return error.OAuthSessionCleanupUncertain;
     };
 
@@ -935,6 +1192,12 @@ pub fn refreshFxSession(
 
     session.expires_at_ms = expires_at_ms;
 }
+
+/// How far a request to the issuer got, for its `/trace` record.
+const IssuerProgress = struct {
+    step: enum { discover, token, save } = .discover,
+    login_deleted: bool = false,
+};
 
 fn refresh_rejection_requires_sign_in(err: anyerror) bool {
     return switch (err) {
@@ -1009,24 +1272,48 @@ pub fn sourceLabel(source: Source) []const u8 {
         .vercel_oidc_token => "VERCEL_OIDC_TOKEN",
         .ai_gateway_api_key => "AI_GATEWAY_API_KEY",
         .fx_login => "fx login",
-        .stored_key => "stored API key (" ++ stored_key_backend_label ++ ")",
+        .stored_key => if (native_keychain.mayUseKeychain())
+            "stored API key (" ++ keychain_backend_label ++ ")"
+        else
+            "stored API key (" ++ profile_file_backend_label ++ ")",
         .chatgpt_subscription => "Codex subscription",
         .grok_subscription => "Grok subscription",
+        .gemini_api_key => "Gemini API key",
+        .google_subscription => "Google AI Ultra plan",
         .host_managed => "host managed",
         .configured => "configured provider",
     };
 }
 
 pub fn sourceRefreshable(source: Source) bool {
-    return source == .fx_login or source == .chatgpt_subscription or source == .grok_subscription;
+    return switch (source) {
+        .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => true,
+        .vercel_oidc_token,
+        .ai_gateway_api_key,
+        .stored_key,
+        .gemini_api_key,
+        .host_managed,
+        .configured,
+        => false,
+    };
 }
 
 test "stored key label discloses the backend that answered" {
-    try std.testing.expect(std.mem.find(u8, sourceLabel(.stored_key), stored_key_backend_label) != null);
-    try std.testing.expect(std.mem.find(u8, unreadable_store_message, stored_key_backend_label) != null);
+    const label = storedKeyBackendLabel();
+    try std.testing.expect(std.mem.find(u8, sourceLabel(.stored_key), label) != null);
+    try std.testing.expect(std.mem.find(u8, unreadableStoreMessage(), label) != null);
     for ([_]Source{ .vercel_oidc_token, .ai_gateway_api_key, .fx_login }) |source| {
         try std.testing.expect(!std.mem.eql(u8, sourceLabel(source), sourceLabel(.stored_key)));
     }
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expectEqualStrings("profile file", storedKeyBackendLabel());
+    try std.testing.expectEqualStrings("stored API key (profile file)", sourceLabel(.stored_key));
+    try std.testing.expect(std.mem.find(u8, unreadableStoreMessage(), "profile file") != null);
 }
 
 test "missing credential messages use surface commands in preferred order" {
@@ -1243,7 +1530,6 @@ const CredentialTestEnv = struct {
 
 const SecretStoreFixture = struct {
     value: ?[]const u8 = null,
-    disabled: bool = false,
     unreadable: bool = false,
     load_calls: usize = 0,
     presence_calls: usize = 0,
@@ -1252,17 +1538,11 @@ const SecretStoreFixture = struct {
         return .{
             .context = self,
             .backend_label = "test credential store",
-            .is_disabled_fn = isDisabled,
             .presence_fn = presence,
             .load_fn = load,
             .store_fn = store,
             .store_interactive_fn = storeInteractive,
         };
-    }
-
-    fn isDisabled(raw_context: ?*anyopaque) bool {
-        const self: *@This() = @ptrCast(@alignCast(raw_context.?));
-        return self.disabled;
     }
 
     fn presence(raw_context: ?*anyopaque) host.SecretStorePresence {
@@ -1390,19 +1670,36 @@ test "no remembered choice resolves exactly as plain precedence" {
     try std.testing.expectEqualStrings(plain.credential.?.token, preferred.credential.?.token);
 }
 
-test "a disabled stored key is reported as never attempted, not as absent" {
+test "stored key resolution reads ~/.fx/api-key when FX_DISABLE_KEYCHAIN=1" {
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
     const alloc = std.testing.allocator;
-    const env = try CredentialTestEnv.install(alloc, &.{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+    });
     defer env.deinit();
-    var store_fixture = SecretStoreFixture{ .disabled = true };
+
+    const sentinel = "fxsentinel-k1-credentials-file";
+    try native_secret_store.provider.store(alloc, sentinel);
+    try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(native_secret_store.provider, .stored_key));
+    try std.testing.expect(try sourceExists(alloc, native_secret_store.provider, .stored_key));
 
     for ([_]LoadMode{ .stored, .refresh_if_needed }) |mode| {
-        var resolution = try resolve(alloc, oauth_transport.unavailable_provider, store_fixture.provider(), mode);
+        var resolution = try resolve(alloc, oauth_transport.unavailable_provider, native_secret_store.provider, mode);
         defer if (resolution.credential) |*credential| credential.deinit(alloc);
-        try std.testing.expect(resolution.credential == null);
-        try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
+        const cred = resolution.credential orelse return error.TestExpectedCredential;
+        try std.testing.expectEqual(Source.stored_key, cred.source);
+        try std.testing.expectEqualStrings(sentinel, cred.token);
     }
-    try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
+
+    var preferred = try resolvePreferring(alloc, oauth_transport.unavailable_provider, native_secret_store.provider, .stored, .stored_key);
+    defer if (preferred.credential) |*credential| credential.deinit(alloc);
+    const preferred_cred = preferred.credential orelse return error.TestExpectedCredential;
+    try std.testing.expectEqual(Source.stored_key, preferred_cred.source);
+    try std.testing.expectEqualStrings(sentinel, preferred_cred.token);
 }
 
 test "credential resolution loads a stored key only through the injected host port" {
@@ -1561,6 +1858,9 @@ const FxLoginRefreshProbe = struct {
     token_disposition: oauth_transport.Disposition,
     token_body: []const u8,
     auth_path_to_make_read_only: ?[]const u8 = null,
+    /// Replaced by a folder during the token request, so neither saving the
+    /// rotated login nor deleting it can work.
+    auth_path_to_make_folder: ?[]const u8 = null,
     calls: usize = 0,
 
     fn provider(self: *FxLoginRefreshProbe) oauth_transport.Provider {
@@ -1587,6 +1887,13 @@ const FxLoginRefreshProbe = struct {
                         io_mod.getIo(),
                         std.Io.File.Permissions.fromMode(0o400),
                     );
+                }
+                if (self.auth_path_to_make_folder) |auth_path| {
+                    try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), auth_path);
+                    try std.Io.Dir.createDirAbsolute(io_mod.getIo(), auth_path, .default_dir);
+                    var inside = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), auth_path, .{});
+                    defer inside.close(io_mod.getIo());
+                    try inside.writeFile(io_mod.getIo(), .{ .sub_path = "keep", .data = "x" });
                 }
                 break :blk self.token_body;
             },
@@ -1620,7 +1927,7 @@ test "the stored fx login is read as saved, without a refresh" {
     defer persisted.deinit(alloc);
     try std.testing.expectEqualStrings("rejected-refresh", persisted.refresh_token);
 
-    for ([_]Source{ .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .host_managed, .configured }) |source| {
+    for ([_]Source{ .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured }) |source| {
         try std.testing.expect((try loadStoredSource(alloc, source)) == null);
     }
 }
@@ -1645,7 +1952,7 @@ const SavedLoginFixture = struct {
 
         var body: std.Io.Writer.Allocating = .init(alloc);
         defer body.deinit();
-        try std.json.Stringify.value(login, .{}, &body.writer);
+        try text_utils.writeJsonCompact(login, &body.writer);
         var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), auth_path, .{
             .truncate = true,
             .permissions = std.Io.File.Permissions.fromMode(0o600),
@@ -1781,6 +2088,71 @@ const FuzzRejectedLogin = struct {
     }
 };
 
+/// The reads of `fuzzLoginToken` that draw `token`, a word of `a` and `b`.
+fn loginTokenSeed(comptime token: []const u8) [1 + token.len]@import("fuzz_seed").Read {
+    const fuzz_seed = @import("fuzz_seed");
+    return comptime reads: {
+        var reads: [1 + token.len]fuzz_seed.Read = undefined;
+        reads[0] = .{ .int = token.len };
+        for (token, reads[1..]) |byte, *read| {
+            if (byte != 'a' and byte != 'b') @compileError("a login token seed holds only a and b: " ++ token);
+            read.* = fuzz_seed.value(bool, byte == 'a');
+        }
+        break :reads reads;
+    };
+}
+
+/// An input that `FuzzRejectedLogin.draw` reads as the saved token `saved`, the rejected token drawn by
+/// `rejected` (its kind, then what that kind reads), and an expiry `offset_ms` from now.
+fn rejectedLoginSeed(comptime saved: []const u8, comptime rejected: []const @import("fuzz_seed").Read, comptime expired: bool, comptime offset_ms: i64) []const @import("fuzz_seed").Read {
+    const fuzz_seed = @import("fuzz_seed");
+    return comptime reads: {
+        const all = loginTokenSeed(saved) ++ rejected[0..rejected.len].* ++ [_]fuzz_seed.Read{ fuzz_seed.value(bool, expired), fuzz_seed.ranged(i64, offset_ms) };
+        break :reads &all;
+    };
+}
+
+/// A saved login and its rejected token in each way `FuzzRejectedLogin.draw` can draw them.
+const rejected_login_seeds = seeds: {
+    const fuzz_seed = @import("fuzz_seed");
+    const half_hour_ms = 30 * 60 * 1000;
+    break :seeds [_][]const fuzz_seed.Read{
+        // The saved token itself, not yet expired: the refresh rotates it.
+        rejectedLoginSeed("abab", &.{.{ .int = 0 }}, false, half_hour_ms),
+        // A prefix of it, and one byte longer: the saved login is someone else's newer one, and stays.
+        rejectedLoginSeed("abab", &.{ .{ .int = 1 }, .{ .int = 2 } }, false, half_hour_ms),
+        rejectedLoginSeed("ab", &.{ .{ .int = 2 }, fuzz_seed.value(bool, true) }, false, 2 * 60 * 1000),
+        // Another token while the saved login has expired: it rotates.
+        rejectedLoginSeed("ab", &([_]fuzz_seed.Read{.{ .int = 3 }} ++ loginTokenSeed("bb")), true, -half_hour_ms),
+        // An equal token drawn on its own, with the expiry 59 s away: a second past the refresh deadline.
+        rejectedLoginSeed("a", &([_]fuzz_seed.Read{.{ .int = 3 }} ++ loginTokenSeed("a")), true, 59 * 1000),
+    };
+};
+
+/// `rejected_login_seeds` as inputs of the fx login target, after the empty input.
+fn fxLoginSeeds() [1 + rejected_login_seeds.len][]const u8 {
+    return comptime seeds: {
+        var out: [1 + rejected_login_seeds.len][]const u8 = undefined;
+        out[0] = "";
+        for (rejected_login_seeds, out[1..]) |reads, *seed| seed.* = @import("fuzz_seed").encode(reads);
+        break :seeds out;
+    };
+}
+
+/// `rejected_login_seeds` as inputs of the subscription target, each for Codex and for Grok, after the empty input.
+fn subscriptionSeeds() [1 + 2 * rejected_login_seeds.len][]const u8 {
+    const fuzz_seed = @import("fuzz_seed");
+    return comptime seeds: {
+        var out: [1 + 2 * rejected_login_seeds.len][]const u8 = undefined;
+        out[0] = "";
+        for (rejected_login_seeds, 0..) |reads, i| {
+            out[1 + 2 * i] = fuzz_seed.encode(&([_]fuzz_seed.Read{fuzz_seed.value(bool, true)} ++ reads[0..reads.len].*));
+            out[2 + 2 * i] = fuzz_seed.encode(&([_]fuzz_seed.Read{fuzz_seed.value(bool, false)} ++ reads[0..reads.len].*));
+        }
+        break :seeds out;
+    };
+}
+
 fn fuzzFxLoginReplaceRejected(_: void, smith: *std.testing.Smith) !void {
     var drawn: FuzzRejectedLogin = .{};
     drawn.draw(smith);
@@ -1790,13 +2162,9 @@ fn fuzzFxLoginReplaceRejected(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzFxLoginReplaceRejected, &fxLoginSeeds());
     try std.testing.fuzz({}, fuzzFxLoginReplaceRejected, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "abababababababababababab",
-        }) ++ @import("fuzz_corpus").fx_login_replace_rejected.*),
+        .corpus = &(fxLoginSeeds() ++ @import("fuzz_corpus").fx_login_replace_rejected.*),
     });
 }
 
@@ -1915,13 +2283,9 @@ fn fuzzSubscriptionReplaceRejected(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzSubscriptionReplaceRejected, &subscriptionSeeds());
     try std.testing.fuzz({}, fuzzSubscriptionReplaceRejected, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "abababababababababababab",
-        }) ++ @import("fuzz_corpus").subscription_replace_rejected.*),
+        .corpus = &(subscriptionSeeds() ++ @import("fuzz_corpus").subscription_replace_rejected.*),
     });
 }
 
@@ -2000,6 +2364,8 @@ test "an fx login refresh retires the consumed token when durable replacement fa
         .auth_path_to_make_read_only = fixture.auth_path,
     };
 
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
     try std.testing.expectError(
         error.OAuthSessionCleanupUncertain,
         refreshFxLoginCredential(alloc, refresh.provider(), null),
@@ -2009,16 +2375,53 @@ test "an fx login refresh retires the consumed token when durable replacement fa
     var persisted = try oauth_session.load(alloc);
     defer if (persisted) |*session| session.deinit(alloc);
     try std.testing.expect(persisted == null);
+    try expectIssuerFailure("step=save err=OAuthSessionCleanupUncertain", "login_deleted=true");
 }
 
-test "a disabled store still reports why the fx login was silent" {
+test "an fx login refresh whose save and delete both fail says the login was not deleted" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
-    var store_fixture = SecretStoreFixture{ .disabled = true };
+    var refresh = FxLoginRefreshProbe{
+        .token_disposition = .accepted,
+        .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
+        .auth_path_to_make_folder = fixture.auth_path,
+    };
 
-    // The store is switched off, so resolution ends at the login. Its failure is
-    // still the useful diagnostic and must survive the early return.
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    try std.testing.expectError(
+        error.OAuthSessionCleanupUncertain,
+        refreshFxLoginCredential(alloc, refresh.provider(), null),
+    );
+    try std.testing.expectEqual(@as(usize, 2), refresh.calls);
+    try expectIssuerFailure("step=save err=OAuthSessionCleanupUncertain", "login_deleted=false");
+}
+
+/// The one failed `issuer` record holds both parts, and no record holds a token.
+fn expectIssuerFailure(step_and_error: []const u8, deleted: []const u8) !void {
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    const count = sign_in_trace.snapshot(&events);
+    var issuer_failures: usize = 0;
+    for (events[0..count]) |*event| {
+        try std.testing.expect(std.mem.find(u8, event.detail(), "rotated-refresh") == null);
+        try std.testing.expect(std.mem.find(u8, event.detail(), "new-access") == null);
+        if (event.kind != .issuer or !event.failed) continue;
+        issuer_failures += 1;
+        try std.testing.expect(std.mem.find(u8, event.detail(), step_and_error) != null);
+        try std.testing.expect(std.mem.find(u8, event.detail(), deleted) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer_failures);
+}
+
+test "an empty stored key store still reports why the fx login was silent" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    var store_fixture = SecretStoreFixture{};
+
+    // No stored key exists, so resolution ends after probing it. The login failure
+    // is still the useful diagnostic and must survive.
     var resolution = try resolve(
         alloc,
         oauth_transport.unavailable_provider,
@@ -2029,7 +2432,9 @@ test "a disabled store still reports why the fx login was silent" {
 
     try std.testing.expect(resolution.credential == null);
     try std.testing.expectEqual(FxLoginReadStatus.unavailable, resolution.fx_login_status);
-    try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
+    try std.testing.expectEqual(StoredKeyReadStatus.not_found, resolution.stored_key_status);
+    try std.testing.expect(resolution.failure != null);
+    try std.testing.expectEqual(Source.fx_login, resolution.failure.?.source);
 }
 
 /// Answers an fx login refresh. A cancel arrives while the token request is
@@ -2072,4 +2477,364 @@ test "a cancel while an fx login refresh is on the wire never cuts it off, and t
     var persisted = (try oauth_session.load(alloc)).?;
     defer persisted.deinit(alloc);
     try std.testing.expectEqualStrings("renewed-refresh", persisted.refresh_token);
+}
+
+/// Answers an fx login's discovery, then gets a cancel before the token
+/// request sends, as a Ctrl-C does while the connect to the issuer stalls.
+const CancelBeforeFxLoginSend = struct {
+    cancel: *std.atomic.Value(bool),
+
+    fn provider(self: *CancelBeforeFxLoginSend) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *CancelBeforeFxLoginSend = @ptrCast(@alignCast(raw.?));
+        if (request.method == .get) return .{
+            .disposition = .accepted,
+            .body = try alloc.dupe(u8, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/oauth/device\",\"token_endpoint\":\"https://vercel.com/oauth/token\"}"),
+        };
+        self.cancel.store(true, .seq_cst);
+        const gate = request.send_gate orelse return error.TestUnexpectedResult;
+        if (gate.cancelBeforeSend()) return error.Cancelled;
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a cancel before the fx login refresh sends ends resolution without reading the stored key" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    const before = try fixture.readSaved();
+    defer alloc.free(before);
+    var store_fixture = SecretStoreFixture{ .value = "stored-key" };
+
+    for ([_]?Source{ null, .fx_login }) |preferred| {
+        var cancel = std.atomic.Value(bool).init(false);
+        var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
+        var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+        try std.testing.expectError(
+            error.Cancelled,
+            resolvePreferring(alloc, cancellable.provider(), store_fixture.provider(), .refresh_if_needed, preferred),
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
+    try std.testing.expectEqual(@as(usize, 0), store_fixture.presence_calls);
+    const after = try fixture.readSaved();
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a cancel before the fx login issuer sends records outcome=cancelled at both levels, not a failure" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var cancel = std.atomic.Value(bool).init(false);
+    var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
+    var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+    try std.testing.expectError(error.Cancelled, refreshFxLoginCredential(alloc, cancellable.provider(), null));
+
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    const count = sign_in_trace.snapshot(&events);
+    var issuer_events: usize = 0;
+    var refresh_events: usize = 0;
+    for (events[0..count]) |event| {
+        switch (event.kind) {
+            .issuer => {
+                issuer_events += 1;
+                try std.testing.expectEqual(true, std.mem.startsWith(u8, event.detail(), "outcome=cancelled "));
+            },
+            .refresh => {
+                refresh_events += 1;
+                try std.testing.expectEqual(true, std.mem.find(u8, event.detail(), " outcome=cancelled ") != null);
+            },
+            else => continue,
+        }
+        try std.testing.expectEqual(false, event.failed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer_events);
+    try std.testing.expectEqual(@as(usize, 1), refresh_events);
+}
+
+test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolated from gateway" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+
+    {
+        const env = try CredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+        defer env.deinit();
+
+        try std.testing.expectEqualStrings("Gemini API key", sourceLabel(.gemini_api_key));
+        try std.testing.expect(!sourceRefreshable(.gemini_api_key));
+        try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, .gemini_api_key)));
+        try std.testing.expectEqual(host.SecretStorePresence.missing, sourcePresence(host.unavailable_secret_store, .gemini_api_key));
+
+        try gemini_api_key.save(alloc, "stored-gemini-key");
+        try std.testing.expect(try sourceExists(alloc, host.unavailable_secret_store, .gemini_api_key));
+        try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(host.unavailable_secret_store, .gemini_api_key));
+
+        var resolved_stored = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+        defer if (resolved_stored.credential) |*credential| credential.deinit(alloc);
+        try std.testing.expectEqual(Source.gemini_api_key, resolved_stored.credential.?.source);
+        try std.testing.expectEqualStrings("stored-gemini-key", resolved_stored.credential.?.token);
+
+        var gateway_res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .gateway, .gemini_api_key);
+        defer if (gateway_res.credential) |*credential| credential.deinit(alloc);
+        try std.testing.expect(gateway_res.credential == null);
+    }
+
+    {
+        const env = try CredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "env-gemini-key" },
+        });
+        defer env.deinit();
+
+        var resolved_env = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+        defer if (resolved_env.credential) |*credential| credential.deinit(alloc);
+        try std.testing.expectEqual(Source.gemini_api_key, resolved_env.credential.?.source);
+        try std.testing.expectEqualStrings("env-gemini-key", resolved_env.credential.?.token);
+
+        const access = catalogAccessForCredential(.gemini_api_key, "env-gemini-key", "team_123");
+        try std.testing.expectEqual(Source.gemini_api_key, access.credentialSource().?);
+        try std.testing.expectEqualStrings("env-gemini-key", access.authorizationCredential().?);
+        try std.testing.expect(access.teamContext() == null);
+        try std.testing.expect(access.accountId() == null);
+        try std.testing.expect(access.publicFallbackAfterRejection() == null);
+    }
+}
+
+test "with experimental.google off, GEMINI_API_KEY and a saved Gemini key are no credential and stay on disk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "GEMINI_API_KEY", "env-gemini-key" },
+    });
+    defer env.deinit();
+    try gemini_api_key.save(alloc, "stored-gemini-key");
+
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    for ([_]Source{ .gemini_api_key, .google_subscription }) |source| {
+        try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, source)));
+        try std.testing.expectEqual(host.SecretStorePresence.missing, sourcePresence(host.unavailable_secret_store, source));
+        try std.testing.expect((try loadSource(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, source)) == null);
+    }
+    var resolved = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+    defer if (resolved.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expect(resolved.credential == null);
+    var automatic = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .gateway, .gemini_api_key);
+    defer if (automatic.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expect(automatic.credential == null);
+
+    experiments.forceForTest(.google, true);
+    const kept = (try gemini_api_key.load(alloc)).?;
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("stored-gemini-key", kept);
+}
+
+/// A transport that a cancel already stopped: every request ends as a cancel.
+const CancelledTransport = struct {
+    fn execute(_: ?*anyopaque, _: std.mem.Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        return error.Cancelled;
+    }
+
+    const provider: oauth_transport.Provider = .{ .context = null, .execute_fn = execute };
+};
+
+test "a cancel during a Codex or Grok login refresh ends resolveForProvider as a cancel" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { which: Subscription, provider: model_provider.ProviderId }{
+        .{ .which = .codex, .provider = .codex },
+        .{ .which = .grok, .provider = .grok },
+    }) |case| {
+        var fixture = try savedSubscriptionLogin(alloc, case.which, "expired-access", 1);
+        defer fixture.deinit();
+        try std.testing.expectError(
+            error.Cancelled,
+            resolveForProvider(alloc, CancelledTransport.provider, host.unavailable_secret_store, .refresh_if_needed, case.provider, null),
+        );
+    }
+}
+
+test "a cancel during a Google plan login refresh ends resolveForProvider as a cancel" {
+    const dpop = @import("dpop.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "GEMINI_API_KEY", "env-gemini-key" },
+        .{ "FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:1/token" },
+        .{ "FX_TEST_GOOGLE_CLIENT_ID", "test-client-id" },
+        .{ "FX_TEST_GOOGLE_CLIENT_SECRET", "test-client-secret" },
+    });
+    defer env.deinit();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+    const kp = try dpop.keyPairFromSeed(seed);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+    defer secret.zeroAndFree(alloc, dpop_key);
+    // The access token has expired and the refresh token has not, so the load refreshes.
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "10769150350006150715113082367",
+            .email = "user@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//refresh-token",
+            .refresh_token_expires_at_s = now_s + 7 * std.time.s_per_day,
+            .access_token = "ya29.old",
+            .access_token_expires_at_s = now_s - 10,
+            .dpop_private_key = dpop_key,
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
+    // Automatic precedence, then the plan login chosen in the hub.
+    for ([_]?Source{ null, .google_subscription }) |preferred| {
+        try std.testing.expectError(
+            error.Cancelled,
+            resolveForProvider(alloc, CancelledTransport.provider, host.unavailable_secret_store, .refresh_if_needed, .google, preferred),
+        );
+    }
+}
+
+test "google provider prefers plan login over GEMINI_API_KEY and never falls back on failure (SEC-31)" {
+    const dpop = @import("dpop.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "GEMINI_API_KEY", "env-gemini-key" },
+        .{ "FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:1/token" },
+        .{ "FX_TEST_GOOGLE_CLIENT_ID", "test-client-id" },
+        .{ "FX_TEST_GOOGLE_CLIENT_SECRET", "test-client-secret" },
+    });
+    defer env.deinit();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+    const kp = try dpop.keyPairFromSeed(seed);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+    defer secret.zeroAndFree(alloc, dpop_key);
+
+    // Seed an active plan login alongside GEMINI_API_KEY.
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "10769150350006150715113082367",
+            .email = "user@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//refresh-token",
+            .refresh_token_expires_at_s = now_s + 7 * std.time.s_per_day,
+            .access_token = "ya29.live-plan-token",
+            .access_token_expires_at_s = now_s + 3600,
+            .dpop_private_key = dpop_key,
+            .dpop_nonce = "nonce-1",
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
+    // 1. Automatic precedence prefers the plan login with sub as account_id.
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expectEqual(Source.google_subscription, res.credential.?.source);
+        try std.testing.expectEqualStrings("ya29.live-plan-token", res.credential.?.token);
+        try std.testing.expectEqualStrings("10769150350006150715113082367", res.credential.?.accountId().?);
+    }
+
+    // 2. Explicit preference for gemini_api_key selects it without falling back.
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .gemini_api_key);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expectEqual(Source.gemini_api_key, res.credential.?.source);
+        try std.testing.expectEqualStrings("env-gemini-key", res.credential.?.token);
+    }
+
+    // 3. replace_rejected refresh loads via google_oauth.loadAccess and keeps sub as account_id.
+    const RefreshProbe = struct {
+        calls: usize = 0,
+        fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            if (request.dpop == null) return error.TestExpectedDpop;
+            return .{
+                .disposition = .accepted,
+                .status = 200,
+                .body = try a.dupe(u8, "{\"access_token\":\"ya29.rotated-plan-token\",\"expires_in\":3599}"),
+                .dpop_nonce = try a.dupe(u8, "nonce-2"),
+            };
+        }
+    };
+    var probe = RefreshProbe{};
+    {
+        var refreshed = (try refreshGoogleCredential(alloc, .{ .context = &probe, .execute_fn = RefreshProbe.execute }, "ya29.live-plan-token")).?;
+        defer refreshed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        try std.testing.expectEqual(Source.google_subscription, refreshed.source);
+        try std.testing.expectEqualStrings("ya29.rotated-plan-token", refreshed.token);
+        try std.testing.expectEqualStrings("10769150350006150715113082367", refreshed.accountId().?);
+    }
+
+    // 4. When the plan login fails with GoogleSignInRequired (7-day expiry), never fall back to GEMINI_API_KEY.
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "10769150350006150715113082367",
+            .email = "user@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//expired-refresh",
+            .refresh_token_expires_at_s = now_s - 10,
+            .access_token = "ya29.old",
+            .access_token_expires_at_s = now_s - 10,
+            .dpop_private_key = dpop_key,
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expect(res.credential == null);
+        try std.testing.expectEqual(Source.google_subscription, res.failure.?.source);
+        try std.testing.expectEqual(error.GoogleSignInRequired, res.failure.?.err);
+    }
+
+    // 5. Explicit preference for google_subscription when no plan login exists never falls back to GEMINI_API_KEY.
+    _ = try google_session.signOutOnDevice(alloc, "10769150350006150715113082367");
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .google_subscription);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expect(res.credential == null);
+        try std.testing.expect(res.failure == null);
+    }
 }

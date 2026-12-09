@@ -5,12 +5,12 @@ import dataclasses
 import json
 import os
 import pathlib
-import shutil
 import sys
 from collections.abc import Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, profile_evidence, sha256_file
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, present, profile_evidence, resolve_executable, sha256_file
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -18,6 +18,7 @@ from scripts.pgso.pipeline import (
     apply_profile,
     build_control,
     build_instrumented,
+    collect_no_merge_functions,
     emit_bitcode,
     exempt_cold_startup_functions,
     link_candidate,
@@ -35,10 +36,11 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -50,21 +52,30 @@ REQUIRED_HYPERFINE_VERSION = "1.20.0"
 
 def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
-    if path.exists():
-        if not path.is_dir():
-            raise PgsoError(f"PGSO output is not a directory: {path}")
-        if any(path.iterdir()):
-            raise PgsoError(f"PGSO output directory is not empty: {path}")
+    try:
+        # `present`, not exists(): on Python 3.14 exists() is False for a path
+        # in a folder without search permission, so that path passed as new.
+        if present(path):
+            if not path.is_dir():
+                raise PgsoError(f"PGSO output is not a directory: {path}")
+            if any(path.iterdir()):
+                raise PgsoError(f"PGSO output directory is not empty: {path}")
+    except OSError as error:
+        # A folder that cannot be listed, or a path in a folder without
+        # search permission, is an error that names it, not a traceback.
+        raise PgsoError(f"could not read PGSO output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
 
 
 def load_read_only_manifest(path: pathlib.Path) -> Mapping[str, object]:
     manifest_path = path.resolve() / "manifest.json"
-    if not manifest_path.is_file():
-        raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
     try:
+        # A manifest in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(manifest_path):
+            raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read PGSO manifest: {error}") from error
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise PgsoError("unsupported PGSO manifest")
@@ -93,7 +104,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     parser.add_argument("--samples", type=int, default=50)
-    parser.add_argument("--timeout-seconds", type=float, default=1800)
+    parser.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--bun", default="bun")
     parser.add_argument("--hyperfine", default="hyperfine")
@@ -129,6 +140,7 @@ def _parser() -> argparse.ArgumentParser:
     unit_tests_parser.add_argument("--llvm-bin", required=True)
     unit_tests_parser.add_argument("--output-dir", required=True, type=pathlib.Path)
     unit_tests_parser.add_argument("--target", required=True, choices=unit_tests.TARGETS)
+    unit_tests_parser.add_argument("--shard", default=None, help="1-based shard spec such as 1/3")
     unit_tests_parser.add_argument("--update-channel", choices=("stable", "dev"), default="stable")
     unit_tests_parser.add_argument("--zig", default="zig")
     return parser
@@ -137,10 +149,15 @@ def _parser() -> argparse.ArgumentParser:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = _parser()
     arguments = parser.parse_args(argv)
-    if arguments.command in ("report", "unit-tests"):
+    if arguments.command == "unit-tests":
+        if arguments.shard is not None:
+            try:
+                arguments.shard = unit_tests.parse_shard(arguments.shard)
+            except PgsoError as error:
+                parser.error(str(error))
         return arguments
-    if arguments.timeout_seconds <= 0:
-        parser.error("--timeout-seconds must be positive")
+    if arguments.command == "report":
+        return arguments
     if arguments.command == "all" and arguments.samples < 50:
         parser.error("--samples must be at least 50 for qualification")
     return arguments
@@ -200,13 +217,7 @@ def _configuration(arguments: argparse.Namespace) -> dict[str, object]:
 
 
 def _resolve_runtime_executable(command: str, label: str) -> pathlib.Path:
-    candidate = shutil.which(command)
-    if candidate is None:
-        raise PgsoError(f"missing runtime executable: {label}")
-    resolved = pathlib.Path(candidate).resolve()
-    if not resolved.is_file() or not os.access(resolved, os.X_OK):
-        raise PgsoError(f"runtime executable is not usable: {label}: {resolved}")
-    return resolved
+    return resolve_executable(command, "runtime executable", label)
 
 
 def _runtime_versions(
@@ -445,10 +456,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             expected_sha256=bitcode_sha256,
         )
         startup_exemption = None
+        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+        if any(profile is None for profile in benchmark_profiles):
+            raise PgsoError("benchmark training profile is incomplete")
         if startup_scenarios:
-            benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
-            if any(profile is None for profile in benchmark_profiles):
-                raise PgsoError("benchmark training profile is incomplete")
             startup_exemption = exempt_cold_startup_functions(
                 toolchain,
                 paths,
@@ -456,11 +467,19 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        no_merge_functions = collect_no_merge_functions(
+            toolchain,
+            paths,
+            benchmark_profiles=benchmark_profiles,
+            startup_scenarios=startup_scenarios,
+        )
         apply_profile(
             toolchain,
             paths,
             bitcode_sha256,
+            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
             no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
         )
         link_candidate(toolchain, paths)
         linked_benchmarks = relink_profile_linked_benchmarks(
@@ -596,7 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments = parse_args(argv)
             if arguments.command == "report":
                 payload = load_read_only_manifest(arguments.output_dir)
-                print(json.dumps(payload, indent=2, sort_keys=True))
+                show_result(json_result(payload, indent=2, sort_keys=True))
                 return 0
             if arguments.command == "unit-tests":
                 output_dir = ensure_fresh_output(arguments.output_dir)
@@ -606,14 +625,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     REPO_ROOT,
                     output_dir,
                     update_channel=arguments.update_channel,
+                    shard=arguments.shard,
                 )
-                print(json.dumps(summary, indent=2, sort_keys=True))
+                show_result(json_result(summary, indent=2, sort_keys=True))
                 return 0
             manifest_path = run_command(arguments)
-            print(manifest_path)
+            show_result(f"{manifest_path}\n")
             return 0
-    except PgsoError as error:
-        print(f"PGSO failed: {error}", file=sys.stderr)
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped entry, not a traceback.
+        show(sys.stderr, f"PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 

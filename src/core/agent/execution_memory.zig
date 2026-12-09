@@ -4,6 +4,8 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -36,6 +38,10 @@ pub fn makePersistedToolResult(
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
     const tool_images = if (memory) |info| if (tool_image_handle == null) try types.dupeToolImages(alloc, info.tool_images) else try alloc.alloc(types.ToolImage, 0) else try alloc.alloc(types.ToolImage, 0);
     errdefer types.freeToolImages(alloc, tool_images);
+    const opened_record = try types.dupeOpenedRecord(alloc, if (memory) |info| info.opened_record else null);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory) |info| if (info.display_output) |value| try alloc.dupe(u8, value) else null else null;
+    errdefer if (display_output) |value| alloc.free(value);
     var result: types.PersistedToolResult = .{
         .tool_images = tool_images,
         .tool_image_handle = tool_image_handle,
@@ -55,6 +61,8 @@ pub fn makePersistedToolResult(
         .command_process_presentation = if (memory) |info| info.command_process_presentation else null,
         .terminal_action_presentation = if (memory) |info| info.terminal_action_presentation else null,
         .subagent_started = if (memory) |info| info.subagent_started else false,
+        .opened_record = opened_record,
+        .display_output = display_output,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
@@ -140,8 +148,7 @@ pub fn dupeCompletedPersistedToolCalls(
 /// Display-only projection: masks secret-shaped spans and returns an owned
 /// copy. Persisted history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, text) catch
-        return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
     return @constCast(masked);
 }
@@ -216,7 +223,10 @@ pub fn appendFileEvidenceForTool(
     const action = fileEvidenceActionForTool(call.name);
     if (action == .unknown) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const object = parsed.value.object;
@@ -601,6 +611,8 @@ pub fn freeTransientPersistedToolResult(
     if (result.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
+    types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
 }
 
 fn appendPersistedPermissionFeedback(
@@ -656,25 +668,43 @@ const ArgumentRedactionPolicy = struct {
     web_fetch: bool = false,
 };
 
-/// Client-facing display projection of tool-call arguments (ACP replay).
-/// Persisted history keeps arguments verbatim; only display surfaces mask.
+/// Client-facing display projection of tool-call arguments: a call's start
+/// for every host, and ACP replay. Persisted history keeps arguments
+/// verbatim; only display surfaces mask. Each string is masked on its own,
+/// so valid JSON stays valid. Text deeper than any JSON fx writes
+/// (`json_depth.stringify_max_depth`), or that does not parse, is masked as
+/// text (`maskUnreadArguments`), so the walk stays shallow.
 pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
-) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
-        return maskTextForDisplay(alloc, arguments_json);
-    };
-    defer parsed.deinit();
-
+) Allocator.Error![]u8 {
     const policy = ArgumentRedactionPolicy{
         .web_fetch = std.mem.eql(u8, tool_name, "web_fetch"),
     };
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return maskUnreadArguments(alloc, policy, arguments_json);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return maskUnreadArguments(alloc, policy, arguments_json),
+    };
+    defer parsed.deinit();
+    if (policy.web_fetch and parsed.value != .object) return maskUnreadArguments(alloc, policy, arguments_json);
+
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false);
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+/// Arguments that are not a JSON value fx writes, or for web_fetch not an
+/// object. No reader can tell a web_fetch call's URL in them, so none of
+/// them shows: they show as one JSON string, as `url_reader` shows a URL it
+/// cannot read. Other text is masked as text.
+fn maskUnreadArguments(alloc: Allocator, policy: ArgumentRedactionPolicy, arguments_json: []const u8) Allocator.Error![]u8 {
+    if (policy.web_fetch) return alloc.dupe(u8, "\"" ++ url_reader.unreadable_text ++ "\"");
+    return maskTextForDisplay(alloc, arguments_json);
 }
 
 fn writeRedactedJsonValue(
@@ -685,7 +715,7 @@ fn writeRedactedJsonValue(
     redact_value: bool,
 ) !void {
     if (redact_value) {
-        try std.json.Stringify.value("[REDACTED]", .{}, writer);
+        try text_utils.writeJsonCompact("[REDACTED]", writer);
         return;
     }
 
@@ -697,18 +727,23 @@ fn writeRedactedJsonValue(
             while (iter.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                if (policy.web_fetch and
-                    std.mem.eql(u8, entry.key_ptr.*, "url") and
-                    entry.value_ptr.* == .string)
-                {
-                    const display_url = try text_utils.redactUrlForDisplay(
-                        alloc,
-                        entry.value_ptr.string,
-                    );
-                    defer alloc.free(display_url);
-                    try writeMaskedJsonString(alloc, writer, display_url);
+                if (policy.web_fetch and std.mem.eql(u8, entry.key_ptr.*, "url")) {
+                    // The display rule is the whole mask here: a second
+                    // `maskSecrets` pass would cut a URL's tail after a
+                    // `key=` it sees (FXC-2944), so ACP, `fx ask` and
+                    // libfx show what `url_reader.writeDisplay` shows. A
+                    // `url` that is not a string holds no URL a reader
+                    // reads, so none of it shows.
+                    switch (entry.value_ptr.*) {
+                        .string => |url| {
+                            const display_url = try url_reader.displayAlloc(alloc, url);
+                            defer alloc.free(display_url);
+                            try text_utils.writeJsonCompact(display_url, writer);
+                        },
+                        else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
+                    }
                 } else {
                     try writeRedactedJsonValue(
                         alloc,
@@ -730,7 +765,7 @@ fn writeRedactedJsonValue(
             try writer.writeByte(']');
         },
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
-        else => try std.json.Stringify.value(value, .{}, writer),
+        else => try text_utils.writeJsonCompact(value, writer),
     }
 }
 
@@ -739,9 +774,9 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = text_utils.maskSecrets(alloc, text) catch return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
-    try std.json.Stringify.value(masked, .{}, writer);
+    try text_utils.writeJsonCompact(masked, writer);
 }
 
 fn shouldRedactArgumentValue(key: []const u8) bool {
@@ -841,9 +876,7 @@ pub fn isMutationFileAction(action: types.FileEvidenceAction) bool {
 }
 
 fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, value) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
+    const masked = try text_utils.maskSecrets(alloc, value);
     if (masked.ptr == value.ptr) return alloc.dupe(u8, value);
     defer alloc.free(@constCast(masked));
 
@@ -997,6 +1030,98 @@ test "display masking preserves benign secret-like words" {
     try std.testing.expectEqualStrings(input, masked);
 }
 
+test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
+    const alloc = std.testing.allocator;
+    const redacted = try redactToolArgumentsJson(
+        alloc,
+        "web_fetch",
+        "{\"url\":\"user:SECRET@example.com/v1?cb=https://other.com\"}",
+    );
+    defer alloc.free(redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "SECRET") == null);
+    // With no scheme, no reader finds one host, so none of it shows.
+    try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+}
+
+test "redactToolArgumentsJson hides a web_fetch password that holds a '?' before its '@'" {
+    const alloc = std.testing.allocator;
+    const redacted = try redactToolArgumentsJson(
+        alloc,
+        "web_fetch",
+        "{\"url\":\"https://user:pass?token=x@host/\"}",
+    );
+    defer alloc.free(redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "pass") == null);
+    // "pass" reads as a port that is not a number, so none of the URL shows.
+    try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+}
+
+test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeDisplay does, with no tail cut" {
+    const alloc = std.testing.allocator;
+    const urls = [_][]const u8{
+        "https://example.com/p?a&token=tok_test_123&b=1#x&y",
+        "https://example.com:8443/p?email=a@b.example&token=tok_test_123",
+        "https://user:tok_test_123@example.com/p?q=zig",
+        "https://alice@corp.invalid:tok_test_123?token=x@host/",
+    };
+    for (urls) |url| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(url, .{})});
+        defer alloc.free(arguments);
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", arguments);
+        defer alloc.free(redacted);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, redacted, .{});
+        defer parsed.deinit();
+        const shown = try url_reader.displayAlloc(alloc, url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(shown, parsed.value.object.get("url").?.string);
+        try std.testing.expect(std.mem.find(u8, redacted, "tok_test_123") == null);
+    }
+}
+
+test "redactToolArgumentsJson shows none of a web_fetch call's arguments that do not parse, since no reader can read its URL from them" {
+    const alloc = std.testing.allocator;
+    const depth = json_depth.stringify_max_depth + 1;
+    const arguments = [_][]const u8{
+        "{\"url\":\"https://user:pw@host:tok_test_M1/x\"",
+        "{\"url\":\"http://user:tok_test_M2@example.com/p\",",
+        "{\"url\":\"https:\\/\\/user:tok_test_M3@example.com\\/p\"",
+        "{\"url\":\"https://example.com/p?next=https://user:tok_test_M4@other.com/x",
+        "[\"https://user:tok_test_M5@example.com/p\"]",
+        text_utils.repeat("[", depth) ++ "\"http://user:tok_test_M6@example.com/p\"" ++ text_utils.repeat("]", depth),
+    };
+    for (arguments) |raw| {
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+        defer alloc.free(redacted);
+        try std.testing.expectEqualStrings("\"[redacted URL]\"", redacted);
+    }
+    // Other tools' text that does not parse is masked as text, as before.
+    const shell = try redactToolArgumentsJson(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777");
+    defer alloc.free(shell);
+    try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted]", shell);
+}
+
+test "redactToolArgumentsJson shows a web_fetch url that is not a string as [redacted URL], since no reader reads a URL from it" {
+    const alloc = std.testing.allocator;
+    const arguments = [_][]const u8{
+        "{\"url\":[\"https://user:pw@host:tok_test_NONSTR1/x\"]}",
+        "{\"url\":{\"u\":\"https://user:pw@host:tok_test_NONSTR2/x\"}}",
+        "{\"url\":[[\"https://user:tok_test_NONSTR3@host/x\"]]}",
+        "{\"url\":42}",
+        "{\"url\":true}",
+        "{\"url\":null}",
+    };
+    for (arguments) |raw| {
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ raw, redacted });
+        try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+    }
+    // Another tool's `url` is masked as any other value.
+    const other = try redactToolArgumentsJson(alloc, "mcp__fixture__echo", "{\"url\":[1]}");
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("{\"url\":[1]}", other);
+}
+
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {
     const alloc = std.testing.allocator;
     const arguments_json =
@@ -1032,6 +1157,165 @@ test "redactToolArgumentsJson redacts credential keys without hiding benign meta
         "[REDACTED]",
         parsed.value.object.get("client_secret").?.string,
     );
+}
+
+test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+    const arguments_json =
+        \\{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456","count":7}
+    ;
+    const Sweep = struct {
+        fn run(alloc: Allocator, raw: []const u8) !void {
+            const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+            defer alloc.free(redacted);
+            try std.testing.expect(std.mem.find(u8, redacted, "secret-value-123456") == null);
+            try std.testing.expect(std.mem.find(u8, redacted, "[REDACTED]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{arguments_json});
+
+    const SingleFail = struct {
+        backing: Allocator,
+        alloc_index: usize = 0,
+        fail_index: usize,
+        failed: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_index;
+            self.alloc_index += 1;
+            if (idx == self.fail_index) {
+                self.failed = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var count_probe = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    try Sweep.run(count_probe.allocator(), arguments_json);
+    for (0..count_probe.alloc_index) |fail_idx| {
+        var single = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = fail_idx };
+        if (Sweep.run(single.allocator(), arguments_json)) |_| {
+            return error.SwallowedOutOfMemoryError;
+        } else |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(single.failed),
+            else => return err,
+        }
+    }
+
+    const malformed = try redactToolArgumentsJson(std.testing.allocator, "web_fetch", "{not json");
+    defer std.testing.allocator.free(malformed);
+    try std.testing.expectEqualStrings("\"[redacted URL]\"", malformed);
+}
+
+test "redactToolArgumentsJson masks arguments deeper than fx writes as text, without walking them" {
+    const alloc = std.testing.allocator;
+    // Text keeps its spaces, which a walk of the parsed value would drop.
+    const depth = json_depth.stringify_max_depth + 1;
+    const deep = text_utils.repeat("[ ", depth) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth);
+    const redacted = try redactToolArgumentsJson(alloc, "shell", deep);
+    defer alloc.free(redacted);
+    const want = try maskTextForDisplay(alloc, deep);
+    defer alloc.free(want);
+    try std.testing.expectEqualStrings(want, redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "FAKEVALUE55555") == null);
+    // One level less is a value fx can write, so its strings are masked one
+    // by one and its spaces go.
+    const shallow = text_utils.repeat("[ ", depth - 1) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth - 1);
+    const walked = try redactToolArgumentsJson(alloc, "shell", shallow);
+    defer alloc.free(walked);
+    try std.testing.expect(std.mem.find(u8, walked, " ") == null);
+}
+
+/// The most bytes of a call's arguments the `tool_arguments_redaction` fuzz
+/// target reads.
+const fuzz_redaction_input_bytes = 1024;
+
+/// Fuzzed bytes as a call's arguments: no error but running out of the fixed
+/// buffer, and valid JSON that fx can write stays valid once masked, so a
+/// host can read the call's start.
+fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [fuzz_redaction_input_bytes]u8 = undefined;
+    const input = input_buf[0..smith.slice(&input_buf)];
+    var storage: [256 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const alloc = fba.allocator();
+    const tool_name = if (input.len > 0 and input[0] & 1 == 1) "web_fetch" else "shell";
+    const redacted = redactToolArgumentsJson(alloc, tool_name, input) catch return;
+    if (json_depth.exceedsDepth(input, json_depth.stringify_max_depth)) return;
+    if (!(std.json.validate(alloc, input) catch return)) return;
+    try std.testing.expect(std.json.validate(alloc, redacted) catch return);
+}
+
+test "redactToolArgumentsJson keeps fuzzed arguments valid JSON" {
+    try std.testing.fuzz({}, fuzzRedactToolArguments, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"action\":\"run\",\"command\":\"echo ok\\nAPI_KEY=\\\"FAKEVALUE11111\\\" ./deploy.sh\"}",
+            "{\"command\":\"send 925 \\\"(for example API_KEY=\\\\\\\"...\\\\\\\") now\\\" | tail -1;\"}",
+            "{\"url\":\"https://user:pass@example.com/?token=abc\",\"token\":\"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
+            "[[[[\"password=hunter2\"]]]]",
+        }) ++ @import("fuzz_corpus").tool_arguments_redaction.*),
+    });
+}
+
+test "every saved input of the tool_arguments_redaction fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_arguments_redaction, fuzz_redaction_input_bytes);
+}
+
+test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
+    const call = ToolCall{
+        .id = "c1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"notes.txt\"}",
+    };
+    const Sweep = struct {
+        fn run(alloc: Allocator, tc: ToolCall) !void {
+            var files: std.ArrayList(types.FileEvidence) = .empty;
+            defer {
+                for (files.items) |file| freeTransientFileEvidence(alloc, file);
+                files.deinit(alloc);
+            }
+            try appendFileEvidenceForTool(alloc, &files, tc, .success, null);
+            try std.testing.expectEqual(@as(usize, 1), files.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{call});
+
+    var bad_files: std.ArrayList(types.FileEvidence) = .empty;
+    defer bad_files.deinit(std.testing.allocator);
+    try appendFileEvidenceForTool(std.testing.allocator, &bad_files, .{
+        .id = "c2",
+        .name = "read_file",
+        .arguments_json = "{bad json",
+    }, .success, null);
+    try std.testing.expectEqual(@as(usize, 0), bad_files.items.len);
 }
 
 test "durable execution memory pseudonymizes sensitive call ids consistently" {

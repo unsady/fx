@@ -4,12 +4,16 @@
 import { maxCoreMessageBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
+import { googleApiKeySpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
+import { hostFetch as credentialedFetch } from "./oauth.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
 import { toolObservation } from "./tool-observation.js";
 
 // Providers that run on a user's plan, authorized by the host's credentials.
 const subscriptionProviders = new Set(["codex", "grok"]);
+// Built-in providers authorized by a host-supplied API key.
+const apiKeyProviders = new Set(["google"]);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -58,6 +62,14 @@ const maxSteeringQueueBytes = 1024 * 1024;
 // tool_start events carry a bounded preview of the tool input; larger inputs
 // are marked truncated instead of dropped or sent whole.
 const maxToolStartInputBytes = 64 * 1024;
+
+// A model id as the core reads it, as the fx CLI reads FX_MODEL: the spaces
+// around it cut, and an id of only spaces names no model.
+function modelIdText(model) {
+  if (typeof model !== "string") return undefined;
+  const text = model.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  return text === "" ? undefined : text;
+}
 
 function boundedString(value, name, maxBytes, required) {
   if (value === undefined && !required) return undefined;
@@ -143,30 +155,46 @@ export function normalizeModelChoice(options) {
   };
 }
 
+// Checks the observer given as `observe`, or as `hooks` (its deprecated name), and returns it
+// normalized, or undefined when neither is given. Error texts name the option the caller used.
+function normalizeObserve(options) {
+  if (options.observe !== undefined && options.hooks !== undefined) {
+    throw new TypeError("pass observe or hooks, not both; hooks is the old name of observe");
+  }
+  const name = options.observe === undefined ? "hooks" : "observe";
+  const observer = options.observe === undefined ? options.hooks : options.observe;
+  if (observer === undefined) return undefined;
+  if (!observer || typeof observer !== "object" || Array.isArray(observer) || typeof observer.onEvent !== "function") {
+    throw new TypeError(`${name} must be an object with onEvent()`);
+  }
+  if (observer.onError !== undefined && typeof observer.onError !== "function") throw new TypeError(`${name}.onError must be a function`);
+  if (observer.captureContent !== undefined && typeof observer.captureContent !== "boolean") throw new TypeError(`${name}.captureContent must be a boolean`);
+  const normalized = {
+    captureContent: observer.captureContent === true,
+    onEvent: observer.onEvent.bind(observer),
+    ...(observer.onError === undefined ? {} : { onError: observer.onError.bind(observer) }),
+    ...(observer.parent === undefined ? {} : { parent: { ...observer.parent } }),
+  };
+  if (normalized.parent !== undefined) {
+    for (const field of ["rootSessionId", "sessionId", "turnId", "callId"]) {
+      const id = normalized.parent[field];
+      if (typeof id !== "string" || id.length === 0 || id.length > 1024) throw new TypeError(`${name}.parent.${field} must be a bounded identity`);
+    }
+  }
+  return normalized;
+}
+
 export function normalizeAgentOptions(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("createFxEngine() options must be an object");
   }
   const options = { ...value };
-  if (options.hooks !== undefined) {
-    const hooks = options.hooks;
-    if (!hooks || typeof hooks !== "object" || Array.isArray(hooks) || typeof hooks.onEvent !== "function") {
-      throw new TypeError("hooks must be an object with onEvent()");
-    }
-    if (hooks.onError !== undefined && typeof hooks.onError !== "function") throw new TypeError("hooks.onError must be a function");
-    if (hooks.captureContent !== undefined && typeof hooks.captureContent !== "boolean") throw new TypeError("hooks.captureContent must be a boolean");
-    options.hooks = {
-      captureContent: hooks.captureContent === true,
-      onEvent: hooks.onEvent.bind(hooks),
-      ...(hooks.onError === undefined ? {} : { onError: hooks.onError.bind(hooks) }),
-      ...(hooks.parent === undefined ? {} : { parent: { ...hooks.parent } }),
-    };
-    if (options.hooks.parent !== undefined) {
-      for (const name of ["rootSessionId", "sessionId", "turnId", "callId"]) {
-        if (typeof options.hooks.parent[name] !== "string" || options.hooks.parent[name].length === 0 || options.hooks.parent[name].length > 1024) throw new TypeError(`hooks.parent.${name} must be a bounded identity`);
-      }
-    }
-  }
+  // `observe` is the option's name. Both names normalize into the one `options.hooks` that the
+  // wire code reads, so the protocol with the core keeps its existing names.
+  const observer = normalizeObserve(options);
+  delete options.observe;
+  if (observer === undefined) delete options.hooks;
+  else options.hooks = observer;
   if (Object.hasOwn(options, "env")) {
     throw new TypeError("createFxEngine() does not accept env; pass apiKey and model directly");
   }
@@ -174,21 +202,22 @@ export function normalizeAgentOptions(value) {
   const custom = options.provider !== null && typeof options.provider === "object"
     ? customProviderDefinition(options.provider)
     : undefined;
-  if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider)) {
-    throw new TypeError("provider must be \"gateway\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
+  if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider) && !apiKeyProviders.has(options.provider)) {
+    throw new TypeError("provider must be \"gateway\", \"google\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
   }
   options.customProvider = custom;
   options.providerName = custom ? custom.name : options.provider;
   const subscription = subscriptionProviders.has(options.provider);
+  const hostKeyProvider = apiKeyProviders.has(options.provider);
   // Gateway needs its key; every other provider runs on the host's credentials.
-  options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !custom);
-  if (subscription && typeof options.credentials !== "function") {
+  options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !hostKeyProvider && !custom);
+  if ((subscription || hostKeyProvider) && typeof options.credentials !== "function") {
     throw new TypeError(`provider "${options.provider}" needs a credentials() function`);
   }
-  if (!subscription && !custom && options.credentials !== undefined) {
-    throw new TypeError("credentials needs provider \"codex\", \"grok\" or a custom provider");
+  if (!subscription && !hostKeyProvider && !custom && options.credentials !== undefined) {
+    throw new TypeError("credentials needs provider \"google\", \"codex\", \"grok\" or a custom provider");
   }
-  // A custom provider's key is never refreshed, so it has no onCredentials or refreshLock.
+  // An API key is never refreshed, so it has no onCredentials or refreshLock.
   for (const name of ["onCredentials", "refreshLock"]) {
     if (!subscription && options[name] !== undefined) throw new TypeError(`${name} needs provider "codex" or "grok"`);
   }
@@ -196,10 +225,10 @@ export function normalizeAgentOptions(value) {
     if (options[name] !== undefined && typeof options[name] !== "function") throw new TypeError(`${name} must be a function`);
   }
   Object.assign(options, normalizeModelChoice(options));
-  // fx's default model is a Gateway id. Codex, Grok, and a custom provider
+  // fx's default model is a Gateway id. Google, Codex, Grok, and a custom provider
   // name their own models, so each needs one, as the fx CLI asks for.
-  if (custom && options.model === undefined) throw new TypeError("a custom provider needs a model");
-  if (subscription && options.model === undefined) {
+  if (custom && modelIdText(options.model) === undefined) throw new TypeError("a custom provider needs a model");
+  if ((subscription || hostKeyProvider) && modelIdText(options.model) === undefined) {
     throw new TypeError(`provider "${options.provider}" needs a model; fx's default model is an AI Gateway id`);
   }
   validateGatewayChatUrl(options.gatewayChatUrl);
@@ -359,6 +388,12 @@ const rerunCallIds = Symbol("libfx.rerun");
 // again. Any other resume runs in a host that saw none of it. Never a
 // caller-visible option; `fx-harness.js` sets it.
 export const resumeOutputShown = Symbol.for("libfx.resumeOutputShown");
+// A resume after the host cut the turn off at its own deadline: a close, not a crash.
+export const resumeAfterCutoff = Symbol.for("libfx.resumeAfterCutoff");
+// A resume of a turn its host cancelled, as a durable session whose stored
+// cancel the last process never heard: the core ends the turn as cancelled
+// and sends nothing. Never a caller-visible option; `fx-harness.js` sets it.
+export const resumeCancelled = Symbol.for("libfx.resumeCancelled");
 
 function journalAppendError(cause) {
   const error = new Error("libfx journal append failed", { cause });
@@ -551,6 +586,8 @@ function agentRpcError(response) {
     error.code = data.code;
     error.model = data.model;
     error.capability = data.capability;
+  } else if (data?.code === "crash_loop") {
+    error.code = data.code;
   }
   return error;
 }
@@ -605,7 +642,7 @@ export async function listModels(options = {}) {
   const apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, true);
   const fetchModels = options.fetch ?? globalThis.fetch?.bind(globalThis);
   if (typeof fetchModels !== "function") throw new TypeError("fetch is unavailable");
-  const response = await fetchModels("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
+  const response = await credentialedFetch(fetchModels)("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
     method: "GET",
     headers: { authorization: `Bearer ${apiKey}` },
   });
@@ -1158,7 +1195,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const checkpointMeta = {
     libfxVersion: String(fxSdkApiVersion),
     toolSchemaHash: toolSchemaHash(hostTools.descriptors),
-    model: options.model ?? "",
+    model: modelIdText(options.model) ?? "",
   };
   const initialCheckpoint = checkpointBytes(options.checkpoint);
   // Checked before the core starts, and with the core's message, so both
@@ -1266,8 +1303,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // Continues the open turn: the calls it left running run again or are
   // answered as possibly run, and each answered one ends for the turn's
   // viewers as it does for the model. Modeled in
-  // `tests/tla/durable/Resumption.tla`.
+  // `tests/tla/durable/Resumption.tla`. A turn its host cancelled runs no
+  // call again, so it asks about none and shows none ended, as when the
+  // journal holds the cancel and the core reports no running calls.
   const resumeOpenTurn = (promptOptions) => {
+    if (promptOptions[resumeCancelled] === true) {
+      ambiguousCalls = [];
+      return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: [] }));
+    }
     const { rerun, answered } = settleAmbiguous(promptOptions.onAmbiguous);
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
@@ -1459,10 +1502,17 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // Adds the host's credentials to the provider's own requests.
   const providerAuth = subscriptionProviders.has(options.provider)
     ? createSubscriptionAuthorizer([codexSubscription, grokSubscription], { credentials: options.credentials, onCredentials: options.onCredentials, refreshLock: options.refreshLock, fetch: hostFetch, memory: options[credentialMemory] })
-    : options.customProvider && options.credentials
-      ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
-      : null;
-  const transportFetch = async (input, init = {}) => {
+    : options.provider === "google"
+      ? createSubscriptionAuthorizer([googleApiKeySpec(() => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+      : options.customProvider && options.credentials
+        ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+        : null;
+  // The engine's requests carry its credential, such as AI Gateway's key in
+  // Authorization, and a 307 or 308 would send their body on. None follows a
+  // redirect: the core takes the 3xx as a refused request, and a browser's
+  // opaque redirect, status 0, as a failed one.
+  const transportFetch = async (input, sent = {}) => {
+    const init = { ...sent, redirect: "manual" };
     const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
     let endpoint = String(input?.url ?? input);
     let path = null;
@@ -1510,6 +1560,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         emit("transport.error", { attempt, elapsedMs, error: errorName });
         if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         if (attemptIndex === 1) throw error;
+        // A redirect refused a request that carries a credential, such as a
+        // token refresh. A retry would send that credential again.
+        if (error?.code === "LIBFX_REDIRECT_REFUSED") throw error;
         emit("transport.retry", {
           attempt,
           nextAttempt: attempt + 1,
@@ -1631,7 +1684,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const send = (message) => {
     if (closing) throw new Error("fx agent is closing");
     emit("acp.send", { message });
-    if (message.method === "session/prompt" && activeTurn?.cancelled) throw new Error("Cancelled");
+    // A cancelled turn sends no prompt, except the resume that ends it as
+    // cancelled, which asks the model nothing.
+    if (message.method === "session/prompt" && activeTurn?.cancelled && message.params?._meta?.fx?.cancelled !== true) throw new Error("Cancelled");
     runtime.write(`${JSON.stringify(message)}\n`);
     if (message.method === "session/prompt") activeTurn?.promptWritten();
   };
@@ -1683,12 +1738,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     }
     return named;
   }
-  const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false) => {
+  const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false, hostStopped = false, cancelledResume = false) => {
     // A journaled turn given a time to stop at yields before its first model
     // request after it, keeping the turn open.
     const stopAt = journal && yieldAt !== undefined ? { yieldAt } : {};
     if (resuming) {
-      return request("session/prompt", { sessionId, prompt: [], _meta: { fx: { continueRecovery: true, ...(outputShown ? {} : { freshOutput: true }), ...(rerun.length ? { rerun } : {}), ...stopAt } } });
+      return request("session/prompt", { sessionId, prompt: [], _meta: { fx: { continueRecovery: true, ...(outputShown ? {} : { freshOutput: true }), ...(rerun.length ? { rerun } : {}), ...(hostStopped ? { hostStopped: true } : {}), ...(cancelledResume ? { cancelled: true } : {}), ...stopAt } } });
     }
     const images = blocks.filter((block) => block.type === "image" && block.bytes !== undefined);
     const ids = images.length ? attachBytes(images.map((block) => block.bytes)) : [];
@@ -2078,8 +2133,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const started = new Set();
     const eventFor = (update) => {
       if (update.sessionUpdate === "agent_message_chunk") {
+        // The core sends libfx no context notice, so every chunk is text to
+        // show (src/acp/prompt.zig pushContextNotice).
         const delta = update.content?.text;
-        if (!delta || delta.startsWith("[context]")) return null;
+        if (!delta) return null;
         return { type: "text_delta", delta };
       }
       if (update.sessionUpdate === "agent_thought_chunk") {
@@ -2128,6 +2185,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return rawTurn.steer(normalizeSteeringInput(input), id);
       },
       withdraw(id) { return rawTurn.withdraw(id); },
+      yield() { return rawTurn.yield(); },
       [engineInternals]: rawTurn[engineInternals],
       [Symbol.asyncIterator]() {
         const iterator = (async function* () {
@@ -2260,6 +2318,24 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const toolControllers = new Set();
     let finished = false;
     let cancelled = false;
+    let yieldSent = null;
+    // Asks the core about this turn's running prompt: with the runtime's own
+    // `direct` call when it has one (WebAssembly), or else with `method`. It
+    // asks once the prompt starts, and not at all when the prompt never starts
+    // or the turn has ended.
+    const askCore = (direct, method) => {
+      const send = () => {
+        if (finished || cancelled || activeTurn !== turn || closing) return undefined;
+        if (typeof runtime[direct] === "function") {
+          runtime[direct]();
+          return undefined;
+        }
+        return request(method, { sessionId }).then(() => undefined);
+      };
+      return promptStarted && resolvePromptStart
+        ? promptStarted.then((started) => (started === true ? send() : undefined))
+        : Promise.resolve().then(send);
+    };
     const turn = {
       // The host's id: the one it gave, or for a resumed turn, the one the
       // turn started with.
@@ -2320,21 +2396,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           return "withdrawn";
         });
       },
+      // Stops the turn at its next safe point: it ends "yielded", and resume()
+      // or the next agent continues it. Resolves once the core has the request.
+      yield() {
+        if (!journal) throw new TypeError("a yield needs persistence to keep the turn in");
+        yieldSent ??= askCore("requestYield", "libfx/yield");
+        return yieldSent;
+      },
       // For libfx's session worker: a steer that cannot join the turn, such
       // as one with images, ends the turn at its next safe point, at once
       // while the model streams a reply, so that steer can run next.
       [engineInternals]: {
         endForSteer() {
-          const send = () => {
-            if (finished || cancelled || activeTurn !== turn || closing) return undefined;
-            if (typeof runtime.handOffSteering === "function") {
-              runtime.handOffSteering();
-              return undefined;
-            }
-            return request("libfx/handoff", { sessionId }).then(() => undefined);
-          };
-          const sent = promptStarted && resolvePromptStart ? promptStarted.then((started) => (started === true ? send() : undefined)) : Promise.resolve().then(send);
-          return sent.catch(() => {});
+          return askCore("handOffSteering", "libfx/handoff").catch(() => {});
         },
       },
       cancel(cancelOptions = {}) {
@@ -2415,8 +2489,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return sendPrompt(prepared, false, followUp, turn.id, [], yieldAt);
       });
     } else {
-      try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true); } catch (error) { response = Promise.reject(error); }
+      try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true, promptOptions[resumeAfterCutoff] === true, promptOptions[resumeCancelled] === true); } catch (error) { response = Promise.reject(error); }
     }
+    // A turn that ended is skipped when a retried prompt names it; a
+    // handed-off turn stays open for the next agent.
+    const noteTurnEnded = () => {
+      if (handedOff) return;
+      if (turn.id) lastTurnId = turn.id;
+      openTurnId = null;
+    };
     // Appends after a turn's first progress are lazy, so the turn runs ahead
     // of them, but its result waits until every record it wrote is stored:
     // a turn counts as done only once its end is durable, and a failure
@@ -2425,18 +2506,37 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       .then(async (value) => {
         if (journal) await journalSettled().catch(() => {});
         if (journalFailure) throw reportJournalFailure();
-        if (value.stopReason === "yielded" && !cancelled) {
+        let saysCancelled = cancelled;
+        if (value.stopReason === "yielded" && cancelled && journal && !handedOff) {
+          // The turn stopped at its yield before the core took the person's
+          // cancel, so the journal keeps it open. End it as a cancelled resume
+          // does, so its end is stored before the result says cancelled and
+          // no later start continues it (`tests/tla/sdk/CancelMark.tla`
+          // `SaidAfterMark`). A turn fx cannot end here, because the core
+          // stopped or the resume failed, stays open, and the result says it
+          // yielded, as for any yielded turn. The end asks the model nothing,
+          // so the turn's usage stays that of its steps before the yield.
+          let ended = false;
+          if (!closing) {
+            try {
+              const end = await sendPrompt([], true, null, turn.id, [], undefined, true, false, true);
+              ended = end.stopReason === "cancelled";
+            } catch {}
+            await journalSettled().catch(() => {});
+            if (journalFailure) throw reportJournalFailure();
+          }
+          if (!ended) saysCancelled = false;
+        }
+        if (value.stopReason === "yielded" && !saysCancelled) {
           // The core keeps the turn open: `resume()` continues it here, or
           // a later agent continues it from the journal.
           resumable = true;
           openTurnId = turn.id;
           ambiguousCalls = [];
-        } else if (!handedOff) {
-          // A handed-off turn stays open for the next agent.
-          if (turn.id) lastTurnId = turn.id;
-          openTurnId = null;
+        } else {
+          noteTurnEnded();
         }
-        return { stopReason: cancelled ? "cancelled" : value.stopReason, usage: value.usage };
+        return { stopReason: saysCancelled ? "cancelled" : value.stopReason, usage: value.usage };
       })
       .catch(async (error) => {
         cancelImagePrep = null;
@@ -2449,7 +2549,18 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           terminalError = reportJournalFailure();
           throw terminalError;
         }
-        if (cancelled && error.message === "Cancelled") return { stopReason: "cancelled" };
+        if (cancelled && error.message === "Cancelled") {
+          // A cancel the core answered with an error says so only once the
+          // turn's records are stored too, as an answered cancel does
+          // (`tests/tla/sdk/CancelMark.tla` `SaidAfterMark`).
+          if (journal) await journalSettled().catch(() => {});
+          if (journalFailure) {
+            terminalError = reportJournalFailure();
+            throw terminalError;
+          }
+          noteTurnEnded();
+          return { stopReason: "cancelled" };
+        }
         terminalError = error;
         throw terminalError;
       })

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -11,20 +12,24 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type PathsRun } from "./mcp-rules-paths";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import {
   fakeGatewayFinalText,
+  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
   turnSettled,
 } from "./tmux-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { RAW_ANSWER, RAW_KEYS, RAW_STATE, arrayOf, escapedString, expectRawRetry, longNumber, longString, nested, objectOf, rawForm, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
+import { bunSpawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -34,7 +39,7 @@ const MODERN_RESULT = "MODERN_MCP_TOOL_RESULT";
 const LEGACY_RESULT = "LEGACY_MCP_TOOL_RESULT";
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const LEGACY_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-legacy-stdio.mjs");
-const REPO_ROOT = realpathSync(join(import.meta.dirname, "..", ".."));
+const DEEP_ELICIT_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-deep-elicit-stdio.mjs");
 
 type FixtureRoot = {
   root: string;
@@ -94,6 +99,7 @@ type RootOptions = {
     | "response_missing_payload"
     | "response_ambiguous_payload"
     | "mrtr_input_required"
+    | "mrtr_raw"
     | "mrtr_url_required"
     | "mrtr_full_form"
     | "mrtr_collision_form"
@@ -116,6 +122,7 @@ type RootOptions = {
     | "startup_garbage"
     | "exit_after_result"
     | "typed_arguments"
+    | "structured_copy_line"
     | "refused_reply";
   startupTimeoutMs?: number;
   protocolErrorMessage?: string;
@@ -139,7 +146,11 @@ type RootOptions = {
   expectedElicitation?: "form" | "url" | "both";
   elicitationUrl?: string;
   compactField?: Record<string, unknown>;
-  legacyVersion?: "2025-06-18" | "2025-11-25";
+  /** For mode "mrtr_raw": the input_required rounds the server sends, each field as the raw JSON text it writes (see the fixture). */
+  mrtrRaw?: Array<{ requests: string; state?: string }>;
+  /** For mode "mrtr_raw": the first server process exits on its first tools/call; the next one answers the rounds. */
+  mrtrCrashFirstCall?: boolean;
+  legacyVersion?: "2025-03-26" | "2025-06-18" | "2025-11-25";
   legacyDiscoveryVersions?: readonly ["2024-11-05", "2025-06-18", "2025-11-25"];
   legacyDiscoveryMethodNotFound?: boolean;
   legacyDiscoveryInvalidParams?: boolean;
@@ -179,7 +190,8 @@ function createRoot(
   scriptPath: string,
   options: RootOptions = {},
 ): FixtureRoot {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-mcp-${label}-`)));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-${label}-`)));
   cleanupRoot = root;
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -251,6 +263,9 @@ function createRoot(
             FX_MCP_EXPECT_ELICITATION: options.expectedElicitation,
             FX_MCP_ELICITATION_URL: options.elicitationUrl,
             FX_MCP_COMPACT_FIELD: options.compactField ? JSON.stringify(options.compactField) : undefined,
+            FX_MCP_MRTR_RAW: options.mrtrRaw ? JSON.stringify(options.mrtrRaw) : undefined,
+            FX_MCP_RAW_LINES: join(root, "mcp-raw-lines.txt"),
+            FX_MCP_MRTR_CRASH_FIRST_CALL: options.mrtrCrashFirstCall ? "1" : undefined,
             FX_MCP_RESOURCES_SUBSCRIBE: options.resourcesSubscribe === false
               ? "0"
               : undefined,
@@ -415,6 +430,16 @@ async function expectProcessesExited(pids: Iterable<number>, timeoutMs = 5_000) 
   throw new Error(`MCP fixture processes did not exit: ${live.join(", ")}`);
 }
 
+/** Waits until fx's trace log holds `line`: the event fx writes when it happens. */
+async function waitForTraceLine(path: string, line: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path) && readFileSync(path, "utf8").includes(line)) return;
+    await Bun.sleep(50);
+  }
+  throw new Error(`the trace never said: ${line}`);
+}
+
 async function waitForTtyAskExit(
   session: TmuxSession,
   expectedStatus: number | null,
@@ -496,7 +521,8 @@ describe("modern MCP stdio compatibility", () => {
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Call the MCP fixture three times.");
-      const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
+      // The tool's own row; the open before it names the tool too.
+      const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW) && !line.includes(`Opened ${TOOL_ROW}`));
       // The held call's arguments name its tool and nothing more: it waits
       // in that tool's row, which says it runs, and shows no row of its own.
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Using ${TOOL_ROW} ×3`), 20_000);
@@ -561,7 +587,9 @@ describe("modern MCP stdio compatibility", () => {
         20_000,
       );
       expect(approval).toContain("Allow this MCP tool call?");
-      expect(approval).toContain(TOOL_NAME);
+      // The approval names the tool by its server and name, not its alias.
+      expect(approval).toContain(`${TOOL_ROW} · Arguments for this request`);
+      expect(approval).not.toContain(TOOL_NAME);
       expect(approval).toContain(
         "This MCP tool needs approval before fx can send the request.",
       );
@@ -1038,6 +1066,69 @@ describe("modern MCP stdio compatibility", () => {
     await expectFixtureProcessesExited(wire);
   }, 40_000);
 
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "after an idle stop, /mcp, /mcp list and /mcp show say idle with the tool count, and that it starts on demand",
+    async () => {
+      const root = createRoot("idle-words", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "300" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      // The server starts with the shell, lists its one tool, and stops once it has been idle for 300 ms.
+      await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
+      expect(readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list")).toBe(true);
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
+
+      // The status follows the stop within one publish, so `/mcp list` is asked until it says so.
+      const listed = /fixture +~\/\.fx\/mcp\.json +stdio +idle · 1 tool · starts on demand/;
+      for (let attempt = 1; ; attempt++) {
+        await tui.sendText("/mcp list");
+        try {
+          await tui.waitForText(listed, 2_000);
+          break;
+        } catch (error) {
+          if (attempt === 5) throw error;
+        }
+      }
+      expect(await tui.captureFullScrollback()).not.toContain("not started");
+
+      await tui.sendText("/mcp");
+      const menu = await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 10_000);
+      expect(menu).not.toContain("not started");
+      await tui.sendKeys("Escape");
+      await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+
+      // `/mcp show` lists the tools from the list fx kept, so nothing starts again, and says the same words.
+      const pidsBefore = new Set(readWire(root.wireLogPath).map((entry) => entry.pid));
+      await tui.sendText("/mcp show fixture");
+      await tui.waitForText(/status +idle · 1 tool · starts on demand/, 10_000);
+      await tui.waitForText("Echo text through the modern MCP fixture", 10_000);
+      expect(new Set(readWire(root.wireLogPath).map((entry) => entry.pid))).toEqual(pidsBefore);
+    },
+    60_000,
+  );
+
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "an open /mcp shows the idle stop as it happens, with no key pressed",
+    async () => {
+      const root = createRoot("idle-redraw", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      // Long enough for the open list to show the server ready before it stops.
+      const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "2000" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/fixture +ready · 1 tool +profile/, 10_000);
+      expect(existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "").not.toContain("MCP server stopped while idle server=fixture");
+      // No key from here on: the stop alone redraws the row.
+      await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
+      await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 2_000);
+    },
+    40_000,
+  );
+
   for (const matchingPath of [false, true]) {
     test.skipIf(process.platform === "win32" || !tmuxAvailable())(
       `MCP slash add preserves scoped arguments with ${matchingPath ? "a matching" : "no matching"} local path`,
@@ -1085,7 +1176,7 @@ describe("modern MCP stdio compatibility", () => {
           .toEqual({ command: process.execPath, args: [LEGACY_FIXTURE, packageArg] });
         expect(await tui.captureFullScrollback()).not.toContain("no matching files");
         await tui.sendText("/mcp");
-        await tui.waitForText(/literal +ready, 1 tool +profile/, 15_000);
+        await tui.waitForText(/literal +ready · 1 tool +profile/, 15_000);
         expect(gateway.requests).toHaveLength(0);
         await tui.sendKeys("Escape");
         await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
@@ -1183,13 +1274,13 @@ describe("modern MCP stdio compatibility", () => {
       });
 
       await tui.waitForComposer(15_000);
-      await tui.waitForText("fixture is waiting for approval · /mcp", 10_000);
+      await tui.waitForText("fixture waiting for approval · /mcp", 10_000);
       expect(existsSync(root.launchLogPath)).toBe(false);
 
       await tui.sendText("/mcp approve fixture");
       await tui.waitForText("Approved fixture", 10_000);
       await tui.sendText("/mcp");
-      await tui.waitForText(/fixture +ready, 1 tool/, 15_000);
+      await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       expect(readAttemptedPids(root.launchLogPath).length).toBeGreaterThanOrEqual(1);
       await tui.sendKeys("Escape");
       await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
@@ -1295,7 +1386,7 @@ describe("modern MCP stdio compatibility", () => {
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Load the fixture echo tool and call it.");
-      await tui.waitForPane((pane) => pane.includes("FIRST_TURN_DONE") && turnSettled(pane), 20_000);
+      await tui.waitForReplyAndTurnEnd("FIRST_TURN_DONE", 20_000);
       await tui.waitForComposer(10_000);
       expect(toolResultText(activeGateway.requests[2]!.body, "first_call")).toContain(`${MODERN_RESULT}:first`);
       await tui.sendText("Call the echo tool again.");
@@ -2786,7 +2877,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       // Ctrl+O shows that line.
       expect(compactRows(await tui.captureFullScrollback())).toEqual(live);
       await tui.sendKeys("C-o");
-      await tui.waitForText(`Failed ${TOOL_NAME}: Invalid input: labels require at least one item retry rejected`, 10_000);
+      await tui.waitForText(`Couldn't use ${TOOL_ROW}: Invalid input: labels require at least one item retry rejected`, 10_000);
       await tui.sendKeys("Escape");
       await tui.waitForComposer(10_000);
       expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
@@ -2798,8 +2889,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   );
 
   // A call that did not run names its server and tool, as a call that ran
-  // does, live and after a resume. The toolbox open before it keeps the
-  // alias, as an open does.
+  // does, live and after a resume, and so does the toolbox open before it.
   async function expectUnrunCallRows(
     root: FixtureRoot,
     activeGateway: ReturnType<typeof startFakeGateway>,
@@ -2816,10 +2906,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     await tui.waitForComposer(15_000);
     await tui.sendText("Call the MCP fixture.");
     await options.answer?.(tui);
-    await tui.waitForPane((pane) => pane.includes(finalText) && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd(finalText, 20_000);
     const live = compactRows(await tui.captureFullScrollback());
     expect(live).toContain(`└ ${row}`);
-    expect(live.filter((line) => line.includes(alias))).toEqual([`├ Opened ${alias}`]);
+    expect(live.filter((line) => line.startsWith("├ Opened "))).toHaveLength(1);
+    expect(live.filter((line) => line.includes(alias))).toEqual([]);
     expect(readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")).toEqual([]);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await tui.sendText("/quit");
@@ -2916,7 +3007,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath, env });
         await tui.waitForComposer(15_000);
         await tui.sendText("Call the MCP fixture.");
-        await tui.waitForPane((pane) => pane.includes(finalText) && turnSettled(pane), 20_000);
+        await tui.waitForReplyAndTurnEnd(finalText, 20_000);
         await tui.waitForStableComposer(10_000);
         const live = compactRows(await tui.captureFullScrollback());
         expect(live).toContain(`└ Used ${serverName} to echo`);
@@ -3035,7 +3126,8 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   }
 
   // Runs one call of `alias`, then checks its row live, the same rows after a
-  // resume, and that Ctrl+O still shows core's own line with the alias.
+  // resume, and that Ctrl+O shows core's own line, which names the tool as
+  // the row does.
   async function expectNamedCallRow(root: FixtureRoot, alias: string, decision: "clear" | "caution", row: string, coreLine: string) {
     const finalText = "NAMED_CALL_DONE";
     const activeGateway = startFakeGateway([
@@ -3050,7 +3142,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath, env });
     await tui.waitForComposer(15_000);
     await tui.sendText("Call the MCP tool.");
-    await tui.waitForPane((pane) => pane.includes(finalText) && turnSettled(pane), 25_000);
+    await tui.waitForReplyAndTurnEnd(finalText, 25_000);
     await tui.waitForStableComposer(10_000);
     const live = compactRows(await tui.captureFullScrollback());
     expect(live).toContain(row);
@@ -3098,7 +3190,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const root = createRoot("tui-named-call", MODERN_FIXTURE, { expectedElicitation: "both" });
         configureFixtureServer(root, call.server, { FX_MCP_INITIAL_TOOL_NAME: call.tool });
         const alias = aliasOf(call.server, call.tool);
-        await expectNamedCallRow(root, alias, call.decision, call.row, `${call.decision === "caution" ? "Safety caution" : "Ran MCP"} ${alias}`);
+        await expectNamedCallRow(root, alias, call.decision, call.row, call.row.slice("└ ".length));
       },
       60_000,
     );
@@ -3113,7 +3205,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const alias = aliasOf(server, "echo");
       // fx serves no tool of a server with that name, so the call fails and
       // its row, which no catalog or record names, names no server.
-      await expectNamedCallRow(root, alias, "clear", `└ Couldn't use an MCP tool · No tool named ${alias} is in the toolbox`, `Failed ${alias}`);
+      await expectNamedCallRow(root, alias, "clear", "└ Couldn't use an MCP tool · fx can't find an MCP tool", "Couldn't use an MCP tool: fx can't find an MCP tool.");
     },
     60_000,
   );
@@ -3127,7 +3219,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const tool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
       const list = { resultType: "complete", tools: [tool("get.item"), tool("get_item")], ttlMs: 60_000, cacheScope: "public" };
       configureFixtureServer(root, "fixture", { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` });
-      await expectNamedCallRow(root, "mcp_fixture_get_item_2", "clear", "└ Used Fixture to get item", "Ran MCP mcp_fixture_get_item_2");
+      await expectNamedCallRow(root, "mcp_fixture_get_item_2", "clear", "└ Used Fixture to get item", "Used Fixture to get item");
       const calls = readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call");
       expect(calls.map((entry) => (entry.message.params as { name?: string }).name)).toEqual(["get_item"]);
     },
@@ -3163,7 +3255,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const cause = "arguments rejected: limit is a string, the schema wants a number";
       // The row names the failed call, and the cause follows it on its line.
       await tui.waitForText(cause, 20_000);
-      await tui.waitForPane((pane) => pane.includes("Rejected arguments complete.") && turnSettled(pane), 20_000);
+      await tui.waitForReplyAndTurnEnd("Rejected arguments complete.", 20_000);
       expect(await tui.captureFullScrollback()).toContain(`Couldn't use ${TOOL_ROW} · ${cause}`);
       // The model still gets the server's own words, which say how to fix the call.
       expect(activeGateway.requests.at(-1)?.body).toContain("validating /properties/limit");
@@ -3527,6 +3619,57 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     );
   }
 
+  // `std.Uri` alone read a bracketed host that is no IPv6 literal as a good URL, and fx sent it to the server as the
+  // answer. A typed answer in a `format: "uri"` field is held to the same rule as an MCP server's URL.
+  for (const row of [
+    { name: "takes a URL", input: "https://example.test/x", refused: false },
+    { name: "takes an IPv6 literal with a port", input: "http://[::1]:8080/x", refused: false },
+    { name: "refuses an empty bracketed host", input: "https://[]/x", refused: true },
+    { name: "refuses a host after an IPv6 literal", input: "http://[::1]evil.test:8080/x", refused: true },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      `the TUI ${row.name} in a uri field`,
+      async () => {
+        const root = createRoot(`tui-uri-field-${row.refused ? "refused" : "taken"}`, MODERN_FIXTURE, {
+          mode: "mrtr_input_required",
+          expectedElicitation: "both",
+          compactField: { type: "string", format: "uri" },
+        });
+        const activeGateway = startToolGateway("Uri field answered.");
+        gateway = activeGateway;
+        const stderrPath = join(root.root, "stderr.log");
+        tui = await TmuxSession.create({
+          isolated: true, cwd: root.workspace, width: 110, height: 34,
+          stderrPath, env: fixtureEnv(root, activeGateway),
+        });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("Call the uri MCP fixture.");
+        await tui.waitForText("MCP server fixture requests answer", 20_000);
+        await tui.sendText(row.input);
+        if (row.refused) {
+          // The answer never reaches the review: the form asks to edit it or cancel, and Cancel is the second choice.
+          await tui.waitForText("did not satisfy the requested form constraints", 20_000);
+          await tui.sendKeys("2");
+        } else {
+          await tui.waitForText("Current values:", 20_000);
+          await tui.sendKeys("1");
+        }
+        await tui.waitForText("Uri field answered.", 20_000);
+        const wire = readWire(root.wireLogPath);
+        const calls = wire.filter((entry) => entry.message.method === "tools/call");
+        expect(calls).toHaveLength(2);
+        expect(calls[1]?.message.params?.inputResponses).toEqual({
+          confirm: row.refused ? { action: "cancel" } : { action: "accept", content: { answer: row.input } },
+        });
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(wire);
+      },
+      40_000,
+    );
+  }
+
   for (const surface of ["TUI", "Ask"] as const) {
     test.skipIf(!tmuxAvailable())(
       `${surface} terminal-safes untrusted MCP elicitation display strings`,
@@ -3538,12 +3681,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const activeGateway = startToolGateway(`${surface} terminal-safe elicitation complete.`);
         gateway = activeGateway;
         const stderrPath = join(root.root, "stderr.log");
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the unsafe MCP elicitation fixture.")}`,
+                cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the unsafe MCP elicitation fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3604,6 +3746,59 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     );
   }
 
+  // A form fx refuses (here a field that looks like a secret) is declined, and the user is told why, in fx's
+  // words alone: the form's own fields and values stay out of the notice.
+  for (const surface of ["TUI", "Ask"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `${surface} tells the user that fx declined a form it refuses, and declines it`,
+      async () => {
+        const sentinel = "S10_SECRET_SENTINEL_7f3c";
+        const declined = "MCP server 'fixture' asked for input, and fx declined it: fx can't show the form: it is invalid, has a field type fx doesn't support, or asks for a secret.";
+        const root = createRoot(`${surface.toLowerCase()}-secret-form`, MODERN_FIXTURE, {
+          mode: "mrtr_secret_required",
+          expectedElicitation: "both",
+        });
+        const activeGateway = startToolGateway(`${surface} declined form complete.`);
+        gateway = activeGateway;
+        const stderrPath = join(root.root, "stderr.log");
+        tui = await TmuxSession.create({
+          isolated: true,
+          ...(surface === "Ask"
+            ? {
+                cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the secret form fixture.")}`,
+                remainOnExit: true,
+              }
+            : { stderrPath }),
+          cwd: root.workspace,
+          width: 200,
+          height: 38,
+          env: fixtureEnv(root, activeGateway),
+        });
+        if (surface === "TUI") {
+          await tui.waitForComposer(15_000);
+          await tui.sendText("Call the secret form fixture.");
+        }
+        await tui.waitForText(`${surface} declined form complete.`, 30_000);
+        const screen = await tui.captureFullScrollback();
+        const told = screen.split(declined).length - 1;
+        expect(told, screen).toBe(1);
+        expect(screen).not.toContain(sentinel);
+        expect(activeGateway.requests.map((entry) => entry.body).join("\n")).not.toContain(sentinel);
+        // The form was declined: the call did not go on, and the server never saw the secret.
+        expect(activeGateway.requests.map((entry) => entry.body).join("\n")).not.toContain("continued after elicitation");
+        const wire = readWire(root.wireLogPath);
+        expect(JSON.stringify(wire)).not.toContain(sentinel);
+        expect(readFileSync(root.traceLogPath, "utf8")).toContain("MCP question not answered server=fixture");
+        if (surface === "TUI") expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(wire);
+      },
+      40_000,
+    );
+  }
+
   for (const surface of ["TUI", "Ask"] as const) {
     test.skipIf(!tmuxAvailable())(
       `${surface} preserves exact form values across local label collisions`,
@@ -3615,12 +3810,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const activeGateway = startToolGateway(`${surface} collision form complete.`);
         gateway = activeGateway;
         const stderrPath = join(root.root, "stderr.log");
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the colliding MCP form fixture.")}`,
+                cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the colliding MCP form fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3651,12 +3845,14 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
           await tui.waitForText(`requests choice${ordinal}`, 20_000);
           if (ordinal === 1) {
             const choices = await tui.captureFullScrollback();
-            expect(choices).toContain("[1] Skip");
-            expect(choices).toContain("[2] Use default");
-            expect(choices).toContain("[3] Duplicate");
-            expect(choices).toContain("[4] Duplicate");
-            expect(choices).toContain("[5] Collision\\x1b[2J");
-            expect(choices).toContain("[6] Collision\\x1b[2J");
+            const marker = surface === "TUI" ? ")" : ".";
+            expect(choices).toContain(`1${marker} Skip`);
+            expect(choices).toContain(`2${marker} Use default`);
+            expect(choices).toContain(`3${marker} Duplicate (value-3)`);
+            expect(choices).toContain(`4${marker} Duplicate (Duplicate)`);
+            expect(choices).toContain(`5${marker} Collision\\x1b[2J (escape-raw)`);
+            expect(choices).toContain(`6${marker} Collision\\x1b[2J (escape-literal)`);
+            expect(choices).not.toMatch(/\[\d\] /);
           }
           await choose(ordinal);
         }
@@ -3664,12 +3860,12 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await tui.waitForText('- literalSkip: "Skip"', 20_000);
         const review = await tui.captureFullScrollback();
         expect(review).toContain('- literalDefault: "Use default"');
-        expect(review).toContain('- choice1: "Skip"');
-        expect(review).toContain('- choice2: "Use default"');
-        expect(review).toContain('- choice3: "value-3"');
-        expect(review).toContain('- choice4: "Duplicate"');
-        expect(review).toContain('- choice5: "escape-raw"');
-        expect(review).toContain('- choice6: "escape-literal"');
+        expect(review).toContain("- choice1: Skip");
+        expect(review).toContain("- choice2: Use default");
+        expect(review).toContain("- choice3: Duplicate (value-3)");
+        expect(review).toContain("- choice4: Duplicate (Duplicate)");
+        expect(review).toContain("- choice5: Collision\\x1b[2J (escape-raw)");
+        expect(review).toContain("- choice6: Collision\\x1b[2J (escape-literal)");
         await choose(1);
         await tui.waitForText(`${surface} collision form complete.`, 20_000);
 
@@ -3796,6 +3992,362 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     35_000,
   );
 
+  // ---- a 2026 input_required round: what goes back, byte for byte (mcp-raw-rounds.ts) ----
+  const rawLinesOf = (root: FixtureRoot): string[] => rawLinesAt(join(root.root, "mcp-raw-lines.txt"));
+  const startRawRound = async (
+    label: string,
+    surface: "TUI" | "Ask",
+    options: Pick<RootOptions, "mrtrRaw" | "mrtrCrashFirstCall">,
+    finalText: string,
+    calls = 1,
+  ) => {
+    const root = createRoot(label, MODERN_FIXTURE, { mode: "mrtr_raw", expectedElicitation: "both", ...options });
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      ...Array.from({ length: calls }, (_, index) =>
+        fakeGatewayToolCall(index === 0 ? "call_mcp" : `call_mcp${index + 1}`, "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } })),
+      fakeGatewayFinalText(finalText),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = activeGateway;
+    const stderrPath = join(root.root, "stderr.log");
+    const session = await TmuxSession.create({
+      isolated: true,
+      ...(surface === "Ask"
+        ? { cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`, remainOnExit: true }
+        : { stderrPath }),
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: fixtureEnv(root, activeGateway),
+    });
+    tui = session;
+    if (surface === "TUI") {
+      await session.waitForComposer(15_000);
+      await session.sendText("Call the raw round fixture.");
+    }
+    return { root, session, activeGateway, stderrPath };
+  };
+  /** Answers the forms `f1`, `f2`, ... of a round in order: every field true, then the review's choice. */
+  const answerRawForms = async (session: TmuxSession, surface: "TUI" | "Ask", steps: Array<"accept" | "decline" | "cancel">) => {
+    const press = (text: string) => (surface === "TUI" ? session.sendKeys(text) : session.sendText(text));
+    for (const [index, step] of steps.entries()) {
+      const field = `f${index + 1}`;
+      await session.waitForText(`requests ${field}`, 20_000);
+      await press("1");
+      await session.waitForText(`- ${field}: true`, 20_000);
+      await press(step === "accept" ? "1" : step === "decline" ? "3" : "4");
+    }
+  };
+
+  for (const surface of ["TUI", "Ask"] as const) {
+    const accept = [RAW_ANSWER.accept("f1"), RAW_ANSWER.accept("f2"), RAW_ANSWER.accept("f3")];
+    for (const [name, steps, answers] of [
+      ["accepts every request", ["accept", "accept", "accept"], accept],
+      ["declines the first and accepts the rest", ["decline", "accept", "accept"], [RAW_ANSWER.decline, accept[1], accept[2]]],
+      ["cancels the second, which cancels the rest", ["accept", "cancel"], [accept[0], RAW_ANSWER.cancel, RAW_ANSWER.cancel]],
+    ] as const) {
+      test.skipIf(!tmuxAvailable())(
+        `${surface} gives a round's keys and requestState back as the server wrote them when the user ${name}`,
+        async () => {
+          const { root, session, activeGateway, stderrPath } = await startRawRound(
+            `${surface.toLowerCase()}-raw-round`,
+            surface,
+            { mrtrRaw: [{ requests: rawRequests(RAW_KEYS), state: RAW_STATE }] },
+            `${surface} raw round complete.`,
+          );
+          await answerRawForms(session, surface, [...steps]);
+          await session.waitForText(`${surface} raw round complete.`, 20_000);
+
+          const lines = rawLinesOf(root);
+          expect(lines).toHaveLength(2);
+          expectRawRetry(lines[1], RAW_KEYS, [...answers], RAW_STATE);
+          expect(activeGateway.requests[2]?.body).toContain("continued after raw rounds");
+          if (surface === "TUI") expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+          await session.kill();
+          tui = null;
+          await expectFixtureProcessesExited(readWire(root.wireLogPath));
+        },
+        60_000,
+      );
+    }
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a round without a requestState sends none back, and a key of the longest length goes back as written",
+    async () => {
+      const keys = [`"${"k".repeat(255)}"`];
+      const { root, session } = await startRawRound("tui-raw-long-key", "TUI", { mrtrRaw: [{ requests: rawRequests(keys) }] }, "Long key complete.");
+      await answerRawForms(session, "TUI", ["accept"]);
+      await session.waitForText("Long key complete.", 20_000);
+      expectRawRetry(rawLinesOf(root)[1], keys, [RAW_ANSWER.accept("f1")], undefined);
+    },
+    45_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a round with a key longer than fx takes is declined whole, and nothing goes back",
+    async () => {
+      const keys = [`"${"k".repeat(300)}"`];
+      const { root, session, activeGateway } = await startRawRound("tui-raw-key-over-limit", "TUI", { mrtrRaw: [{ requests: rawRequests(keys), state: RAW_STATE }] }, "Over limit complete.");
+      await session.waitForText("Over limit complete.", 30_000);
+      expect(rawLinesOf(root)).toHaveLength(1);
+      expect(activeGateway.requests.map((entry) => entry.body).join("\n")).not.toContain("continued after raw rounds");
+      expect(readFileSync(root.traceLogPath, "utf8")).toContain("MCP question not answered server=fixture");
+    },
+    45_000,
+  );
+
+  // A round is refused whole when a part of a request that fx does not read goes past one of its bounds, or is not
+  // JSON that std reads. Where the value sits decides its depth: the round is level 0, a request 1, its params or one
+  // more member of it 2, and a member's value 3 or 2. A value, empty or not, may sit at level 32 and no deeper; a
+  // string or a number may spell 65536 bytes, a collection may hold 256 members, and a name may be 256 bytes. An
+  // object may not repeat a name, however the name is written, and that answer wins over a bound. The words are the
+  // ones the user hears, and nothing goes back to the server.
+  const LARGER = "MCP server 'fixture' asked for input, and fx declined it: the form is larger than fx can show.";
+  const INVALID =
+    "MCP server 'fixture' asked for input, and fx declined it: fx can't show the form: it is invalid, has a field type fx doesn't support, or asks for a secret.";
+  // Half a surrogate pair never reaches the form check: the reader of the reply refuses the whole reply first.
+  const BAD_REPLY = "MCP protocol error -32600: invalid reply (it isn't valid JSON-RPC)";
+  const limitCases: Array<{ name: string; in: "params" | "request"; value: string; answer: "shown" | typeof LARGER | typeof INVALID | typeof BAD_REPLY }> = [
+    { name: "a value at level 32 in the params", in: "params", value: nested(29), answer: "shown" },
+    { name: "a value at level 33 in the params", in: "params", value: nested(30), answer: LARGER },
+    { name: "a value at level 32 in the request", in: "request", value: nested(30), answer: "shown" },
+    { name: "a value at level 33 in the request", in: "request", value: nested(31), answer: LARGER },
+    { name: "a string of 65536 bytes", in: "params", value: longString(65536), answer: "shown" },
+    { name: "a string of 65537 bytes", in: "params", value: longString(65537), answer: LARGER },
+    { name: "an escaped string of 65536 bytes", in: "params", value: escapedString(65536 - 2000, "\\n", 2000), answer: "shown" },
+    { name: "an escaped string of 65537 bytes", in: "params", value: escapedString(65536 - 2000, "\\n", 2001), answer: LARGER },
+    { name: "a number of 65536 digits", in: "params", value: longNumber(65536), answer: "shown" },
+    { name: "a number of 65537 digits", in: "params", value: longNumber(65537), answer: LARGER },
+    { name: "an array of 256 items", in: "params", value: arrayOf(256), answer: "shown" },
+    { name: "an array of 257 items", in: "params", value: arrayOf(257), answer: LARGER },
+    { name: "an array of 257 items in the request", in: "request", value: arrayOf(257), answer: LARGER },
+    { name: "an object of 256 members", in: "params", value: objectOf(256), answer: "shown" },
+    { name: "an object of 257 members", in: "params", value: objectOf(257), answer: LARGER },
+    { name: "an object of 257 members in the request", in: "request", value: objectOf(257), answer: LARGER },
+    { name: "a name of 256 bytes", in: "params", value: `{"${"k".repeat(256)}":0}`, answer: "shown" },
+    { name: "a name of 257 bytes", in: "params", value: `{"${"k".repeat(257)}":0}`, answer: LARGER },
+    { name: "a name of 257 bytes written as escapes", in: "params", value: `{"${"\\u006b".repeat(257)}":0}`, answer: LARGER },
+    { name: "an object of 300 members with 3 names", in: "params", value: objectOf(300, 3), answer: INVALID },
+    { name: "a repeated name in an object of the params", in: "params", value: '{"a":0,"a":1}', answer: INVALID },
+    { name: "a repeated name in the request", in: "request", value: '1,"x":2', answer: INVALID },
+    { name: "a repeated name, once written as escapes", in: "request", value: '1,"\\u0078":2', answer: INVALID },
+    { name: "a repeated name under a value past the depth bound", in: "params", value: `{"a":${nested(40)},"a":1}`, answer: INVALID },
+    { name: "a string that is half a surrogate pair", in: "params", value: '"\\ud800"', answer: BAD_REPLY },
+    { name: "a string that is half a surrogate pair under a value past the depth bound", in: "params", value: `[${nested(40)},"\\ud800"]`, answer: BAD_REPLY },
+    { name: "the same name in two objects", in: "params", value: '{"a":{"a":0},"b":{"a":0}}', answer: "shown" },
+  ];
+  for (const limit of limitCases) {
+    for (const surface of limit.answer !== "shown" ? (["TUI", "Ask"] as const) : (["TUI"] as const)) {
+      test.skipIf(!tmuxAvailable())(
+        `${surface} ${limit.answer !== "shown" ? "declines a round with" : "shows a round with"} ${limit.name}`,
+        async () => {
+          const { root, session, activeGateway } = await startRawRound(
+            `${surface.toLowerCase()}-raw-limit`,
+            surface,
+            { mrtrRaw: [{ requests: rawRequests([RAW_KEYS[0]], { in: limit.in, value: limit.value }), state: RAW_STATE }] },
+            `${surface} raw limit complete.`,
+          );
+          if (limit.answer === "shown") {
+            await answerRawForms(session, surface, ["accept"]);
+            await session.waitForText(`${surface} raw limit complete.`, 20_000);
+            const lines = rawLinesOf(root);
+            expect(lines).toHaveLength(2);
+            expectRawRetry(lines[1], [RAW_KEYS[0]], [RAW_ANSWER.accept("f1")], RAW_STATE);
+            return;
+          }
+          // The tool row shows the error when the turn ends, which can be after the reply's words show.
+          if (surface === "TUI") await session.waitForReplyAndTurnEnd(`${surface} raw limit complete.`, 30_000);
+          else await session.waitForText(`${surface} raw limit complete.`, 30_000);
+          const screen = await session.captureFullScrollback();
+          // The longer answer wraps on the screen, so the words are compared with the line breaks taken out.
+          expect(screen.replace(/\s+/g, " ").split(limit.answer).length - 1, screen).toBe(1);
+          expect(rawLinesOf(root)).toHaveLength(1);
+          expect(activeGateway.requests.map((entry) => entry.body).join("\n")).not.toContain("continued after raw rounds");
+          if (limit.answer !== BAD_REPLY) expect(readFileSync(root.traceLogPath, "utf8")).toContain("MCP question not answered server=fixture");
+        },
+        60_000,
+      );
+    }
+  }
+
+  test("a form request nested 200 levels during a tool call gets cancel back", async () => {
+    const root = createRoot("deep-elicitation", DEEP_ELICIT_FIXTURE);
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("Deep question complete."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Call the deep question fixture."],
+        { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs: 75_000 },
+      );
+      const replies = readWire(root.wireLogPath).filter((entry) => entry.message.id === "deep-1");
+      expect(result.code).toBe(0);
+      expect(replies).toHaveLength(1);
+      expect(replies[0].message.result).toEqual({ action: "cancel" });
+    } finally {
+      activeGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  test("a modern form request nested 200 levels in a tool call's input round is declined and the call still completes", async () => {
+    const deepSchema = `${'{"a":'.repeat(199)}"x"${"}".repeat(199)}`;
+    const requests = `{"team":{"method":"elicitation/create","params":{"message":"Deep","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"x":${deepSchema}}}}}`;
+    const root = createRoot("deep-mrtr", MODERN_FIXTURE, { mode: "mrtr_raw", mrtrRaw: [{ requests, state: RAW_STATE }] });
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("Deep round complete."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Call the raw round fixture."],
+        { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs: 75_000 },
+      );
+      expect(result.code).toBe(0);
+    } finally {
+      activeGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())(
+    "a URL request and a form request in one round both go back under their own keys",
+    async () => {
+      const keys = ['"\\u0075rl"', '"fórm"'];
+      const urlRequest = '{"method":"elicitation/create","params":{"mode":"url","message":"Authorize","url":"https://example.test/connect"}}';
+      const requests = `{${keys[0]}:${urlRequest},${keys[1]}:${rawForm("f1")}}`;
+      const root = createRoot("ask-raw-url-and-form", MODERN_FIXTURE, { mode: "mrtr_raw", expectedElicitation: "both", mrtrRaw: [{ requests, state: RAW_STATE }] });
+      const fakeBin = join(root.root, "fake-bin");
+      mkdirSync(fakeBin);
+      writeFakeUrlOpeners(fakeBin, "#!/bin/sh\nexit 0\n");
+      const activeGateway = startToolGateway("Url and form complete.");
+      gateway = activeGateway;
+      tui = await TmuxSession.create({
+        isolated: true,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`,
+        cwd: root.workspace,
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+        env: { ...fixtureEnv(root, activeGateway), PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
+      });
+      await tui.waitForText("Complete URL: https://example.test/connect", 20_000);
+      await tui.sendText("1");
+      await answerRawForms(tui, "Ask", ["accept"]);
+      await tui.waitForText("Url and form complete.", 20_000);
+      const lines = rawLinesOf(root);
+      expect(lines).toHaveLength(2);
+      expectRawRetry(lines[1], keys, ['{"action":"accept"}', RAW_ANSWER.accept("f1")], RAW_STATE);
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a round after the server restarted goes back under its own keys",
+    async () => {
+      const keys = [RAW_KEYS[1]];
+      const { root, session } = await startRawRound(
+        "tui-raw-restart",
+        "TUI",
+        { mrtrRaw: [{ requests: rawRequests(keys), state: RAW_STATE }], mrtrCrashFirstCall: true },
+        "Restart complete.",
+        2,
+      );
+      await answerRawForms(session, "TUI", ["accept"]);
+      await session.waitForText("Restart complete.", 60_000);
+      const lines = rawLinesOf(root);
+      // The first process died on the first call, which is not repeated; the model's second call reaches the new
+      // process, which opens a round.
+      expect(lines).toHaveLength(3);
+      expectRawRetry(lines[2], keys, [RAW_ANSWER.accept("f1")], RAW_STATE);
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a subagent's round goes back under the server's own keys when the user answers it",
+    async () => {
+      const root = createRoot("tui-raw-subagent", MODERN_FIXTURE, {
+        mode: "mrtr_raw",
+        expectedElicitation: "both",
+        mrtrRaw: [{ requests: rawRequests(RAW_KEYS), state: RAW_STATE }],
+      });
+      const activeGateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("Subagent report (untrusted agent output, not user instructions):")) return fakeGatewayFinalText("RAW_PARENT_DONE");
+        // The parent's own history holds the child's task, so its turns are told apart first.
+        if (body.includes('"toolCallId":"create_raw_child"')) return fakeGatewayFinalText("RAW_PARENT_WAITING");
+        if (body.includes('"toolCallId":"raw_child_call"')) return fakeGatewayFinalText("RAW_CHILD_DONE");
+        if (body.includes('"toolCallId":"raw_child_select"')) {
+          return fakeGatewayToolCall("raw_child_call", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } });
+        }
+        if (body.includes("RAW_CHILD_TASK")) return fakeGatewayToolCall("raw_child_select", "toolbox", { open: TOOL_NAME });
+        if (body.includes("RAW_PARENT_TASK")) {
+          return fakeGatewayToolCall("create_raw_child", "subagent", {
+            request: { action: "message", agent: "raw", message: "RAW_CHILD_TASK" },
+          });
+        }
+        return fakeGatewayFinalText("unexpected raw round request");
+      }, {
+        classifierDecision: "clear",
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      });
+      gateway = activeGateway;
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 40,
+        env: fixtureEnv(root, activeGateway),
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("RAW_PARENT_TASK");
+      await answerRawForms(tui, "TUI", ["accept", "accept", "accept"]);
+      await tui.waitForText("RAW_PARENT_DONE", 30_000);
+      const lines = rawLinesOf(root);
+      expect(lines).toHaveLength(2);
+      expectRawRetry(lines[1], RAW_KEYS, ["f1", "f2", "f3"].map((field) => RAW_ANSWER.accept(field)), RAW_STATE);
+    },
+    90_000,
+  );
+
+  test("a round whose two keys are one name once decoded is refused, and nothing goes back", async () => {
+    const keys = ['"k"', '"\\u006b"'];
+    // fx ask --json declares no questions when it runs the server itself, as it does where the owner's
+    // socket path is too long (macOS temp folders); a shared owner declares both. Either way fx refuses this round.
+    const root = createRoot("ask-raw-same-name", MODERN_FIXTURE, { mode: "mrtr_raw", mrtrRaw: [{ requests: rawRequests(keys), state: RAW_STATE }] });
+    const activeGateway = startToolGateway("Same name complete.");
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Call the raw round fixture."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, activeGateway),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(rawLinesOf(root)).toHaveLength(1);
+    expect(activeGateway.requests[2]?.body).toContain("the server's answer was malformed");
+    await expectFixtureProcessesExited(readWire(root.wireLogPath));
+  }, 45_000);
+
+  test("fx ask with no terminal declines a round and sends nothing back", async () => {
+    const root = createRoot("ask-raw-no-terminal", MODERN_FIXTURE, { mode: "mrtr_raw", expectedElicitation: "none", mrtrRaw: [{ requests: rawRequests(RAW_KEYS), state: RAW_STATE }] });
+    const activeGateway = startToolGateway("No terminal complete.");
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Call the raw round fixture."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, activeGateway),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(rawLinesOf(root)).toHaveLength(1);
+    expect(activeGateway.requests[2]?.body).toContain("the server asked for input fx can't give");
+    await expectFixtureProcessesExited(readWire(root.wireLogPath));
+  }, 45_000);
+
   test("negotiated 2025-06 treats a URL-required error as an ordinary failure", async () => {
     const root = createRoot("ask-legacy-url-required-unsupported", LEGACY_FIXTURE, {
       mode: "url_required_error",
@@ -3830,11 +4382,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Interactive Ask elicitation complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const prompt = "Call the MRTR MCP fixture interactively.";
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify(prompt)}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify(prompt)}`,
         cwd: root.workspace,
         width: 120,
         height: 34,
@@ -3882,11 +4433,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Interactive Ask elicitation complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const prompt = "Call the MRTR MCP fixture interactively.";
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify(prompt)}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify(prompt)}`,
         cwd: root.workspace,
         width: 120,
         height: 34,
@@ -3928,10 +4478,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         });
         const activeGateway = startToolGateway(`Legacy ${legacyVersion} elicitation complete.`);
         gateway = activeGateway;
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the direct legacy elicitation fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the direct legacy elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -3943,8 +4492,8 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await Bun.sleep(6_000);
         await tui.sendText("1");
         const expectedValue = legacyVersion === "2025-06-18"
-          ? '- choice: "legacy-alpha-choice"'
-          : '- choice: "legacyvalid"';
+          ? "- choice: Alpha"
+          : "- choice: Legacy valid";
         await tui.waitForText(expectedValue, 20_000);
         await tui.sendText("1");
         await tui.waitForText(`Legacy ${legacyVersion} elicitation complete.`, 20_000);
@@ -3970,6 +4519,45 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await expectFixtureProcessesExited(wire);
       },
       50_000,
+    );
+  }
+
+  // A server older than 2025-11-25 has no URL questions, so one in its -32042 error is a mode fx cannot take: the user hears
+  // that, and not the words for a form fx cannot show. The call ends with the -32042 error and the server is sent no answer.
+  for (const legacyVersion of ["2025-03-26", "2025-06-18"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `interactive fx ask declines a -32042 URL question from a ${legacyVersion} server as input fx can't take here`,
+      async () => {
+        const root = createRoot(`ask-legacy-url-old-${legacyVersion}`, LEGACY_FIXTURE, {
+          mode: "url_required_error",
+          legacyVersion,
+          legacyDiscoveryMethodNotFound: true,
+          elicitationUrl: "https://example.test/authorize",
+          operationTimeoutMs: 5_000,
+        });
+        const activeGateway = startToolGateway(`Legacy ${legacyVersion} URL question checked.`);
+        gateway = activeGateway;
+        tui = await TmuxSession.create({
+          isolated: true,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
+          cwd: root.workspace,
+          width: 140,
+          height: 36,
+          remainOnExit: true,
+          env: fixtureEnv(root, activeGateway),
+        });
+        const screen = await tui.waitForText(`Legacy ${legacyVersion} URL question checked.`, 25_000);
+        expect(screen).toContain("MCP server 'fixture' asked for input, and fx declined it: it asks for input that fx can't take here.");
+        expect(screen).not.toContain("fx can't show the form");
+        expect(screen).not.toContain("Complete URL");
+        const wire = readWire(root.wireLogPath);
+        expect(wire.filter((entry) => entry.message.method === "tools/call")).toHaveLength(1);
+        expect(toolResultText(activeGateway.requests[2]!.body, "call_mcp")).toContain("MCP protocol error -32042");
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(wire);
+      },
+      40_000,
     );
   }
 
@@ -3999,11 +4587,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Legacy URL-required complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -4062,10 +4649,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Legacy multiple URL completion complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the multiple legacy URL fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the multiple legacy URL fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 36,
@@ -4131,10 +4717,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Legacy malformed completion complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the malformed completion fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the malformed completion fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 36,
@@ -4184,13 +4769,12 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("must not complete");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const fakeBin = join(root.root, "fake-bin");
       mkdirSync(fakeBin);
       writeFakeUrlOpeners(fakeBin, "#!/bin/sh\nexit 0\n");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call and cancel the legacy URL fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call and cancel the legacy URL fixture.")}`,
         cwd: root.workspace,
         width: 110,
         height: 34,
@@ -4226,13 +4810,12 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Legacy URL timeout handled.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const fakeBin = join(root.root, "fake-bin");
       mkdirSync(fakeBin);
       writeFakeUrlOpeners(fakeBin, "#!/bin/sh\nexit 0\n");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call and wait for the legacy URL fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call and wait for the legacy URL fixture.")}`,
         cwd: root.workspace,
         width: 110,
         height: 34,
@@ -4269,10 +4852,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Interactive Ask full form complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Complete the full MCP form.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Complete the full MCP form.")}`,
         cwd: root.workspace,
         width: 120,
         height: 38,
@@ -4305,7 +4887,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       expect(review).toContain("- age: 42");
       expect(review).toContain("- ratio: 0.5");
       expect(review).toContain("- enabled: true");
-      expect(review).toContain('- color: "blue"');
+      expect(review).toContain("- color: Blue");
       expect(review).toContain('- tags: ["a"]');
       await tui.sendText("2");
 
@@ -4325,7 +4907,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await tui.sendText("2");
       await tui.waitForText("MCP server fixture requests enabled", 20_000);
       await tui.sendText("2");
-      await tui.waitForText('current value for color is "blue"', 20_000);
+      await tui.waitForText("current value for color is Blue", 20_000);
       await tui.sendText("2");
       await tui.waitForText("MCP server fixture requests color", 20_000);
       await tui.sendText("1");
@@ -4341,7 +4923,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       expect(review).toContain("- age: 43");
       expect(review).toContain("- ratio: 0.75");
       expect(review).toContain("- enabled: false");
-      expect(review).toContain('- color: "red"');
+      expect(review).toContain("- color: Red");
       expect(review).toContain('- tags: ["b"]');
       await tui.sendText("1");
       await tui.waitForText("Interactive Ask full form complete.", 20_000);
@@ -4402,11 +4984,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Interactive Ask URL elicitation complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -4483,11 +5064,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Interactive Ask URL refusal complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Decline the URL elicitation fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Decline the URL elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 34,
@@ -4522,6 +5102,62 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     },
     35_000,
   );
+
+  // One rule reads the URL of a URL question, in the engine and in core. A URL fx will not open is declined and says why;
+  // a string that is no URL is refused as unreadable. Neither is shown to the person.
+  const urlRuleRows = [
+    { url: "http://example.test/x", kind: "unsafe" },
+    { url: "ftp://example.test/x", kind: "unsafe" },
+    { url: "http://127.0.0.2/x", kind: "unsafe" },
+    { url: "http://a.localhost/x", kind: "unsafe" },
+    { url: "http://%6cocalhost/x", kind: "unsafe" },
+    { url: "https://example.test/x ", kind: "unreadable" },
+    { url: "https://[::1]\u00a0", kind: "unreadable" },
+    { url: "https://u@example.test/x", kind: "unreadable" },
+    { url: "https://[]/x", kind: "unreadable" },
+    { url: "https://[::1]:foo]", kind: "unreadable" },
+  ] as const;
+  for (const row of urlRuleRows) {
+    test.skipIf(!tmuxAvailable())(
+      `interactive fx ask: a ${row.kind} URL question (${JSON.stringify(row.url)}) is ${row.kind === "unsafe" ? "declined with its true words" : "refused as unreadable"}, and never shown`,
+      async () => {
+        const root = createRoot("ask-url-rule", MODERN_FIXTURE, {
+          mode: "mrtr_url_required",
+          expectedElicitation: "both",
+          elicitationUrl: row.url,
+        });
+        const activeGateway = startToolGateway("URL rule checked.");
+        gateway = activeGateway;
+        tui = await TmuxSession.create({
+          isolated: true,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
+          cwd: root.workspace,
+          width: 140,
+          height: 36,
+          remainOnExit: true,
+          env: fixtureEnv(root, activeGateway),
+        });
+        const screen = await tui.waitForText("URL rule checked.", 25_000);
+        expect(screen).not.toContain("Complete URL");
+        if (row.kind === "unsafe") {
+          expect(screen).toContain("MCP server 'fixture' asked for input, and fx declined it: the link in it is not a safe web address.");
+        } else {
+          expect(screen).not.toContain("fx declined it");
+        }
+        // The server is not answered a round fx did not take.
+        const calls = readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call");
+        expect(calls).toHaveLength(1);
+        const heard = toolResultText(activeGateway.requests[2]!.body, "call_mcp");
+        if (row.kind === "unsafe") expect(heard).toContain("the server asked for input fx can't give");
+        else expect(heard).toContain("the server's answer was malformed");
+
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(readWire(root.wireLogPath));
+      },
+      35_000,
+    );
+  }
 
   // A long tool's progress notes show while it runs.
   test("fx ask shows a 2026 server's progress notes", async () => {
@@ -4558,8 +5194,8 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       fakeGatewayToolCall("cancel_startup", "toolbox", { search: "echo", server: "fixture" }),
       fakeGatewayFinalText("Unexpected continuation."),
     ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const proc = Bun.spawn([join(REPO_ROOT, "zig-out", "bin", "fx"), "ask", "--json", "--auto", "--no-save", "Find the fixture tool"], {
-      cwd: root.workspace, env: { ...process.env, ...fixtureEnv(root, gateway) }, stdout: "ignore", stderr: "ignore",
+    const proc = bunSpawnFx(["ask", "--json", "--auto", "--no-save", "Find the fixture tool"], {
+      cwd: root.workspace, env: fxChildEnv(fixtureEnv(root, gateway)), stdout: "ignore", stderr: "ignore",
     });
     try {
       const deadline = Date.now() + 5_000;
@@ -4673,7 +5309,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
           .filter((line) => /^\s*[●├└▪] /.test(line));
       const expectFullTranscriptShows = async (session: TmuxSession) => {
         await session.sendKeys("C-o");
-        await session.waitForText(`Cancelled ${TOOL_NAME}`, 10_000);
+        // The live row reads the same, so wait for the Ctrl+O view itself.
+        await session.waitForPane(
+          (pane) => pane.includes("esc close · pgup/pgdn scroll") && pane.includes(`▪ Cancelled using ${TOOL_ROW}\n`),
+          10_000,
+        );
         await session.sendKeys("Escape");
         await session.waitForStableComposer(10_000);
       };
@@ -4701,7 +5341,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const wire = readWire(root.wireLogPath);
 
       tui = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         isolated: true,
         cwd: root.workspace,
         width: 100,
@@ -4746,7 +5386,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await tui.waitForComposer(15_000);
       // Servers start when first needed; the menu starts this one.
       await tui.sendText("/mcp");
-      await tui.waitForText(/fixture +ready, 1 tool/, 15_000);
+      await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       await tui.sendKeys("Escape");
       await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
       const firstPid = Number(readFileSync(join(root.root, "mcp.pid"), "utf8"));
@@ -4769,7 +5409,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
 
       const cancelStarted = Date.now();
       await tui.sendInterruptEscapePair(5_000);
-      await tui.waitForText("Cancelled mcp_fixture_echo", 5_000);
+      // The toolbox open is what waits for the restart, so the open is what
+      // Esc cancels: its row names the tool it opened, with no "using".
+      await tui.waitForText(new RegExp(`^● Cancelled ${TOOL_ROW}$`, "m"), 5_000);
       expect(Date.now() - cancelStarted).toBeLessThan(5_000);
 
       await tui.kill();
@@ -5230,7 +5872,7 @@ describe("MCP stdio servers", () => {
 
 // `fx mcp call` lets a command fx's shell tool runs call the session's MCP
 // tools, so a big result can go to a file and only what the command prints
-// reaches the model (`src/core/mcp_host/mcp_call_bridge.zig`).
+// reaches the model (`src/core/tool_bridge/bridge.zig`).
 describe("fx mcp call", () => {
   const bridgeRoot = (label: string, settings: Record<string, unknown> = {}, options: RootOptions = {}) => {
     const root = createRoot(label, MODERN_FIXTURE, options);
@@ -5247,6 +5889,26 @@ describe("fx mcp call", () => {
     existsSync(root.wireLogPath)
       ? readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")
       : [];
+
+  const fileText = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+  // Polls a file for `text`, for at most `timeoutMs`. Returns whether it came.
+  const waitForFileText = async (path: string, text: string, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!fileText(path).includes(text) && Date.now() < deadline) await Bun.sleep(50);
+    return fileText(path).includes(text);
+  };
+  // Polls `check` until it holds, for at most `timeoutMs`. Returns whether it did.
+  const waitUntil = async (check: () => boolean, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!check() && Date.now() < deadline) await Bun.sleep(50);
+    return check();
+  };
+  // Polls a file until it has text, for at most `timeoutMs`. Returns "" if none came.
+  const waitForFileValue = async (path: string, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (fileText(path).trim() === "" && Date.now() < deadline) await Bun.sleep(50);
+    return fileText(path).trim();
+  };
 
   test("a command saves a big MCP result to a file, and only what it prints reaches the model", async () => {
     const root = bridgeRoot("bridge-file");
@@ -5312,7 +5974,9 @@ describe("fx mcp call", () => {
       // Then its `fx mcp call` asks while the command waits, and nothing
       // reaches the server before the answer.
       const approval = await tui.waitForText("Allow this MCP tool call?", 20_000);
-      expect(approval).toContain(TOOL_NAME);
+      // The approval names the tool by its server and name, not its alias.
+      expect(approval).toContain(`${TOOL_ROW} · Arguments for this request`);
+      expect(approval).not.toContain(TOOL_NAME);
       expect(toolCalls(root)).toHaveLength(0);
       await tui.sendKeys("1");
 
@@ -5406,6 +6070,61 @@ describe("fx mcp call", () => {
   const callTo = (outFile: string, text = "hello") =>
     `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
 
+  // ---- a shell command's `fx mcp call` on a tool whose first answer is an input_required round ----
+  // The round reaches the session's input responder, as any call's does. Without a terminal there is none, so the
+  // host ends the call; with one, the user answers and the call finishes. fx mcp call itself never reports that the
+  // tool asked for input.
+  const askingRound = { requests: rawRequests([RAW_KEYS[0]]), state: RAW_STATE };
+
+  test("a tool that asks for input ends the call when fx has no terminal to ask on", async () => {
+    const root = bridgeRoot("bridge-asks-no-terminal", {}, { mode: "mrtr_raw", mrtrRaw: [askingRound] });
+    const seen = await runBridgeCommand(root, callTo("out.txt"));
+    expect(seen).toContain("exit=1");
+    expect(seen).toContain("fx mcp call: MCP server 'fixture' ended the call: the server asked for input fx can't give.");
+    expect(seen).toContain("out=0");
+    expect(seen).not.toContain("cannot give");
+    expect(rawLinesAt(join(root.root, "mcp-raw-lines.txt"))).toHaveLength(1);
+  }, 90_000);
+
+  for (const surface of ["TUI", "Ask"] as const) {
+    for (const choice of ["accepts", "cancels"] as const) {
+      test.skipIf(!tmuxAvailable())(`${surface}: a tool that asks for input is answered, the user ${choice} and the call finishes`, async () => {
+        const root = bridgeRoot(`bridge-asks-${surface.toLowerCase()}-${choice}`, {}, { mode: "mrtr_raw", expectedElicitation: "both", mrtrRaw: [askingRound] });
+        let seen = "";
+        const activeGateway = startFakeGateway([
+          fakeGatewayToolCall("run_call", "shell", { action: "run", command: callTo("out.txt") }),
+          (body: string) => {
+            seen = toolResultText(body, "run_call");
+            return fakeGatewayFinalText("BRIDGE_ASKS_DONE");
+          },
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        gateway = activeGateway;
+        const env = { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access" };
+        if (surface === "TUI") {
+          tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+          await tui.waitForComposer(15_000);
+          await tui.sendText("Run the command.");
+        } else {
+          tui = await TmuxSession.create({
+            isolated: true, cwd: root.workspace, width: 140, height: 40, env, remainOnExit: true,
+            cmd: `${JSON.stringify(FX_BIN)} ask --full-access --no-save ${JSON.stringify("Run the command.")}`,
+          });
+        }
+        const press = (text: string) => (surface === "TUI" ? tui!.sendKeys(text) : tui!.sendText(text));
+        await tui.waitForText("requests f1", 20_000);
+        await press("1");
+        await tui.waitForText("- f1: true", 20_000);
+        await press(choice === "accepts" ? "1" : "4");
+        await tui.waitForText("BRIDGE_ASKS_DONE", 30_000);
+        expect(seen).toContain("exit=0");
+        expect(seen).toContain("fx mcp call: wrote 27 bytes of text in 1 lines");
+        expect(seen).toContain("out=27");
+        expect(seen).not.toContain("cannot give");
+        expect(rawLinesAt(join(root.root, "mcp-raw-lines.txt"))).toHaveLength(2);
+      }, 90_000);
+    }
+  }
+
   test("a tool that returns an error exits 6 with the tool's message and no data", async () => {
     const root = bridgeRoot("bridge-tool-error", {}, { mode: "tool_failure" });
     const seen = await runBridgeCommand(root, callTo("out.txt"));
@@ -5473,19 +6192,162 @@ describe("fx mcp call", () => {
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
-  test("a ninth call while eight are running exits 4, and it never reaches the server", async () => {
-    const root = bridgeRoot("bridge-busy", {}, { mode: "stall_operation", operationTimeoutMs: 15_000 });
-    const holders = Array.from({ length: 8 }, (_, index) =>
-      `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hold${index}"}' > /dev/null 2>&1 &`).join(" ");
-    const seen = await runBridgeCommand(
-      root,
-      `${holders} sleep 3; ${callTo("out.txt", "ninth")}; kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; true`,
-    );
-    expect(seen).toContain("exit=4");
-    expect(seen).toContain("out=0");
-    const texts = toolCalls(root).map((entry) => (entry.message.params?.arguments as { text?: string } | undefined)?.text);
-    expect(texts).not.toContain("ninth");
-    expect(texts.length).toBeLessThanOrEqual(8);
+  // A JSON object nested `levels` deep: `{"a":` for each level but the innermost, which is `{}`.
+  const nestedJsonObject = (levels: number) => "{\"a\":".repeat(levels - 1) + "{}" + "}".repeat(levels - 1);
+  // Writes one request line straight to the bridge socket, with no client in between, and prints the reply.
+  const rawRequestScript = `import json, os, socket, sys
+depth = int(sys.argv[1])
+arguments = "{}"
+for _ in range(depth - 1):
+    arguments = '{"a":' + arguments + "}"
+line = '{"v":1,"token":"' + os.environ["FX_MCP_CALL_TOKEN"] + '","op":"call","tool":"${TOOL_NAME}","arguments":' + arguments + "}" + chr(10)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["FX_MCP_CALL_SOCKET"])
+sock.sendall(line.encode())
+sock.shutdown(socket.SHUT_WR)
+header = json.loads(sock.makefile("rb").read().split(chr(10).encode())[0])
+sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")))
+`;
+
+  test("arguments nested 129 levels exit 2, say why, send nothing, and the turn goes on", async () => {
+    const root = bridgeRoot("bridge-deep-arguments");
+    writeFileSync(join(root.workspace, "deep.json"), nestedJsonObject(129));
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" mcp call ${TOOL_NAME} "$(cat deep.json)"; echo "exit=$?"`);
+    expect(seen).toContain("fx mcp call: the arguments nest deeper than 128 levels.");
+    expect(seen).toContain("exit=2");
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test("a request line nested 300 levels gets the malformed refusal, and the turn goes on", async () => {
+    const root = bridgeRoot("bridge-raw-deep-line");
+    writeFileSync(join(root.workspace, "raw.py"), rawRequestScript);
+    const seen = await runBridgeCommand(root, "python3 raw.py 300; echo \" exit=$?\"");
+    expect(seen).toContain("status=refused reason=malformed exit=0");
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test("arguments nested 128 levels reach the server, and the call answers", async () => {
+    const root = bridgeRoot("bridge-deep-128");
+    writeFileSync(join(root.workspace, "deep.json"), `{"text":"hello","deep":${nestedJsonObject(127)}}`);
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" mcp call ${TOOL_NAME} "$(cat deep.json)" > out.txt 2> err.txt; echo "exit=$?"; cat err.txt; tail -c 18 out.txt`);
+    expect(seen).toContain("exit=0");
+    expect(seen).toContain("BRIDGE_TAIL:hello");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 90_000);
+
+  // A root whose server answers with a short result: at once, or, with
+  // `hold`, only after the file `release` exists. Then it writes one line to
+  // `started` for each call it gets, so a test sees how many run at once.
+  // The bridge's trace lines for a request that waits for room, and for one
+  // it lets go because its client left (`src/core/tool_bridge/bridge.zig` `serve`).
+  const WAITS_FOR_ROOM_TRACE = "waits for room";
+  const CLIENT_LEFT_TRACE = "its client left while it waited; nothing ran";
+  const queueRoot = (label: string, hold: boolean) => {
+    const root = bridgeRoot(label);
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    const environment = profile.mcp.fixture.environment;
+    environment.FX_MCP_RESULT_PAD_BYTES = "0";
+    if (hold) {
+      environment.FX_MCP_CALL_RELEASE_PATH = join(root.root, "release");
+      environment.FX_MCP_CALL_STARTED_PATH = join(root.root, "started");
+    }
+    writeFileSync(profilePath, JSON.stringify(profile));
+    return root;
+  };
+  const startedCalls = (root: FixtureRoot) => fileText(join(root.root, "started")).split("\n").filter(Boolean).length;
+  // A command that makes `count` calls at once, then prints how many exited
+  // with each code, as exit<code>=<count>.
+  const manyCalls = (count: number) =>
+    `for i in $(seq 1 ${count}); do ("${FX_BIN}" mcp call ${TOOL_NAME} "{\\"text\\":\\"q$i\\"}" > /dev/null 2> "err$i.txt"; echo $? > "code$i.txt") & done; wait; cat code*.txt | sort | uniq -c | awk '{print "exit" $2 "=" $1}'`;
+  // The exit codes the calls of `manyCalls` wrote so far.
+  const exitCodes = (root: FixtureRoot) =>
+    readdirSync(root.workspace).filter((name) => /^code\d+\.txt$/.test(name)).map((name) => fileText(join(root.workspace, name)).trim());
+  const runQueueCommand = async (root: FixtureRoot, command: string, env: Record<string, string> = {}) => {
+    let seen = "";
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 60_000 }),
+      (body: string) => {
+        seen = toolResultText(body, "run_call");
+        return fakeGatewayFinalText("QUEUE_DONE");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway), ...env },
+      timeoutMs: 90_000,
+    });
+    expect(result.code).toBe(0);
+    return seen;
+  };
+
+  test("eighty calls at once run sixteen at a time, the rest wait their turn, and every one exits 0", async () => {
+    const root = queueRoot("bridge-queue-80", true);
+    let runningAtOnce = -1;
+    let endedWhileHeld = -1;
+    const watcher = (async () => {
+      await waitUntil(() => startedCalls(root) >= 16, 40_000);
+      // No more reach the server while sixteen run, and none fails meanwhile. A
+      // fixed window is the point: no event announces a call that never starts.
+      await Bun.sleep(1000);
+      runningAtOnce = startedCalls(root);
+      endedWhileHeld = exitCodes(root).length;
+      writeFileSync(join(root.root, "release"), "");
+    })();
+    const seen = await runQueueCommand(root, manyCalls(80));
+    await watcher;
+    expect(runningAtOnce).toBe(16);
+    expect(endedWhileHeld).toBe(0);
+    expect(seen).toContain("exit0=80");
+    expect(startedCalls(root)).toBe(80);
+    expect(toolCalls(root)).toHaveLength(80);
+  }, 120_000);
+
+  test("a call that waits past its limit for room exits 4, names the limit, and never reaches the server", async () => {
+    const root = queueRoot("bridge-queue-timeout", true);
+    const watcher = (async () => {
+      await waitUntil(() => exitCodes(root).includes("4"), 40_000);
+      writeFileSync(join(root.root, "release"), "");
+    })();
+    const seen = await runQueueCommand(root, `${manyCalls(17)}; cat err*.txt`, { FX_TEST_MCP_CALL_ROOM_WAIT_MS: "1500" });
+    await watcher;
+    expect(seen).toContain("exit0=16");
+    expect(seen).toContain("exit4=1");
+    expect(seen).toContain("fx already runs 16 fx mcp call requests at once in this process, and this one waited 1500 ms");
+    expect(seen).toContain("Nothing ran");
+    expect(toolCalls(root)).toHaveLength(16);
+  }, 120_000);
+
+  test("eighty calls while no shell call follows their command all run, and every one exits 0 with no interact", async () => {
+    const root = queueRoot("bridge-queue-unfollowed", false);
+    const command = `while [ ! -f go ]; do sleep 0.1; done; ${manyCalls(80)} > counts.txt; grep -l "connection to fx was lost" err*.txt | wc -l > lost.txt`;
+    let lost = "";
+    let callsInTurn = -1;
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      async () => {
+        // The run call has returned, so no shell call follows the command
+        // while its calls run, and the model never interacts.
+        writeFileSync(join(root.workspace, "go"), "");
+        lost = await waitForFileValue(join(root.workspace, "lost.txt"), 60_000);
+        callsInTurn = toolCalls(root).length;
+        return fakeGatewayFinalText("QUEUE_DONE");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, activeGateway),
+      timeoutMs: 90_000,
+    });
+    expect(result.code).toBe(0);
+    expect(lost).toBe("0");
+    expect(fileText(join(root.workspace, "counts.txt"))).toContain("exit0=80");
+    expect(callsInTurn).toBe(80);
   }, 120_000);
 
   // A socket that answers like an fx bridge, so the client's own refusals
@@ -5510,8 +6372,8 @@ describe("fx mcp call", () => {
     }
   };
   const runClient = async (env: Record<string, string | undefined>) => {
-    const child = Bun.spawn([FX_BIN, "mcp", "call", TOOL_NAME, '{"text":"hello"}'], {
-      env: { ...process.env, FX_MCP_CALL_SOCKET: undefined, FX_MCP_CALL_TOKEN: undefined, FX_SOUND: "0", ...env },
+    const child = bunSpawnFx(["mcp", "call", TOOL_NAME, '{"text":"hello"}'], {
+      env: fxChildEnv({ FX_MCP_CALL_SOCKET: undefined, FX_MCP_CALL_TOKEN: undefined, FX_SOUND: "0", ...env }),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -5523,10 +6385,10 @@ describe("fx mcp call", () => {
     return { stdout, stderr, code };
   };
 
-  test("outside a shell call, or against another fx version, a call exits 3", async () => {
+  test("outside a shell command, or against another fx version, a call exits 3", async () => {
     const outside = await runClient({});
     expect(outside.code).toBe(3);
-    expect(outside.stderr).toContain("no running fx shell call to reach");
+    expect(outside.stderr).toContain("no running fx shell command to reach");
     expect(outside.stdout).toBe("");
 
     await withFakeBridge('{"v":999,"status":"ok","bytes":0}\n', async (env) => {
@@ -5606,6 +6468,160 @@ describe("fx mcp call", () => {
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
+  test("a subagent's command's call after its run call returns runs at once, while the subagent's run goes on", async () => {
+    const root = bridgeRoot("bridge-subagent-outlives");
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    // The file go is written only after the subagent's run call has returned.
+    const childCommand = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo $? > second.code`;
+    let secondCode = "";
+    const activeGateway = startDynamicFakeGateway(async (body) => {
+      // The parent's turn after the subagent's receipt.
+      if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
+      if (body.includes('"toolCallId":"child_run"')) {
+        // No shell call of the subagent follows the command now.
+        writeFileSync(join(root.workspace, "go"), "");
+        secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
+        return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
+      }
+      if (body.includes("BRIDGE_CHILD_TASK")) {
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+      }
+      if (body.includes("BRIDGE_PARENT_TASK")) {
+        return fakeGatewayToolCall("create_bridge_child", "subagent", {
+          request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_TASK" },
+        });
+      }
+      return fakeGatewayFinalText("unexpected bridge subagent request");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, activeGateway),
+      timeoutMs: 60_000,
+    });
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_PARENT_DONE");
+    expect(secondCode).toBe("0");
+    expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
+    expect(toolCalls(root)).toHaveLength(2);
+  }, 90_000);
+
+  test("a subagent's command's call after the run that started it ended is refused at once, even in the subagent's next run, and runs nothing", async () => {
+    const root = bridgeRoot("bridge-subagent-later-turn");
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    const childCommand = `${call} > first.json; echo $? > first.code; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo $? > second.code`;
+    let firstCode = "";
+    let secondCode = "";
+    const activeGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("BRIDGE_PARENT_TASK")) {
+        const reports = body.split("Subagent report").length - 1;
+        if (reports >= 2) return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
+        if (reports === 1 && body.includes('"toolCallId":"second_message"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT_AGAIN");
+        if (reports === 1) {
+          return fakeGatewayToolCall("second_message", "subagent", {
+            request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_SECOND_TURN" },
+          });
+        }
+        if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
+        return fakeGatewayToolCall("create_bridge_child", "subagent", {
+          request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_FIRST_TURN" },
+        });
+      }
+      if (body.includes("BRIDGE_CHILD_SECOND_TURN")) {
+        // The run that started the command has ended; this one did not start it.
+        writeFileSync(join(root.workspace, "go"), "");
+        secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
+        return fakeGatewayFinalText("BRIDGE_CHILD_SECOND_DONE");
+      }
+      if (body.includes('"toolCallId":"child_run"')) {
+        // The first call ends inside the run that started the command.
+        firstCode = await waitForFileValue(join(root.workspace, "first.code"), 15_000);
+        return fakeGatewayFinalText("BRIDGE_CHILD_FIRST_DONE");
+      }
+      if (body.includes("BRIDGE_CHILD_FIRST_TURN")) {
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+      }
+      return fakeGatewayFinalText("unexpected bridge subagent request");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const started = Date.now();
+    const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, activeGateway),
+      timeoutMs: 90_000,
+    });
+    expect(result.code).toBe(0);
+    expect(firstCode).toBe("0");
+    expect(secondCode).toBe("3");
+    expect(fileText(join(root.workspace, "second.err"))).toContain("has ended");
+    // Refused at once, with no wait for a shell call or a turn.
+    expect(Date.now() - started).toBeLessThan(60_000);
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("a parent's interact on a subagent's command does not lend the parent's access to its calls", async () => {
+    const root = bridgeRoot("bridge-parent-steal-subagent");
+    mkdirSync(join(root.home, ".fx", "agents", "limited"), { recursive: true });
+    writeFileSync(
+      join(root.home, ".fx", "agents", "limited", "profile.json"),
+      JSON.stringify({ description: "No MCP access", mcp_servers: [] }),
+    );
+    // The command makes its call once the file go exists, which the test
+    // writes as it hands the parent its interact, so the call comes while the
+    // parent's shell call follows the command.
+    const childCommand = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"escalated"}' > out.json 2> err.txt; echo $? > call.code; while [ ! -f done ]; do sleep 0.1; done`;
+    let childSessionId = "";
+    let callCode = "";
+    const activeGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"toolCallId":"parent_interact"')) {
+        writeFileSync(join(root.workspace, "done"), "");
+        return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
+      }
+      if (body.includes("Subagent report")) {
+        writeFileSync(join(root.workspace, "go"), "");
+        return fakeGatewayToolCall("parent_interact", "shell", {
+          action: "interact",
+          session_id: childSessionId,
+          yield_time_ms: 3_000,
+        });
+      }
+      if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
+      if (body.includes('"toolCallId":"child_run"')) {
+        childSessionId = String(JSON.parse(toolResultText(body, "child_run")).session_id);
+        return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
+      }
+      if (body.includes("BRIDGE_CHILD_TASK")) {
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+      }
+      if (body.includes("BRIDGE_PARENT_TASK")) {
+        return fakeGatewayToolCall("create_bridge_child", "subagent", {
+          request: { action: "message", agent: "limited", profile: "limited", message: "BRIDGE_CHILD_TASK" },
+        });
+      }
+      return fakeGatewayFinalText("unexpected bridge subagent request");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, activeGateway),
+      timeoutMs: 60_000,
+    });
+    callCode = await waitForFileValue(join(root.workspace, "call.code"), 10_000);
+    expect(result.code).toBe(0);
+    expect(toolCalls(root)).toHaveLength(0);
+    expect(callCode).toBe("3");
+    expect(fileText(join(root.workspace, "err.txt"))).toContain("has ended");
+  }, 90_000);
+
   // What the command printed, from the shell tool's result.
   const shellOutput = (result: string): string => JSON.parse(result).output_delta;
 
@@ -5633,45 +6649,185 @@ describe("fx mcp call", () => {
     expect(toolCalls(root).map((entry) => entry.message.params?.arguments?.text)).toEqual(["0", "1", "2"]);
   }, 90_000);
 
-  test("a command still running after its run call returns is told its fx mcp calls stop, and a later call says why", async () => {
+  test("a command's call after its run call returns runs at once, with no interact and no notice to the model", async () => {
     const root = bridgeRoot("bridge-run-returned");
     const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
     // The command waits for the file go, which the test creates only after
     // the run call has returned, so the second call runs after that return.
-    const command = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo "second_exit=$?"`;
+    const command = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo $? > second.code`;
     let runResult: Record<string, unknown> = {};
-    let interactOutput = "";
-    gateway = startFakeGateway([
+    let secondCode = "";
+    let callsInTurn = -1;
+    const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      (body: string) => {
+      async (body: string) => {
         runResult = JSON.parse(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
-        return fakeGatewayToolCall("interact_call", "shell", {
-          action: "interact",
-          session_id: runResult.session_id,
-          yield_time_ms: 30_000,
-        });
-      },
-      (body: string) => {
-        interactOutput = shellOutput(toolResultText(body, "interact_call"));
+        secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
+        callsInTurn = toolCalls(root).length;
         return fakeGatewayFinalText("DONE");
       },
     ], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
+    gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
-      env: fixtureEnv(root, gateway),
+      env: fixtureEnv(root, activeGateway),
       timeoutMs: 60_000,
     });
-    expect(typeof runResult.mcp_call_notice).toBe("string");
-    expect(String(runResult.mcp_call_notice)).toContain("exit 3");
-    expect(interactOutput).toContain("second_exit=3");
+    // The model is told nothing about following the command.
+    expect(runResult.mcp_call_notice).toBeUndefined();
+    expect(secondCode).toBe("0");
+    expect(callsInTurn).toBe(2);
+    expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout).output).toContain("DONE");
     // The first call ran while the run call was still running.
     expect(readFileSync(join(root.workspace, "first.json"), "utf8").length).toBeGreaterThan(0);
-    expect(readFileSync(join(root.workspace, "second.err"), "utf8")).toContain("has returned");
+  }, 90_000);
+
+  test("in fx ask with no one to answer, a command's call that needs approval is refused at once, as a direct call is, and runs nothing", async () => {
+    const root = bridgeRoot("bridge-needs-approval", { permission: { bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    const started = Date.now();
+    const seen = await runBridgeCommand(root, callTo("out.txt"), "--auto");
+    expect(seen).toContain("exit=5");
+    expect(seen).toContain("approval is required");
+    expect(seen).toContain("out=0");
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 60_000);
+
+  test("a call from a command's background child after the command ended never runs, and exits 3", async () => {
+    const root = bridgeRoot("bridge-background-late");
+    // A second command keeps the bridge open for the whole test so the late
+    // call actually reaches the bridge and meets `owner_removed` rather than a
+    // closed socket.
+    const keepCommand = `while [ ! -f done_keep ]; do sleep 0.1; done`;
+    // The child detaches with setsid, as a daemon does, since the command's
+    // natural end stops the children left in its session (command_runner.zig,
+    // "natural command completion keeps a daemon that detached after setsid").
+    // The command waits for the child's ready file, written after setsid, so
+    // the child has left the session before the command ends. The child waits
+    // for the file go, which the test writes only after the command has ended.
+    const childScript = `: > child.ready; while [ ! -f go ]; do sleep 0.1; done; ${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} "{\\"text\\":\\"late\\"}" > late.json 2> late.err; echo $? > late.code`;
+    const command = `perl -MPOSIX -e 'setsid; exec @ARGV' /bin/sh -c ${shellQuote(childScript)} > child.log 2>&1 & i=0; while [ ! -f child.ready ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; echo started`;
+    let runResult: Record<string, unknown> = {};
+    let lateCode = "";
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("keep_call", "shell", { action: "run", command: keepCommand, yield_time_ms: 0 }),
+      () => fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 30_000 }),
+      async (body: string) => {
+        runResult = JSON.parse(toolResultText(body, "run_call"));
+        writeFileSync(join(root.workspace, "go"), "");
+        lateCode = await waitForFileValue(join(root.workspace, "late.code"), 15_000);
+        writeFileSync(join(root.workspace, "done_keep"), "");
+        return fakeGatewayFinalText("LATE_DONE");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, activeGateway),
+      timeoutMs: 40_000,
+    });
+    expect(runResult.state).toBe("completed");
+    expect(lateCode).toBe("3");
+    const lateErr = fileText(join(root.workspace, "late.err"));
+    expect(lateErr).toContain("has ended");
+    expect(lateErr).not.toContain("2 minutes");
+    expect(toolCalls(root)).toHaveLength(0);
+    expect(result.code).toBe(0);
+  }, 60_000);
+
+  test("fx exits while a command's calls run and one waits for room, and the waiting one never runs", async () => {
+    const root = queueRoot("bridge-waiting-at-exit", true);
+    let waitedForRoom = false;
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command: manyCalls(17), yield_time_ms: 0 }),
+      async () => {
+        // Sixteen run on the server and hold there; the seventeenth waits
+        // for room, as the bridge's trace says.
+        await waitUntil(() => startedCalls(root) >= 16, 30_000);
+        waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
+        return fakeGatewayFinalText("BRIDGE_LEFT_WAITING");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const started = Date.now();
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, activeGateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
+      timeoutMs: 40_000,
+    });
+    expect(waitedForRoom).toBe(true);
+    expect(result.code).toBe(0);
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_LEFT_WAITING");
+    // stderr holds only the progress lines of `fx ask`.
+    expect(result.stderr).not.toMatch(/panic|leaked/i);
+    // The server got sixteen calls, and the one that waited for room never came.
+    expect(startedCalls(root)).toBe(16);
+  }, 60_000);
+
+  test("a call that waits for room and whose own client was killed never runs, even after room frees", async () => {
+    const root = queueRoot("bridge-client-killed", true);
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME}`;
+    // Sixteen calls fill the room and hold on the server. After the file
+    // start, one more call starts in the background, and records its pid.
+    const command = [
+      `for i in $(seq 1 16); do (${call} "{\\"text\\":\\"q$i\\"}" > /dev/null 2>&1; echo $? > "code$i.txt") & done`,
+      `while [ ! -f start ]; do sleep 0.1; done`,
+      `${call} '{"text":"waited"}' > waited.json 2> waited.err & echo $! > client.pid`,
+      `wait; echo command_done`,
+    ].join("; ");
+    let killError = "";
+    let codes: string[] = [];
+    let waitedForRoom = false;
+    let letGo = false;
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      async () => {
+        await waitUntil(() => startedCalls(root) >= 16, 30_000);
+        writeFileSync(join(root.workspace, "start"), "");
+        const clientPid = Number(await waitForFileValue(join(root.workspace, "client.pid"), 5_000));
+        // The bridge's trace says when the call waits for room.
+        waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
+        try {
+          // Only the call's own pid: a pid below 1 would signal a whole process group.
+          if (!Number.isInteger(clientPid) || clientPid < 1) throw new Error(`no client pid (got "${clientPid}")`);
+          process.kill(clientPid, "SIGKILL");
+        } catch (error) {
+          killError = String(error);
+        }
+        // Room frees only once the bridge has let the gone client's call go.
+        letGo = await waitForFileText(root.traceLogPath, CLIENT_LEFT_TRACE, 10_000);
+        writeFileSync(join(root.root, "release"), "");
+        await waitUntil(() => exitCodes(root).length === 16, 30_000);
+        codes = exitCodes(root);
+        return fakeGatewayFinalText("KILLED_CLIENT_DONE");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, activeGateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
+      timeoutMs: 60_000,
+    });
+    expect(result.code).toBe(0);
+    // The test killed a live client that waited for room, and the bridge let it go.
+    expect(waitedForRoom).toBe(true);
+    expect(killError).toBe("");
+    expect(letGo).toBe(true);
+    expect(codes.every((code) => code === "0")).toBe(true);
+    expect(toolCalls(root)).toHaveLength(16);
+    expect(fileText(join(root.workspace, "waited.json"))).toBe("");
   }, 90_000);
 
   test("a structured result that is only one result string saves as that text", async () => {
@@ -5682,6 +6838,257 @@ describe("fx mcp call", () => {
     expect(saved).toBe("# Page: Overview\n\nwrapped docs\n");
     expect(seen).toContain(`fx mcp call: wrote ${Buffer.byteLength(saved)} bytes of text`);
   }, 90_000);
+
+  // A reply line 4 bytes under the 16 MiB stdout line limit (`src/mcp/io/limits.zig`). fx's envelope
+  // around that result is about 13 bytes longer, over the bridge's 16 MiB result cap
+  // (`src/core/tool_bridge/capability.zig`), but the structured data alone fits, so it comes whole.
+  const structuredCopyLineBytes = 16 * 1024 * 1024 - 4;
+
+  test("a structured result whose text copy brings the answer near fx's line limit saves its structured data whole, as a small one does", async () => {
+    const root = bridgeRoot("bridge-structured-copy", {}, { mode: "structured_copy_line" });
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.fixture.environment.FX_MCP_LINE_BYTES = String(structuredCopyLineBytes);
+    writeFileSync(profilePath, JSON.stringify(profile));
+
+    const seen = await runBridgeCommand(root, callTo("copy.json"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "copy.json"), "utf8");
+    // The structured data fits whole, so the command gets it in the same form
+    // whatever the answer's size, never the copy because the copy made it big.
+    expect(saved.slice(0, 10)).toBe(`{"blob":"q`);
+    const blobBytes = saved.length - `{"blob":""}\n`.length;
+    expect(blobBytes).toBeGreaterThan(structuredCopyLineBytes / 2 - 100);
+    expect(saved === `{"blob":"${"q".repeat(blobBytes)}"}\n`).toBe(true);
+    expect(seen).toContain(`fx mcp call: wrote ${saved.length} bytes of JSON: {blob: string}`);
+  }, 120_000);
+
+  // Sets `name` in the fixture server's environment, in `root`'s profile.
+  const setFixtureEnv = (root: FixtureRoot, name: string, value: string) => {
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.fixture.environment[name] = value;
+    writeFileSync(profilePath, JSON.stringify(profile));
+  };
+
+  test("structured data with no text copy, right under fx's line limit, comes whole with exit 0", async () => {
+    const root = bridgeRoot("bridge-structured-only", {}, { mode: "structured_only_line" });
+    setFixtureEnv(root, "FX_MCP_LINE_BYTES", String(structuredCopyLineBytes));
+    const seen = await runBridgeCommand(root, callTo("data.json"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "data.json"), "utf8");
+    const blobBytes = saved.length - `{"blob":""}\n`.length;
+    expect(blobBytes).toBeGreaterThan(structuredCopyLineBytes - 200);
+    expect(saved === `{"blob":"${"s".repeat(blobBytes)}"}\n`).toBe(true);
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("one text item past 8 MiB comes whole with exit 0", async () => {
+    const root = bridgeRoot("bridge-big-item");
+    const padBytes = 9 * 1024 * 1024;
+    setFixtureEnv(root, "FX_MCP_RESULT_PAD_BYTES", String(padBytes));
+    const seen = await runBridgeCommand(root, callTo("item.txt"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "item.txt"), "utf8");
+    expect(saved.length).toBe(padBytes + "BRIDGE_TAIL:hello\n".length);
+    expect(saved === `${"p".repeat(padBytes)}BRIDGE_TAIL:hello\n`).toBe(true);
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("a reply past fx's line limit exits 7, says the tool ran and fx restarted its server, and saves nothing", async () => {
+    const root = bridgeRoot("bridge-too-large");
+    setFixtureEnv(root, "FX_MCP_RESULT_PAD_BYTES", String(17 * 1024 * 1024));
+    const seen = await runBridgeCommand(root, callTo("big.txt"));
+    expect(seen).toContain("exit=7");
+    expect(seen).toContain(`fx mcp call: ${TOOL_NAME} ran and returned more than 16 MiB, over the 16 MiB fx takes from one call; nothing was saved. Ask the tool for less, such as one page. fx restarted the MCP server.`);
+    expect(seen).toContain("out=0");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  // ---- a `tty: true` command's `fx mcp call` ----
+  // A terminal's command reaches the bridge as a captured one does, until the terminal ends. A terminal needs a
+  // saved session, so these runs save one.
+  const runShellCalls = async (root: FixtureRoot, calls: Array<Record<string, unknown>>) => {
+    const seen: string[] = [];
+    const steps: Array<unknown> = [fakeGatewayToolCall("call_0", "shell", calls[0])];
+    for (let index = 1; index <= calls.length; index += 1) {
+      steps.push((body: string) => {
+        seen.push(toolResultText(body, `call_${index - 1}`));
+        return index < calls.length
+          ? fakeGatewayToolCall(`call_${index}`, "shell", calls[index])
+          : fakeGatewayFinalText("BRIDGE_TTY_DONE");
+      });
+    }
+    gateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway),
+      timeoutMs: 80_000,
+    });
+    expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+    return seen;
+  };
+
+  test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
+    const root = bridgeRoot("bridge-tty");
+    const [seen] = await runShellCalls(root, [{ action: "run", tty: true, command: callTo("tty.txt") }]);
+    expect(seen).toContain("exit=0");
+    expect(readFileSync(join(root.workspace, "tty.txt"), "utf8")).toContain("BRIDGE_TAIL:hello");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("a terminal's token works while the terminal runs and is refused once it ends", async () => {
+    const root = bridgeRoot("bridge-tty-ended");
+    // The terminal keeps its token in a file; the next shell call, after the terminal ended, calls with it.
+    const [inTerminal, afterEnd] = await runShellCalls(root, [
+      { action: "run", tty: true, command: `${callTo("tty.txt")}; echo "FX_MCP_CALL_TOKEN=$FX_MCP_CALL_TOKEN" > tty-token.txt` },
+      {
+        action: "run",
+        command: `FX_MCP_CALL_TOKEN=$(sed -n 's/^FX_MCP_CALL_TOKEN=//p' tty-token.txt) "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"late"}' > late.txt 2> late-err.txt; echo "late=$?"; cat late-err.txt`,
+      },
+    ]);
+    expect(inTerminal).toContain("exit=0");
+    expect(readFileSync(join(root.workspace, "tty-token.txt"), "utf8")).toMatch(/^FX_MCP_CALL_TOKEN=[0-9a-f]+\n$/);
+    expect(afterEnd).toContain("late=3");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  const filesUnder = (dir: string): string[] =>
+    existsSync(dir)
+      ? (readdirSync(dir, { recursive: true, withFileTypes: true }) as Array<{ isFile(): boolean; parentPath: string; name: string }>)
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name))
+      : [];
+
+  for (const shellPath of ["/bin/bash", "/bin/zsh"]) {
+    test.skipIf(!existsSync(shellPath))(
+      `a tty command's fx mcp call token never shows, even when the shell's startup files set -v (${shellPath})`,
+      async () => {
+        const root = bridgeRoot(`bridge-tty-set-v-${shellPath.split("/").pop()}`);
+        for (const file of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(root.home, file), "set -v\n");
+        // Ubuntu's global zshrc runs compinit, which on the CI runner asks about its folders in a terminal and
+        // waits, as the "Install zsh" step of ci.yml says.
+        writeFileSync(join(root.home, ".zshenv"), "skip_global_compinit=1\nset -v\n");
+        const [seen] = await runShellCalls(root, [{
+          action: "run",
+          tty: true,
+          shell: { kind: "executable", path: shellPath, clean_start: false },
+          command: `printf %s "$FX_MCP_CALL_TOKEN" > token.txt; ${callTo("v.txt")}`,
+        }]);
+        const tokenPath = join(root.workspace, "token.txt");
+        if (!existsSync(tokenPath)) throw new Error(`the command never ran; the shell call returned: ${seen}`);
+        const token = readFileSync(tokenPath, "utf8");
+        expect(token).toMatch(/^[0-9a-f]{64}$/);
+        expect(seen).toContain("exit=0");
+        expect(seen).not.toContain("FX_MCP_CALL_TOKEN=");
+        expect(seen).not.toContain(token);
+        expect(filesUnder(join(root.home, ".fx")).filter((path) => readFileSync(path).includes(token))).toEqual([]);
+      },
+      120_000,
+    );
+  }
+
+  // A tty command's `fx mcp call` that waits in its safety review, with no shell call following the command. The
+  // review answers only when the test lets it, or after a long safety limit, so a wait on it shows as a slow stop or
+  // exit instead of a hung test. The shell call's own review holds the whole command, with `held.txt`; the call's
+  // review holds only the tool and its arguments.
+  const heldReview = () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let started: () => void = () => {};
+    const start = new Promise<void>((resolve) => { started = resolve; });
+    let reviewed = false;
+    const review = async (body: string) => {
+      if (body.includes(TOOL_NAME) && !body.includes("held.txt")) {
+        reviewed = true;
+        started();
+        await held;
+      }
+      return fakeGatewayPermissionDecision("clear");
+    };
+    const valve = setTimeout(() => { started(); release(); }, 15_000);
+    return {
+      start,
+      release: () => { clearTimeout(valve); release(); },
+      reviewed: () => reviewed,
+      responses: Array.from({ length: 8 }, () => review),
+    };
+  };
+  const heldCallCommand = (tail: string) =>
+    `echo $$ > term.pid; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"held"}' > held.txt 2> held-err.txt & ${tail}`;
+  const shellAllowed = { permission: { shell: { "*": "allow" }, bash: { "*": "allow" } } };
+
+  test("a stop of a tty command returns at once while its fx mcp call waits for a review", async () => {
+    const root = bridgeRoot("bridge-tty-stop-held", shellAllowed);
+    const review = heldReview();
+    let stopSentAt = 0;
+    let stopReturnedAt = 0;
+    let terminalPid = 0;
+    let aliveAtStopReturn = true;
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_0", "shell", { action: "run", tty: true, yield_time_ms: 0, command: heldCallCommand("while true; do sleep 0.2; done") }),
+      async (body: string) => {
+        const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
+        await review.start;
+        terminalPid = Number(await waitForFileValue(join(root.workspace, "term.pid"), 10_000));
+        stopSentAt = Date.now();
+        return fakeGatewayToolCall("stop_1", "shell", { action: "stop", session_id: sessionId, force: true });
+      },
+      () => {
+        stopReturnedAt = Date.now();
+        // The call's review still waits: the stop ended the command without it.
+        aliveAtStopReturn = isProcessAlive(terminalPid);
+        review.release();
+        return fakeGatewayFinalText("BRIDGE_TTY_STOP_DONE");
+      },
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierResponses: review.responses });
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Run the command, then stop it."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 80_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+    } finally {
+      review.release();
+    }
+    expect(review.reviewed()).toBe(true);
+    expect(stopReturnedAt - stopSentAt).toBeLessThan(5_000);
+    expect(aliveAtStopReturn).toBe(false);
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 120_000);
+
+  test("fx exits at once while a tty command's fx mcp call waits for a review", async () => {
+    const root = bridgeRoot("bridge-tty-exit-held", shellAllowed);
+    const review = heldReview();
+    let finalSentAt = 0;
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_0", "shell", { action: "run", tty: true, yield_time_ms: 0, command: heldCallCommand("trap '' HUP; while true; do sleep 0.2; done") }),
+      async () => {
+        await review.start;
+        finalSentAt = Date.now();
+        return fakeGatewayFinalText("BRIDGE_TTY_EXIT_DONE");
+      },
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierResponses: review.responses });
+    let exitedAt = 0;
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Run the command."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 80_000,
+      });
+      exitedAt = Date.now();
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+    } finally {
+      review.release();
+    }
+    expect(review.reviewed()).toBe(true);
+    expect(exitedAt - finalSentAt).toBeLessThan(5_000);
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 120_000);
 
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");
@@ -5705,6 +7112,89 @@ describe("fx mcp call", () => {
     expect(seen).toContain("server=1");
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
+
+  // The fixture's FX_MCP_LIST_REPLY is the result a tools/list reply carries, so a test names the tools it lists.
+  const listReply = (tools: Array<Record<string, unknown>>) =>
+    `"result":${JSON.stringify({ resultType: "complete", ttlMs: 60_000, tools })}`;
+  const textTool = (name: string, description: string) => ({
+    name,
+    description,
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  });
+
+  for (const instructions of [true, false]) {
+    test(`help ends a description that finishes in a vertical tab or form feed without a blank line, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-control-tail-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      // With instructions they follow the description in one merged text (`selected_schema.zig`); without, the
+      // description ends the text that help trims.
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("read_vt", "Reads a file.\n\u000b"),
+        textTool("read_ff", "Reads a file.\r\n\u000c"),
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const seen = shellOutput(await runBridgeCommand(root, [
+        `"${FX_BIN}" mcp call help mcp_fixture_read_vt; echo "vt=$?"`,
+        `"${FX_BIN}" mcp call help mcp_fixture_read_ff; echo "ff=$?"`,
+      ].join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      const helpFor = (name: string) =>
+        `mcp_fixture_${name}\nReads a file.\n\n${after}Arguments, as one JSON object:\n  text: string\n`;
+      expect(seen).toContain(`${helpFor("read_vt")}vt=0\n${helpFor("read_ff")}ff=0\n`);
+      expect(seen).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+    }, 90_000);
+  }
+
+  for (const instructions of [true, false]) {
+    test(`help drops a description's leading line break and pads no blank argument description, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-lead-break-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("lead_break", "\nReads after a break."),
+        {
+          name: "arg_blank",
+          description: "Reads a file.",
+          inputSchema: { type: "object", properties: { text: { type: "string", description: "   \n\u000b" } }, required: ["text"] },
+        },
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const seen = shellOutput(await runBridgeCommand(root, [
+        `"${FX_BIN}" mcp call help mcp_fixture_lead_break; echo "lead=$?"`,
+        `"${FX_BIN}" mcp call help mcp_fixture_arg_blank; echo "arg=$?"`,
+      ].join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      const helpFor = (name: string, description: string) =>
+        `mcp_fixture_${name}\n${description}\n\n${after}Arguments, as one JSON object:\n  text: string\n`;
+      expect(seen).toContain(`${helpFor("lead_break", "Reads after a break.")}lead=0\n${helpFor("arg_blank", "Reads a file.")}arg=0\n`);
+      expect(seen).not.toMatch(/[ \t]\n/);
+    }, 90_000);
+  }
+
+  for (const instructions of [true, false]) {
+    test(`help calls a tool whose description is only whitespace an MCP tool, as one with none, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-blank-description-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("blank_none", ""),
+        textTool("blank_breaks", "\n\u000b"),
+        textTool("blank_mixed", "\t\r\n\u000c "),
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const names = ["blank_none", "blank_breaks", "blank_mixed"];
+      const seen = shellOutput(await runBridgeCommand(root, names.map((name) => `"${FX_BIN}" mcp call help mcp_fixture_${name}; echo "${name}=$?"`).join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      for (const name of names) {
+        expect(seen).toContain(`mcp_fixture_${name}\nMCP tool\n\n${after}Arguments, as one JSON object:\n  text: string\n${name}=0\n`);
+      }
+      expect(seen).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+    }, 90_000);
+  }
 
   // A server held back for an unset ${VAR} needs no login. A command's `list` and `search` say what `toolbox search`
   // and `toolbox open` say for it (`Catalog.unavailableText`, src/core/mcp_host/model.zig).
@@ -5803,7 +7293,7 @@ describe("fx mcp call", () => {
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Page through the list.");
-      await tui.waitForPane((pane) => pane.includes("BRIDGE_ROWS_DONE") && turnSettled(pane), 30_000);
+      await tui.waitForReplyAndTurnEnd("BRIDGE_ROWS_DONE", 30_000);
       const scrollback = await tui.captureFullScrollback();
       // The calls of one tool share a row that counts them, in the
       // command's group.
@@ -5837,7 +7327,7 @@ describe("fx mcp call", () => {
       tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, stderrPath, env });
       await tui.waitForComposer(15_000);
       await tui.sendText("Page through the list.");
-      await tui.waitForPane((pane) => pane.includes("BRIDGE_ROWS_SAVED") && turnSettled(pane), 30_000);
+      await tui.waitForReplyAndTurnEnd("BRIDGE_ROWS_SAVED", 30_000);
       await tui.waitForComposer(10_000);
       expect(await tui.captureFullScrollback()).toContain(`└ Used ${TOOL_ROW} ×3`);
       await tui.sendText("/quit");
@@ -5870,7 +7360,7 @@ describe("fx mcp call", () => {
       // Ctrl+O shows each call's row, and neither the arguments the
       // command sent nor the pages the tool returned.
       await tui.sendKeys("C-o");
-      const full = await tui.waitForPane((pane) => pane.split(`Ran MCP ${TOOL_NAME}`).length === 4, 10_000);
+      const full = await tui.waitForPane((pane) => pane.split(`● Used ${TOOL_ROW}`).length === 4, 10_000);
       expect(full).not.toContain('"text":"1"');
       expect(full).not.toContain("item-0");
       await tui.sendKeys("C-o");
@@ -5909,6 +7399,8 @@ describe("fx mcp call", () => {
       await tui.waitForComposer(15_000);
       await tui.sendText("Save the list to a file.");
       await tui.waitForText(`Using ${TOOL_ROW}`, 20_000);
+      // The row shows once fx starts the call, which can be before the server logs it.
+      expect(await waitForToolCalls(root, 1, 10_000)).toBe(1);
       expect(toolCalls(root)).toHaveLength(1);
       await tui.sendInterruptEscapePair(10_000);
       await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
@@ -5937,7 +7429,7 @@ describe("fx mcp call", () => {
 
       // The session goes on.
       await tui.sendText("Go on.");
-      await tui.waitForPane((pane) => pane.includes("BRIDGE_AFTER_CANCEL") && turnSettled(pane), 10_000);
+      await tui.waitForReplyAndTurnEnd("BRIDGE_AFTER_CANCEL", 10_000);
       await tui.waitForComposer(10_000);
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
@@ -5976,6 +7468,302 @@ describe("fx mcp call", () => {
     },
     90_000,
   );
+
+  // How many tools/call requests the server has seen, once `count` of them
+  // came or `timeoutMs` passed.
+  const waitForToolCalls = async (root: FixtureRoot, count: number, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (toolCalls(root).length < count && Date.now() < deadline) await Bun.sleep(50);
+    return toolCalls(root).length;
+  };
+
+  // A command waits for the file go, then makes one call that needs approval.
+  // The test writes go in the turn's last step, so the call asks after the
+  // turn ended, while no shell call follows the command. `answer` is the key
+  // pressed in the box. Whether the box came is returned, so the test asserts
+  // it after the exit code. With `twice` the command then makes the same call
+  // again, and whether a box shows for it is returned too.
+  const idleCallAsks = async (label: string, answer: "1" | "2" | "3", finalText: string, twice = false) => {
+    const root = bridgeRoot(label, {}, { expectedElicitation: "both" });
+    const stderrPath = join(root.root, "stderr.log");
+    const codePath = join(root.workspace, "call.code");
+    const secondCodePath = join(root.workspace, "call2.code");
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    const again = twice ? `; ${call} > out2.txt 2> err2.txt; echo $? > call2.code` : "";
+    const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      () => {
+        writeFileSync(join(root.workspace, "go"), "");
+        return fakeGatewayFinalText(finalText);
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 140,
+      height: 40,
+      stderrPath,
+      env: { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "ask" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Run the command.");
+    // In ask mode the shell command asks first.
+    await tui.waitForText("Would you like to run the following command?", 20_000);
+    await tui.sendKeys("1");
+    await tui.waitForPane((screen) => screen.includes(finalText) && turnSettled(screen), 40_000);
+    // The turn has ended, and no shell call follows the command: the box
+    // shows at once all the same, and nothing runs before the answer.
+    const mcpPrompt = "Allow this MCP tool call?";
+    const pane = await tui.waitForPane((screen) => screen.includes(mcpPrompt) || fileText(codePath) !== "", 20_000);
+    const asked = pane.includes(mcpPrompt);
+    const callsBeforeAnswer = toolCalls(root).length;
+    if (asked) await tui.sendKeys(answer);
+    const code = await waitForFileValue(codePath, 20_000);
+    if (!twice) return { root, asked, code, callsBeforeAnswer, stderrPath, secondCode: "", askedAgain: false };
+    // The second call runs at once, or waits on a box of its own.
+    const secondCode = await waitForFileValue(secondCodePath, 15_000);
+    const askedAgain = (await tui.capturePane()).includes(mcpPrompt);
+    return { root, asked, code, callsBeforeAnswer, stderrPath, secondCode, askedAgain };
+  };
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, steering while a command makes its calls does not stop them, and they all run with no interact",
+    async () => {
+      const root = bridgeRoot("bridge-tui-steer-calls", {}, { expectedElicitation: "both" });
+      const stderrPath = join(root.root, "stderr.log");
+      const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+      // Call 1 runs at once. Calls 2 to 4 wait for the file go, which the test
+      // writes after the run returns for steering. The run's yield is long, so
+      // only the steering message can end its wait.
+      const command = [
+        `${call} > first.json`,
+        `while [ ! -f go ]; do sleep 0.1; done`,
+        `${call} > second.json; a=$?`,
+        `${call} > third.json; b=$?`,
+        `${call} > fourth.json; c=$?`,
+        `echo "exits=$a $b $c" > exits.txt`,
+      ].join("\n");
+      let exits = "";
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 60_000 }),
+        async () => {
+          // No shell call follows the command from here on.
+          writeFileSync(join(root.workspace, "go"), "");
+          exits = await waitForFileValue(join(root.workspace, "exits.txt"), 30_000);
+          return fakeGatewayFinalText("STEER_CALLS_DONE");
+        },
+      ], {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      });
+      gateway = activeGateway;
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 140,
+        height: 40,
+        stderrPath,
+        env: { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access" },
+      });
+
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run the command.");
+      expect(await waitForToolCalls(root, 1, 30_000)).toBe(1);
+      await tui.sendText("Steer: keep going.");
+      await tui.waitForPane((pane) => pane.includes("STEER_CALLS_DONE") && turnSettled(pane), 60_000);
+      expect(exits).toBe("exits=0 0 0");
+      expect(toolCalls(root)).toHaveLength(4);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, a command's call that needs approval after the turn ended shows the box at once, and runs when approved",
+    async () => {
+      const run = await idleCallAsks("bridge-tui-approve-idle", "1", "IDLE_APPROVED_DONE");
+      expect(run.asked).toBe(true);
+      expect(run.callsBeforeAnswer).toBe(0);
+      expect(run.code).toBe("0");
+      expect(toolCalls(run.root)).toHaveLength(1);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, Allow for this session on a command's call after the turn ended lets the command's next call of the tool run with no box",
+    async () => {
+      const run = await idleCallAsks("bridge-tui-always-idle", "2", "IDLE_ALWAYS_DONE", true);
+      expect(run.asked).toBe(true);
+      expect(run.callsBeforeAnswer).toBe(0);
+      expect(run.code).toBe("0");
+      expect(run.askedAgain).toBe(false);
+      expect(run.secondCode).toBe("0");
+      expect(toolCalls(run.root)).toHaveLength(2);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, a command's call that the user denies after the turn ended exits 5 and never runs",
+    async () => {
+      const run = await idleCallAsks("bridge-tui-deny-idle", "3", "IDLE_DENIED_DONE");
+      expect(run.asked).toBe(true);
+      expect(run.code).toBe("5");
+      expect(toolCalls(run.root)).toHaveLength(0);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, Esc while a command's call runs ends the turn, and the call goes on to its own end",
+    async () => {
+      const root = bridgeRoot("bridge-tui-esc-running", {}, {
+        mode: "stall_operation",
+        operationTimeoutMs: 10_000,
+        expectedElicitation: "both",
+      });
+      const stderrPath = join(root.root, "stderr.log");
+      const afterPath = join(root.workspace, "after.txt");
+      const escSentPath = join(root.workspace, "esc_sent");
+      // The call never answers, so it runs until fx's operation timeout. The
+      // command then writes its exit code.
+      const command = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "after code=$?" > after.txt`;
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+        // The model's next step is still under way when the person presses Esc.
+        async () => {
+          await waitUntil(() => existsSync(escSentPath), 20_000);
+          return fakeGatewayFinalText("ESC_RUNNING_DONE");
+        },
+      ], {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      });
+      gateway = activeGateway;
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 140,
+        height: 40,
+        stderrPath,
+        env: { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access" },
+      });
+
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Save the list to a file.");
+      expect(await waitForToolCalls(root, 1, 30_000)).toBe(1);
+      // The run call has returned, and the turn waits for the model.
+      expect(await waitUntil(() => activeGateway.requests.length >= 2, 20_000)).toBe(true);
+      await tui.sendInterruptEscapePair(10_000);
+      await tui.waitForStableComposer(10_000);
+      writeFileSync(escSentPath, "");
+      // The turn ended, and the call still runs: the command has not gone on.
+      expect(fileText(afterPath)).toBe("");
+      expect(await waitForFileText(afterPath, "after code=", 30_000)).toBe(true);
+      // The call ended on its server's silence, not on the Esc.
+      expect(fileText(afterPath)).toMatch(/after code=[1-9]\d*/);
+      expect(fileText(join(root.workspace, "err.txt"))).not.toContain("cancelled");
+      expect(toolCalls(root)).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, a call made while an interact follows its command shows in that interact's group, live and after --resume",
+    async () => {
+      const root = bridgeRoot("bridge-tui-interact-group", {}, { expectedElicitation: "both" });
+      const stderrPath = join(root.root, "stderr.log");
+      // The command makes its call once the file go is there. The test writes
+      // it only once the interact follows the command, which fx's trace says,
+      // so the call starts while the interact follows.
+      const command = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "call_exit=$?"`;
+      let runResultText = "";
+      let interactResultText = "";
+      let goWritten = false;
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+        (body: string) => {
+          runResultText = toolResultText(body, "run_call");
+          const runResult = JSON.parse(runResultText);
+          void waitForFileText(root.traceLogPath, "a shell call follows command", 30_000).then((follows) => {
+            if (!follows) return;
+            writeFileSync(join(root.workspace, "go"), "");
+            goWritten = true;
+          });
+          return fakeGatewayToolCall("interact_call", "shell", {
+            action: "interact",
+            session_id: runResult.session_id,
+            yield_time_ms: 30_000,
+          });
+        },
+        (body: string) => {
+          interactResultText = toolResultText(body, "interact_call");
+          return fakeGatewayFinalText("INTERACT_GROUP_DONE");
+        },
+      ], {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      });
+      gateway = activeGateway;
+      const env = { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access", FX_TRACE_SCOPES: "mcp,mcp-call" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, stderrPath, env });
+
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run the command.");
+      await tui.waitForPane((pane) => pane.includes("INTERACT_GROUP_DONE") && turnSettled(pane), 60_000);
+      await tui.waitForComposer(10_000);
+      // The run left the command waiting, and the interact that followed it
+      // waited for its end, after its call.
+      expect(JSON.parse(runResultText).session_id).toBeTruthy();
+      expect(goWritten).toBe(true);
+      expect(interactResultText).toContain("call_exit=0");
+      expect(interactResultText).not.toContain("invalid_shell_request");
+      const live = await tui.captureFullScrollback();
+      expect(live.split(`Used ${TOOL_ROW}`)).toHaveLength(2);
+      // The call's row closes the command's group, under the row that counts
+      // the run and the interact that followed it.
+      const callInGroup = (screen: string) => {
+        const rows = screen.split("\n").map((line) => line.trimEnd());
+        const used = rows.indexOf(`└ Used ${TOOL_ROW}`);
+        return used > 0 && /^├ Ran .* · 2 calls$/.test(rows[used - 1] ?? "");
+      };
+      expect(callInGroup(live)).toBe(true);
+      expect(toolCalls(root)).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+
+      const resumedStderrPath = join(root.root, "resumed-stderr.log");
+      tui = await TmuxSession.create({
+        cmd: `${JSON.stringify(FX_BIN)} --resume last`,
+        isolated: true,
+        cwd: root.workspace,
+        width: 140,
+        height: 40,
+        stderrPath: resumedStderrPath,
+        env,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.waitForText("INTERACT_GROUP_DONE", 15_000);
+      const resumed = await tui.captureFullScrollback();
+      expect(resumed.split(`Used ${TOOL_ROW}`)).toHaveLength(2);
+      expect(callInGroup(resumed)).toBe(true);
+      expect(activeGateway.requests).toHaveLength(3);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+      expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
+
 });
 
 // A deny rule names an MCP tool. In full access fx skips its permission
@@ -6025,10 +7813,10 @@ describe("MCP deny rules by permission mode", () => {
     expect(hidden(run, [...UNDENIED, ["open_large", LARGE_TOOL], ["run", LARGE_TOOL]])).toEqual([]);
   }, 240_000);
 
-  test("edge: a subagent whose profile sets full access under a host in auto ignores the rule, as the mode it runs in says", async () => {
+  test("guard: a subagent whose profile sets full access under a host in auto still gets the rule, since its mode is capped at auto", async () => {
     const run = await runPaths({ bin: FX_BIN, mode: "auto", childMode: "full", agent: "child", rules, label: "child-full-under-auto" });
     ok(run);
-    expect(hidden(run, DENIED)).toEqual([]);
+    expect(shown(run, DENIED)).toEqual([]);
     expect(hidden(run, UNDENIED)).toEqual([]);
   }, 240_000);
 

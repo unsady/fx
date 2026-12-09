@@ -8,19 +8,26 @@ const std = @import("std");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
+const approval_prompt = @import("../permissions/approval_prompt.zig");
+const wait_card = @import("../agent/wait_card.zig");
 const composer_stash = @import("../input/composer_stash.zig");
-const input_action = @import("../input/input_action.zig");
+const image_attachments = @import("../images/image_attachments.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const DroppedPrompts = app_session_runtime.DroppedPrompts;
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
+const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
+const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
+const runtime_profile = @import("../hosts/runtime_profile.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -34,7 +41,9 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
+const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -108,9 +117,18 @@ pub const ChildAgent = struct {
     /// Main loop only.
     approval_asked: u64 = 0,
     question_asked: u64 = 0,
+    /// Where the wait only the person can continue comes in that same order
+    /// (`App.prompt_order`), stamped once when the wait begins, so a view's
+    /// copy of it can tell the wait it holds from a newer one. Main loop only.
+    wait_asked: u64 = 0,
     /// How its last turn ended, which its row and its footer name once none
     /// is going (`LastEnd`). Main loop only.
     last_end: LastEnd = .done,
+    /// Its own record in the terminal's program status. Main loop only.
+    status_record: program_status.SubagentRecord = .{},
+    /// Whether it may hold that record on this pass
+    /// (`reportSubagentStatus`). Main loop only.
+    status_slot: bool = false,
     /// Backs `footerLabel`.
     label_buf: [160]u8 = undefined,
 
@@ -140,8 +158,8 @@ pub const ChildAgent = struct {
     /// Whether it has events for the loop to handle or assistant text left to
     /// pace out in `pacer`, the pacer that holds its text: its own slot's
     /// while it is hidden, the app's while it is on screen (`pacerOf`).
-    fn hasUnapplied(self: *ChildAgent, pacer: *AssistantPacer) bool {
-        return self.agent.worker.hasPendingEvents() or pacer.hasPending() or pacer.hasTail();
+    fn hasUnapplied(self: *ChildAgent, pacer: *AssistantPacer, worker: WorkerRead) bool {
+        return worker.eventsPending(&self.agent) or pacer.hasPending() or pacer.hasTail();
     }
 };
 
@@ -199,6 +217,10 @@ fn completionOf(outcome: subagent_child_state.Outcome) agents.ChildRunCompletion
         .cancelled, .interrupted, .lost => .cancelled,
     };
 }
+
+/// What a session switch's stop of its subagents ended: how many had work running, and the prompts they dropped
+/// before they started.
+pub const SwitchStop = struct { working: usize = 0, dropped: DroppedPrompts = .{} };
 
 /// A key that arms, and then closes, the highlighted row of the agent list
 /// when the search is empty, and edits the search when it holds text:
@@ -278,6 +300,10 @@ const InstanceState = enum {
     has_question,
     /// A request only the user can continue, such as one out of credits.
     needs_you,
+    /// A wait the view on screen shows in its card, so the person acts on it
+    /// there. It still needs the person, so it sorts with the waiting rows,
+    /// and `busyAs` keeps `busiest` and herdr quiet for it.
+    waiting,
     working,
     finished,
     idle,
@@ -292,6 +318,7 @@ const InstanceState = enum {
             .needs_approval => "needs approval",
             .has_question => "has a question",
             .needs_you => "needs you",
+            .waiting => "waiting",
             .working => "working",
             .finished => "finished",
             .idle => "idle",
@@ -300,9 +327,12 @@ const InstanceState = enum {
         };
     }
 
+    /// Where the row sorts: a wait the view shows still needs the person, so
+    /// it sorts first with the other rows that do, even though the footer
+    /// and herdr stay quiet for it (`busyAs`).
     fn urgency(self: InstanceState) Urgency {
         return switch (self) {
-            .needs_approval, .has_question, .needs_you => .attention,
+            .needs_approval, .has_question, .needs_you, .waiting => .attention,
             .working => .working,
             .finished, .idle, .failed, .stopped => .idle,
         };
@@ -312,7 +342,7 @@ const InstanceState = enum {
     fn tone(self: InstanceState) render_input.AgentStateTone {
         return switch (self) {
             .needs_approval, .has_question, .needs_you => .needs_user,
-            .working, .finished => .active,
+            .waiting, .working, .finished => .active,
             .idle, .failed, .stopped => .idle,
         };
     }
@@ -335,8 +365,9 @@ const Urgency = enum(u2) {
 /// first. A finished turn counts as idle.
 pub const Busiest = enum { needs_approval, has_question, needs_you, working, idle };
 
-/// An agent that restarting fx, as an upgrade does, would stop, and what it
-/// is doing (`Runtime.busyAgentElsewhere`). `doing` is never `.idle`.
+/// An agent that restarting fx, as an upgrade does, would stop while it
+/// waits for the user, and what it waits for (`Runtime.needsUserElsewhere`).
+/// `doing` is never `.working` or `.idle`.
 pub const BusyAgent = struct { name: []const u8, doing: Busiest };
 
 /// One subagent as `/trace` shows it (`Runtime.traceRows`): what the agent
@@ -349,7 +380,8 @@ pub const TraceRow = struct {
     name: []const u8,
     profile: []const u8,
     title: []const u8,
-    /// What it is doing, as the agent list says, such as `needs_you`.
+    /// What it is doing, as the agent list says, such as `needs_you`, or
+    /// `unavailable` in a crash report while its worker lock is busy.
     state: []const u8,
     model: []const u8,
     effort: []const u8,
@@ -368,9 +400,19 @@ fn busyAs(state: InstanceState) ?Busiest {
         .needs_approval => .needs_approval,
         .has_question => .has_question,
         .needs_you => .needs_you,
+        // The person is acting on it in the view they are on, so a pane that
+        // stands for the whole process is not blocked by it.
+        .waiting => .working,
         .working => .working,
         .finished, .idle, .failed, .stopped => null,
     };
+}
+
+/// What `state` waits for the user for, or null when it does not: what
+/// `busyAs` says, without its working case.
+fn waitsForUserAs(state: InstanceState) ?Busiest {
+    const busy = busyAs(state) orelse return null;
+    return if (busy == .working) null else busy;
 }
 
 /// The more urgent of `a` and `b`; `InstanceState` lists the most urgent
@@ -382,11 +424,11 @@ fn moreUrgent(a: InstanceState, b: InstanceState) InstanceState {
 /// `request_waits` is whether the agent's status row shows a request that
 /// waits for the user. `last_end` is how a subagent's last turn ended, and
 /// `.done` for an instance, whose states it never changes.
-fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd) InstanceState {
+fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd, worker: WorkerRead) InstanceState {
     if (agent.approval_prompt.isActive()) return .needs_approval;
     if (agent.question_prompt.isActive()) return .has_question;
     if (request_waits) return .needs_you;
-    if (turnInFlight(agent)) return .working;
+    if (worker.inFlight(agent)) return .working;
     if (agent.finished_unseen) return .finished;
     return switch (last_end) {
         .done => .idle,
@@ -400,20 +442,100 @@ fn turnInFlight(agent: *agents.Agent) bool {
     return agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0;
 }
 
+/// How an agent's state reads its worker. `live` takes the worker lock for
+/// each read, and only for a read the state turns on. `snapshot` is what one
+/// try of that lock read, for a crash report, which never waits on a worker
+/// (`Runtime.traceRows`).
+const WorkerRead = union(enum) {
+    live,
+    snapshot: *const worker_runtime.StateSnapshot,
+
+    /// `turnInFlight`.
+    fn inFlight(self: WorkerRead, agent: *agents.Agent) bool {
+        return switch (self) {
+            .live => turnInFlight(agent),
+            .snapshot => |state| state.processing or state.queued_count > 0,
+        };
+    }
+
+    /// Whether events wait for the main loop.
+    fn eventsPending(self: WorkerRead, agent: *agents.Agent) bool {
+        return switch (self) {
+            .live => agent.worker.hasPendingEvents(),
+            .snapshot => |state| state.pending_event_count > 0,
+        };
+    }
+};
+
 /// Whether a request that waits for `need` is one a subagent's parent may
-/// send again: a refused or a day-old one. A sign-in, credits, the content
-/// filter, a request too long, or one that crashed fx twice is the user's.
+/// send again: a refused one. A sign-in, credits, the content filter, or a
+/// request too long is the user's.
 fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
     return switch (need orelse return false) {
-        .rejected, .stale => true,
-        .sign_in, .quota, .content_filter, .too_long, .crash_loop => false,
+        .rejected => true,
+        .sign_in, .quota, .daily_limit, .content_filter, .too_long => false,
     };
 }
 
-test "a subagent's parent may send again only a refused or a day-old request" {
+/// What the user reads when a subagent's message reaches an agent that stops
+/// for fx's restart (`noteMessageDroppedForRestart`). The message is gone
+/// either way, but a prompt or a second Ctrl+G can still put the restart off,
+/// so it never says fx restarts.
+const message_dropped_for_restart_notice = "a message from {s} came while fx waits to restart and was not delivered";
+
+const FastModeFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    main_screen: ScreenSlot = .{},
+    fast_mode: bool = false,
+    screen_owner: ?*agents.Agent = null,
+    child_agents: struct { items: []const *ChildAgent = &.{} } = .{},
+    instances: struct { first_open: bool = true } = .{},
+};
+
+test "a closed first instance reads no fast mode from the instance on show" {
+    var shown: agents.Agent = .{};
+    var app: FastModeFakeApp = .{
+        .fast_mode = true,
+        .main_screen = .{ .fast_mode = true },
+        .screen_owner = &shown,
+        .instances = .{ .first_open = false },
+    };
+
+    // The closed slot still holds an old mode, but nothing reads or writes it.
+    try std.testing.expect(!Runtime(FastModeFakeApp).fastModeOf(&app, &app.main_agent));
+    try std.testing.expect(Runtime(FastModeFakeApp).fastModeOf(&app, &shown));
+    Runtime(FastModeFakeApp).setFastModeFor(&app, &app.main_agent, false);
+    try std.testing.expect(app.main_screen.fast_mode);
+    try std.testing.expect(app.fast_mode);
+}
+
+test "the notice for a message dropped while fx waits to restart never says fx restarts" {
+    const NoticeApp = struct {
+        alloc: std.mem.Allocator,
+        topic: std.ArrayList(u8) = .empty,
+        body: std.ArrayList(u8) = .empty,
+        count: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.count += 1;
+            try self.topic.appendSlice(self.alloc, notice.topic);
+            try self.body.appendSlice(self.alloc, notice.body);
+        }
+    };
+    var app = NoticeApp{ .alloc = std.testing.allocator };
+    defer app.topic.deinit(std.testing.allocator);
+    defer app.body.deinit(std.testing.allocator);
+
+    try Runtime(NoticeApp).noteMessageDroppedForRestart(&app, "app", 12);
+    try std.testing.expectEqual(@as(usize, 1), app.count);
+    try std.testing.expectEqualStrings("update", app.topic.items);
+    try std.testing.expectEqualStrings("a message from app came while fx waits to restart and was not delivered", app.body.items);
+    try std.testing.expect(std.mem.find(u8, app.body.items, "restarts without") == null);
+}
+
+test "a subagent's parent may send again only a refused request" {
     try std.testing.expect(parentMayResend(.rejected));
-    try std.testing.expect(parentMayResend(.stale));
-    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .content_filter, .too_long, .crash_loop }) |need| {
+    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long }) |need| {
         try std.testing.expect(!parentMayResend(need));
     }
 }
@@ -491,17 +613,17 @@ test "a failed or stopped row asks no more of the user than an idle one and sort
 
 test "an agent's state says how its last turn ended only when nothing else claims the row" {
     var agent: agents.Agent = .{};
-    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done));
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed));
-    try std.testing.expectEqual(InstanceState.stopped, instanceState(&agent, false, .stopped));
+    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.stopped, instanceState(&agent, false, .stopped, .live));
     // A request only the user can continue outranks it.
-    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, true, .failed));
+    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, true, .failed, .live));
     // So does a turn going: the next turn starts over.
     agent.worker.worker_processing = true;
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .failed));
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .stopped));
+    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .stopped, .live));
     agent.worker.worker_processing = false;
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed));
+    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
 }
 
 test "a subagent's footer name says how its last turn ended once no turn is going" {
@@ -517,6 +639,36 @@ test "a subagent's footer name says how its last turn ended once no turn is goin
     try std.testing.expectEqualStrings("writer-id", child.footerLabel());
 }
 
+test "wait card: the note reason names the kind and never the item" {
+    // Only the sources main cannot answer are noted; a plain agent question is
+    // not, because it is the subagent's own business (rule R3.8).
+    try std.testing.expect(questionNoteReason(.agent_question, false) == null);
+    try std.testing.expectEqualStrings("Out of credits", questionNoteReason(.route_recovery, false).?);
+    try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
+    try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
+    // Each reason is a fixed sentence: no URL, field name or value can ride it.
+    for ([_]worker_runtime.QuestionPromptSource{ .route_recovery, .mcp_elicitation }) |source| {
+        for ([_]bool{ false, true }) |sign_in| {
+            const reason = questionNoteReason(source, sign_in) orelse continue;
+            for ([_][]const u8{ "http", "://", "=", "?" }) |carried| {
+                try std.testing.expect(std.mem.find(u8, reason, carried) == null);
+            }
+        }
+    }
+}
+
+test "wait card: a shown wait sorts first and leaves the busy state alone" {
+    // The row of a wait the view shows still needs the person, so it sorts in
+    // the attention group.
+    try std.testing.expectEqual(Urgency.attention, InstanceState.waiting.urgency());
+    try std.testing.expectEqual(InstanceState.needs_you, moreUrgent(.needs_you, .waiting));
+    try std.testing.expectEqual(InstanceState.waiting, moreUrgent(.waiting, .working));
+    try std.testing.expectEqualStrings("waiting", InstanceState.waiting.label());
+    // But the person is acting on it in the view they are on, so a pane that
+    // stands for the whole process is not blocked by it.
+    try std.testing.expectEqual(Busiest.working, busyAs(.waiting).?);
+}
+
 /// Slot threads and the main loop both use the hand-off list.
 const handoff_alloc = std.heap.c_allocator;
 
@@ -528,6 +680,9 @@ pub const Handoffs = struct {
     /// every slot thread waiting for a hand-off is released.
     closed: bool = false,
     posts: std.ArrayList(*Post) = .empty,
+    /// Signaled under `mutex` when a slot thread queues a post or withdraws
+    /// one, for a test that waits for the list to change.
+    changed: std.Io.Condition = .init,
     /// Children's reports for the agents that own their hosts, in the order
     /// they were posted.
     reports: std.ArrayList(*ReportPost) = .empty,
@@ -563,8 +718,11 @@ pub const ReportPost = struct {
     idle: bool = false,
     /// A message's lines the user typed in the turn that sent it.
     typed_lines: [][]u8 = &.{},
+    /// Who started the turn that sent a message, read while that turn ran
+    /// (`messageStartedBy`).
+    started_by: ?subagent_reports.StartedBy = null,
 
-    fn create(host: *subagent_tool_host.Runtime, delivery: subagent_tool_host.Delivery) !*ReportPost {
+    fn create(host: *subagent_tool_host.Runtime, delivery: subagent_tool_host.Delivery, started_by: ?subagent_reports.StartedBy) !*ReportPost {
         const post = try handoff_alloc.create(ReportPost);
         errdefer handoff_alloc.destroy(post);
         const agent, const child_id, const work_id, const text = switch (delivery) {
@@ -589,6 +747,7 @@ pub const ReportPost = struct {
             .dropped = if (delivery == .report) delivery.report.dropped else 0,
             .end = if (delivery == .report) delivery.report.end else .{},
             .idle = delivery == .report and delivery.report.idle,
+            .started_by = if (delivery == .message) started_by else null,
         };
         if (delivery == .message) {
             // The others are freed by their own errdefers above.
@@ -620,12 +779,12 @@ pub const ReportPost = struct {
     }
 };
 
-test "a message's hand-off keeps its own copy of what the user typed" {
+test "a message's hand-off keeps its own copy of what the user typed, and who started its turn" {
     var host: subagent_tool_host.Runtime = undefined;
     var first = "tell main hi".*;
     var second = "and bye".*;
     const lines = [_][]const u8{ &first, &second };
-    const post = try ReportPost.create(&host, .{ .message = .{ .to = .owner, .agent = "reviewer", .child_id = "c1", .text = "hi", .user_typed = &lines } });
+    const post = try ReportPost.create(&host, .{ .message = .{ .to = .owner, .agent = "reviewer", .child_id = "c1", .text = "hi", .user_typed = &lines } }, .user);
     defer post.destroy();
     // The sender's buffers change once the post is made.
     @memset(&first, 'x');
@@ -633,27 +792,32 @@ test "a message's hand-off keeps its own copy of what the user typed" {
     try std.testing.expectEqual(@as(usize, 2), post.typed_lines.len);
     try std.testing.expectEqualStrings("tell main hi", post.typed_lines[0]);
     try std.testing.expectEqualStrings("and bye", post.typed_lines[1]);
+    try std.testing.expectEqual(@as(?subagent_reports.StartedBy, .user), post.started_by);
 }
 
 test "a report's hand-off keeps the count a user's stop dropped, and who started and stopped its work" {
     // Only the host's address is kept, so any will do.
     var host: subagent_tool_host.Runtime = undefined;
     const end: subagent_child_state.EndFacts = .{ .started_by = .user, .cause = .user_stop };
-    const post = try ReportPost.create(&host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .cancelled, .output = "", .dropped = 2, .end = end } });
+    const post = try ReportPost.create(&host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .cancelled, .output = "", .dropped = 2, .end = end } }, .user);
     defer post.destroy();
     try std.testing.expectEqual(@as(usize, 2), post.dropped);
     try std.testing.expectEqual(subagent_child_state.Outcome.cancelled, post.outcome);
     try std.testing.expectEqual(end, post.end);
     try std.testing.expect(!post.idle);
-    const idle = try ReportPost.create(&host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = "w2", .outcome = .completed, .output = "done", .idle = true } });
+    // Only a message carries who started its turn; a report has `end` for that.
+    try std.testing.expect(post.started_by == null);
+    const idle = try ReportPost.create(&host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = "w2", .outcome = .completed, .output = "done", .idle = true } }, null);
     defer idle.destroy();
     try std.testing.expect(idle.idle);
 }
 
 /// Queues a host's delivery for the main loop, without waiting.
-/// `AgentGone` once the app is shutting down; a report then stays owed.
-pub fn postDelivery(handoffs: *Handoffs, host: *subagent_tool_host.Runtime, delivery: subagent_tool_host.Delivery) subagent_tool_host.PostReportError!void {
-    const post = try ReportPost.create(host, delivery);
+/// `started_by` is who started the turn that sends a message, from
+/// `messageStartedBy`; a report ignores it. `AgentGone` once the app is
+/// shutting down; a report then stays owed.
+pub fn postDelivery(handoffs: *Handoffs, host: *subagent_tool_host.Runtime, delivery: subagent_tool_host.Delivery, started_by: ?subagent_reports.StartedBy) subagent_tool_host.PostReportError!void {
+    const post = try ReportPost.create(host, delivery, started_by);
     handoffs.mutex.lockUncancelable(io_mod.getIo());
     defer handoffs.mutex.unlock(io_mod.getIo());
     if (handoffs.closed) {
@@ -675,6 +839,9 @@ pub const Post = struct {
     run: ?agents.ChildRun = null,
     /// The message, sent to the agent as if typed. Borrowed.
     message: []const u8 = "",
+    /// Whether this run resumes a turn that yielded for an upgrade restart
+    /// instead of sending a new message.
+    continues_yielded: bool = false,
     state: std.atomic.Value(State) = .init(.posted),
     /// Set once the main loop holds the run back while a turn of its child's
     /// is going or a scrollback handoff is pending. Only the main loop reads
@@ -684,7 +851,10 @@ pub const Post = struct {
     /// Set when the main loop settles the post, to wake the slot thread.
     settled: std.Io.Event = .unset,
 
-    pub const State = enum(u8) { posted, taken, failed, closed };
+    /// `restarting`: the agent's worker refused the run's message, as it
+    /// refuses another agent's message while fx waits to restart for an
+    /// upgrade, so the run's start says that cause and not a failure.
+    pub const State = enum(u8) { posted, taken, failed, restarting, closed };
 
     /// Settles the post. Wakes the slot thread before the store: once it
     /// sees the new state it may return and free the post, so nothing
@@ -695,10 +865,11 @@ pub const Post = struct {
     }
 };
 
-pub const PostError = error{ OutOfMemory, Cancelled, Failed };
+pub const PostError = error{ OutOfMemory, Cancelled, Failed, ReceiverRestarting };
 
 /// Posts `post` and waits until the main loop takes it. Fails with
-/// `Cancelled` when `cancel` is set first or the app shuts down.
+/// `Cancelled` when `cancel` is set first or the app shuts down, and with
+/// `ReceiverRestarting` when the agent's worker refused it for fx's restart.
 pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(bool)) PostError!void {
     {
         handoffs.mutex.lockUncancelable(io_mod.getIo());
@@ -706,11 +877,13 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         // A cancel that is already set never queues the post, so the main loop cannot take it.
         if (handoffs.closed or cancel.load(.seq_cst)) return error.Cancelled;
         try handoffs.posts.append(handoff_alloc, post);
+        handoffs.changed.broadcast(io_mod.getIo());
     }
     while (true) {
         switch (post.state.load(.acquire)) {
             .taken => return,
             .failed => return error.Failed,
+            .restarting => return error.ReceiverRestarting,
             .closed => return error.Cancelled,
             .posted => {},
         }
@@ -742,6 +915,7 @@ fn withdraw(handoffs: *Handoffs, post: *Post) bool {
     defer handoffs.mutex.unlock(io_mod.getIo());
     for (handoffs.posts.items, 0..) |item, index| if (item == post) {
         _ = handoffs.posts.orderedRemove(index);
+        handoffs.changed.broadcast(io_mod.getIo());
         return true;
     };
     return false;
@@ -782,7 +956,7 @@ fn orderByListing(children: []*ChildAgent, listing: anytype) void {
 /// The app `agent` belongs to. A subagent records its app when the app
 /// creates it; main is the app's `main_agent` field, so it needs no record.
 pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
-    if (comptime @hasField(@FieldType(App, "main_agent"), "app")) {
+    if (comptime agents.hasAgentField(App, "app")) {
         if (agent.app) |owner| return @ptrCast(@alignCast(owner));
     }
     return @alignCast(@fieldParentPtr("main_agent", agent));
@@ -959,6 +1133,50 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
         ascii_case.containsIgnoreCase(purpose, search);
 }
 
+/// The fixed reason a subagent's question prompt gives its parent, or null for
+/// a plain agent question, which main must not hear of. The reason names the
+/// kind only: never the question, a field value or a URL (`R4.8`).
+pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
+    return switch (source) {
+        .agent_question => null,
+        .route_recovery => "Out of credits",
+        .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
+    };
+}
+
+const WorkerEventKind = std.meta.Tag(worker_runtime.WorkerEvent);
+
+/// Room for the kinds a trace line of dropped worker events names.
+const max_dropped_kinds_bytes = 256;
+
+/// The names of `kinds` in declaration order, joined by commas, in `buf`.
+/// A name that does not fit is left out, with every name after it.
+fn joinEventKinds(buf: []u8, kinds: std.EnumSet(WorkerEventKind)) []const u8 {
+    var len: usize = 0;
+    var it = kinds.iterator();
+    while (it.next()) |kind| {
+        const name = @tagName(kind);
+        const sep: []const u8 = if (len == 0) "" else ",";
+        if (len + sep.len + name.len > buf.len) break;
+        @memcpy(buf[len..][0..sep.len], sep);
+        len += sep.len;
+        @memcpy(buf[len..][0..name.len], name);
+        len += name.len;
+    }
+    return buf[0..len];
+}
+
+test "the dropped event kinds join in declaration order and leave out a name that does not fit" {
+    var kinds: std.EnumSet(WorkerEventKind) = .empty;
+    kinds.insert(.restore_failed_prompt);
+    kinds.insert(.append_agent_message);
+    var buf: [max_dropped_kinds_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("append_agent_message,restore_failed_prompt", joinEventKinds(&buf, kinds));
+    var small: ["append_agent_message,".len + 4]u8 = undefined;
+    try std.testing.expectEqualStrings("append_agent_message", joinEventKinds(&small, kinds));
+    try std.testing.expectEqualStrings("", joinEventKinds(&buf, .empty));
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -997,10 +1215,45 @@ pub fn Runtime(comptime App: type) type {
             try body(context, app, agent);
         }
 
+        /// Runs `body` with `agent` in context and where its draft lives:
+        /// null for the composer while `agent` is on screen, or its stashed
+        /// draft while it is hidden, with its transcript on the screen as
+        /// `visitScreen` puts it. Returns false, running nothing, when no
+        /// open agent is at `agent`, which is compared by address only.
+        pub fn withAgentDraft(
+            app: *App,
+            agent: *const anyopaque,
+            context: anytype,
+            comptime body: fn (@TypeOf(context), *App, ?*composer_stash.State) anyerror!void,
+        ) !bool {
+            if (agent == @as(*const anyopaque, agents.screenAgentOf(app))) {
+                try body(context, app, null);
+                return true;
+            }
+            if (comptime !@hasField(App, "screen_owner")) return false;
+            const Target = struct { agent: *agents.Agent, screen: *ScreenSlot };
+            // A closed first instance keeps its address, so the address alone does not say it is open.
+            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent) and firstOpen(app))
+                .{ .agent = &app.main_agent, .screen = &app.main_screen }
+            else for (app.child_agents.items) |child| {
+                if (agent == @as(*const anyopaque, &child.agent)) break .{ .agent = &child.agent, .screen = &child.screen };
+            } else return false;
+            const Visit = struct {
+                context: @TypeOf(context),
+                draft: *composer_stash.State,
+
+                fn run(self: @This(), visited: *App, _: *agents.Agent) anyerror!void {
+                    try body(self.context, visited, self.draft);
+                }
+            };
+            try visitScreen(app, target.agent, target.screen, Visit{ .context = context, .draft = &target.screen.draft }, Visit.run);
+            return true;
+        }
+
         /// True when the hidden `child` has events for the loop to handle or
         /// assistant text left to pace out.
         pub fn hasPendingWork(child: *ChildAgent) bool {
-            return child.hasUnapplied(&child.screen.pacer);
+            return child.hasUnapplied(&child.screen.pacer, .live);
         }
 
         /// Handles the work of every hidden agent that has any, each in its
@@ -1009,7 +1262,9 @@ pub fn Runtime(comptime App: type) type {
         /// on screen. The agent on screen is handled in the loop's own context.
         /// While a scrollback handoff is pending, the hidden agents' work
         /// waits for a later pass: visiting swaps an agent's transcript onto
-        /// the screen, which the handoff's rows still own.
+        /// the screen, which the handoff's rows still own. A closed first
+        /// instance is never visited; the cues left in its queue are handed
+        /// on (`handOnClosedFirstCues`).
         pub fn tickChildren(
             app: *App,
             context: anytype,
@@ -1017,15 +1272,18 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             const handoff_pending = app.shell.sessionScrollbackHandoffPending();
             var deferred: usize = 0;
-            if (app.agent_on_screen != null and
+            if (!firstOpen(app)) {
+                handOnClosedFirstCues(app);
+            } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false)))
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
+                    mcpCallWaits(&app.main_agent)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child)) continue;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !mcpCallWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1033,6 +1291,60 @@ pub fn Runtime(comptime App: type) type {
                 try visit(app, child, context, body);
             }
             if (deferred > 0) debug_trace.eventf("host", "hidden_tick_deferred", .{}, "reason=scrollback_handoff_pending agents={d}", .{deferred});
+        }
+
+        /// Runs `body` for every hidden agent with a prompt waiting to start, each in its own context, so the
+        /// prompt goes on while another agent is on screen. While a scrollback handoff is pending it waits for a
+        /// later pass, as `tickChildren` does. A closed first instance has no prompt.
+        pub fn visitHiddenWaitingPrompts(
+            app: *App,
+            context: anytype,
+            comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
+        ) !void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+            if (firstOpen(app) and app.agent_on_screen != null and app.main_agent.submission.pending != null) {
+                try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
+            }
+            for (app.child_agents.items) |child| {
+                if (child == app.agent_on_screen or child.agent.submission.pending == null) continue;
+                try visit(app, child, context, body);
+            }
+        }
+
+        /// The first instance's worker queue outlives it: every instance's
+        /// turn-end and attention cues go there
+        /// (`builtins/hooks/notifications.zig` `enqueue`). Once the first
+        /// instance has closed, this hands those cues to the notification
+        /// queue with the agent on screen in context, so a turn-end cue
+        /// waits for the reply on screen, as it does while the first
+        /// instance is open. Nothing else reaches a closed first instance's
+        /// queue; anything that does is dropped, and one trace line counts
+        /// the events and names their kinds.
+        fn handOnClosedFirstCues(app: *App) void {
+            if (!app.main_agent.worker.hasPendingEvents()) return;
+            // The queue's events are allocated as `enqueue` pushes them.
+            const alloc = std.heap.c_allocator;
+            var events = app.main_agent.worker.takeEvents();
+            defer events.deinit(alloc);
+            var dropped: usize = 0;
+            var dropped_kinds: std.EnumSet(WorkerEventKind) = .empty;
+            for (events.items) |event| {
+                switch (event) {
+                    .notification => |notification| if (comptime @hasDecl(App, "queueNotification")) app.queueNotification(notification),
+                    else => {
+                        dropped += 1;
+                        dropped_kinds.insert(std.meta.activeTag(event));
+                    },
+                }
+                worker_runtime.freeWorkerEvent(alloc, event);
+            }
+            if (dropped == 0) return;
+            var kinds_buf: [max_dropped_kinds_bytes]u8 = undefined;
+            debug_trace.eventf("host", "closed_first_event_dropped", .{}, "count={d} kinds={s} reason=first_instance_closed", .{
+                dropped,
+                joinEventKinds(&kinds_buf, dropped_kinds),
+            });
         }
 
         /// Rewrites every hidden agent's transcript and paced text from the
@@ -1057,7 +1369,8 @@ pub fn Runtime(comptime App: type) type {
                 }
             };
             const themes = Themes{ .from = from, .to = to };
-            if (app.agent_on_screen != null) {
+            // A closed first instance keeps its address and its slot, but its screen is never shown again.
+            if (app.agent_on_screen != null and firstOpen(app)) {
                 visitScreen(app, &app.main_agent, &app.main_screen, themes, Themes.retint) catch |err| {
                     debug_trace.logf("theme", "hidden_retint_failed agent=main err={s} kept=old_colors", .{@errorName(err)});
                 };
@@ -1068,6 +1381,44 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("theme", "hidden_retint_failed agent={s} err={s} kept=old_colors", .{ child.id, @errorName(err) });
                 };
             }
+        }
+
+        /// Draws each hidden agent's transcript again after a change to how
+        /// entries draw, so the agent shows the change when it comes on
+        /// screen. While a scrollback handoff is pending no transcript may be
+        /// swapped, so hidden agents keep their cached rows.
+        pub fn redrawHiddenTranscripts(app: *App) void {
+            if (app.shell.sessionScrollbackHandoffPending()) {
+                debug_trace.logf("theme", "hidden_redraw_skipped reason=scrollback_handoff_pending kept=cached_rows", .{});
+                return;
+            }
+            const Mark = struct {
+                fn mark(_: void, visited: *App, agent: *agents.Agent) anyerror!void {
+                    _ = agent;
+                    try visited.shell.redrawEntriesInActiveStyles(visited.alloc);
+                    visited.shell.markTranscriptContentDirty();
+                }
+            };
+            if (app.agent_on_screen != null and firstOpen(app)) {
+                visitScreen(app, &app.main_agent, &app.main_screen, {}, Mark.mark) catch |err| {
+                    debug_trace.logf("theme", "hidden_redraw_failed agent=main err={s} kept=cached_rows", .{@errorName(err)});
+                };
+            }
+            for (app.child_agents.items) |child| {
+                if (child == app.agent_on_screen) continue;
+                visit(app, child, {}, Mark.mark) catch |err| {
+                    debug_trace.logf("theme", "hidden_redraw_failed agent={s} err={s} kept=cached_rows", .{ child.id, @errorName(err) });
+                };
+            }
+        }
+
+        /// Whether a command's `fx mcp call` of `agent` waits for the app to
+        /// build its context, which a visit does (`serviceMcpCallBuilds`). A
+        /// hidden agent whose turns have ended has no other work, and the call
+        /// comes whether or not one runs.
+        fn mcpCallWaits(agent: *agents.Agent) bool {
+            if (comptime !agents.hasAgentField(App, "mcp_call")) return false;
+            return agent.mcp_call.hasPending();
         }
 
         /// Whether `agent`'s approval prompt no longer matches its worker: the
@@ -1099,7 +1450,7 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.worker_thread == null) _ = try ensureChild(app, child.id);
             if (!child.session_attached) try attachSession(app, agent, child);
             const admitted = child.agent.child_run == null or !turnGoing(app, child);
-            if (admitted) try admitOwnTurn(app, agent, child);
+            if (admitted) try admitOwnTurn(app, child);
             debug_trace.eventf("host", "input_routed", .{}, "agent={s}", .{child.id});
             return admitted;
         }
@@ -1116,49 +1467,20 @@ pub fn Runtime(comptime App: type) type {
             if (host.beginUserWork(app.alloc, child.id, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
         }
 
-        /// Gives `run` the user's earlier requests to the subagent in context,
-        /// the verified evidence its permission reviewer weighs with the turn's
-        /// own prompt: the turns the user typed, never the ones main sent,
-        /// which carry main's work id. A compacted conversation may have
-        /// dropped some, so its evidence is then incomplete.
-        fn setUserRequests(app: *App, agent: *AppAgent, run: *agents.ChildRun) !void {
-            var requests: std.ArrayList([]u8) = .empty;
-            errdefer {
-                for (requests.items) |text| app.alloc.free(text);
-                requests.deinit(app.alloc);
-            }
-            var complete = true;
-            for (agent.session.agent.history.items) |turn| {
-                const user = switch (turn) {
-                    .compacted_summary => {
-                        complete = false;
-                        continue;
-                    },
-                    .assistant => |entry| entry.user,
-                    .interrupted => |entry| entry.user,
-                };
-                if (user.work_id != null) continue;
-                try requests.append(app.alloc, try app.alloc.dupe(u8, user.text));
-            }
-            for (run.root_user_messages) |text| app.alloc.free(text);
-            app.alloc.free(run.root_user_messages);
-            run.root_user_messages = try requests.toOwnedSlice(app.alloc);
-            run.root_user_evidence_complete = complete;
-        }
-
         /// Installs a run admitted for a turn the user starts on `child`'s
         /// screen. None of `child`'s turns may be going: the new run replaces
-        /// the one installed.
-        fn admitOwnTurn(app: *App, agent: *AppAgent, child: *ChildAgent) !void {
+        /// the one installed. Its turns are root turns: each builds its
+        /// trusted context from the subagent's own history when it begins
+        /// (`auto_classifier_context.forTurn`), so the run carries none.
+        fn admitOwnTurn(app: *App, child: *ChildAgent) !void {
             const host = hostOf(app, child) orelse return error.SubagentHostUnavailable;
             var admitted = try host.admitUserTurn(app.alloc, child.id, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, &child.agent).mode);
             defer admitted.deinit(app.alloc);
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
-            try setUserRequests(app, agent, &run);
             // A user turn the last run opened and never saw end ends now.
             if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
-            installChildRun(app, child, run);
+            try installChildRun(app, child, run);
             debug_trace.eventf("host", "own_turn_admitted", .{}, "agent={s} model={s} permission_mode={s}", .{
                 child.id,
                 child.agent.child_run.?.admission.model,
@@ -1174,7 +1496,7 @@ pub fn Runtime(comptime App: type) type {
             return if (on_screen.agent.role == .instance) &on_screen.agent else null;
         }
 
-        pub const PromptKind = enum { approval, question };
+        pub const PromptKind = enum { approval, question, wait };
 
         /// Notes that subagent `agent`'s approval or question just showed,
         /// so its tree's prompts reach the instance's screen in the order
@@ -1187,34 +1509,44 @@ pub fn Runtime(comptime App: type) type {
             switch (kind) {
                 .approval => child.approval_asked = app.prompt_order,
                 .question => child.question_asked = app.prompt_order,
+                .wait => child.wait_asked = app.prompt_order,
             }
         }
 
-        /// While an instance is on screen with no approval or question
-        /// showing, the oldest one waiting in its tree, approval or
-        /// question, is lent to the instance's prompt, so it shows on the
-        /// instance's screen too. One is lent at a time, so the next shows
-        /// once that one is answered or goes back. A rule a subagent's
-        /// `/permissions remember` would save is its own, so it isn't lent.
+        /// While an instance is on screen with nothing of its own showing,
+        /// the oldest item waiting in its tree, an approval, a question or a
+        /// wait only the person can continue, is lent to that view, so it
+        /// shows on the instance's screen too. One is lent at a time, so the
+        /// next shows once that one is answered or goes back
+        /// (`tests/tla/subagent/ViewWaits.tla` OldestFirst, OneAtATime). A
+        /// rule a subagent's `/permissions remember` would save is its own,
+        /// so it isn't lent, and nothing is lent behind the alternate screen.
         pub fn lendPrompt(app: *App) void {
-            if (app.approval_lender != null or app.question_lender != null) return;
+            if (app.approval_lender != null or app.question_lender != null or app.wait_card_lender != null) return;
+            if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return;
+            if (viewPickerHoldsItem(app)) return;
+            if (viewHookHoldsPick(app, borrower)) return;
+            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null) {
+                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
                     if (oldest == null or child.question_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .question, .asked = child.question_asked };
+                }
+                if (childWaitsForCard(app, child)) {
+                    if (oldest == null or child.wait_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .wait, .asked = child.wait_asked };
                 }
             }
             const lent = oldest orelse return;
             switch (lent.kind) {
                 .approval => lendApproval(app, borrower, lent.child),
                 .question => lendQuestion(app, borrower, lent.child),
+                .wait => lendWaitCard(app, borrower, lent.child),
             }
             app.shell.render_requests.request(.modal);
         }
@@ -1265,11 +1597,281 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// The view's name for `agent`: a subagent's own, else the id it was
+        /// started with. Empty for an agent the app does not host.
+        pub fn agentNameOf(app: *App, agent: *const AppAgent) []const u8 {
+            const child = hostedOf(app, agent) orelse return "";
+            return child.displayName();
+        }
+
+        /// Whether `child` waits on something only the person can continue,
+        /// with no prompt of its own to show for it, so its tree's view shows
+        /// a card (`WaitCardPrompt`). A wait that shows a prompt, such as the
+        /// out-of-credits picker or an MCP question, is the prompt's to show,
+        /// and the model picker the view opens for the wait stands in the
+        /// footer the same way, so the card waits behind it. The row alone
+        /// outlives a cancelled turn, so the wait also needs the worker still
+        /// in its turn (`tests/tla/subagent/ViewWaits.tla` NoStaleShown).
+        fn childWaitsForCard(app: *App, child: *ChildAgent) bool {
+            if (app.approval_lender == child or app.question_lender == child) return false;
+            if (child.agent.question_prompt.isActive()) return false;
+            if (!child.agent.worker.isProcessing()) return false;
+            if (modelPickerOpenFor(app, child)) return false;
+            // The picker the wait's own answer opened waits for the main loop:
+            // the card is not lent in the pass before it, so it never flashes.
+            if (child.agent.worker.hasPendingModelPicker()) return false;
+            return requestWaitsForUser(app, child);
+        }
+
+        /// Whether the composer holds the `/model` picker.
+        fn modelPickerHolds(app: *App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            const input = &app.input_runtime;
+            return input.picker.activeModelCommand(&input.edit_state) != null;
+        }
+
+        /// Whether the view holds the `/model` picker for a subagent's wait.
+        /// The picker is the view's one modal until it closes, so nothing else
+        /// is lent beside it and the item it stands for stays the view's own
+        /// (`tests/tla/subagent/ViewWaits.tla` OneAtATime, OldestFirst).
+        fn viewPickerHoldsItem(app: *App) bool {
+            if (comptime !@hasField(App, "model_choice_target")) return false;
+            if (app.model_choice_target == null) return false;
+            return modelPickerHolds(app);
+        }
+
+        /// Whether a hook check holds a pick the person submitted in this view:
+        /// for the view's own agent, or for a subagent whose items it shows.
+        /// The pick stands where its picker stood, so it is the view's one
+        /// modal until the hooks decide: nothing is lent beside it, and Esc
+        /// twice reaches the check (`tests/tla/subagent/ViewWaits.tla`
+        /// OneAtATime, CardYieldsToHeldPick).
+        fn viewHookHoldsPick(app: *App, borrower: *const AppAgent) bool {
+            if (comptime !@hasField(App, "hook_gate")) return false;
+            const key = app.hook_gate.heldPickAgent() orelse return false;
+            const agent = openAgentAt(app, key) orelse return false;
+            if (agent == borrower) return true;
+            const child = hostedOf(app, agent) orelse return false;
+            return lendsTo(app, child, borrower);
+        }
+
+        /// Whether the `/model` picker the view opened for `child`'s wait is
+        /// still open. It stands where the card would, so the card is not
+        /// lent over it, and the view keeps its wait as it does a card.
+        fn modelPickerOpenFor(app: *App, child: *const ChildAgent) bool {
+            if (comptime !@hasField(App, "model_choice_target")) return false;
+            if (app.model_choice_target != &child.agent) return false;
+            return modelPickerHolds(app);
+        }
+
+        /// The wait `child`'s own status row shows, while it is one the
+        /// person must continue.
+        fn waitStatusOf(app: *App, child: *ChildAgent) ?types.RouteRecoveryStatus {
+            return switch (screenOf(app, child).transcript.notebook.worker_status) {
+                .route_recovery => |status| if (status.status.kind == .need_user) status.status else null,
+                else => null,
+            };
+        }
+
+        /// Copies `child`'s wait into `borrower`'s card, named for the
+        /// subagent. The copy takes the wait's stamp, so the view returns it
+        /// when the subagent raises a newer wait.
+        fn lendWaitCard(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
+            if (child.wait_asked == 0) return;
+            const status = waitStatusOf(app, child) orelse return;
+            _ = borrower.wait_card_prompt.sync(child.wait_asked, status, child.displayName());
+            app.wait_card_lender = child;
+            debug_trace.eventf("host", "wait_card_lent", .{}, "agent={s}", .{child.id});
+        }
+
+        /// Gives the card back to the view that holds it, and returns the
+        /// subagent that waits.
+        pub fn returnWaitCard(app: *App) ?*ChildAgent {
+            const child = app.wait_card_lender orelse return null;
+            rootInstance(app, child).wait_card_prompt.clear();
+            app.wait_card_lender = null;
+            app.shell.render_requests.request(.modal);
+            return child;
+        }
+
+        /// Returns the card unless it still copies the subagent's current
+        /// wait, and otherwise re-syncs the copy so the countdown moves. The
+        /// copy goes back when the wait ended, the subagent raised a newer
+        /// one, its wait now shows a prompt, the view has a prompt of its
+        /// own, the person left the view, or the alternate screen took the
+        /// terminal (`FooterQuietForShown`, `HeldUnderAltScreen`). A caller
+        /// runs it in the same pass as `lendPrompt`, so nothing waits for the
+        /// next frame.
+        pub fn settleLentWaitCard(app: *App) void {
+            const child = app.wait_card_lender orelse return;
+            if (!viewKeepsWaitCard(app, child)) {
+                _ = returnWaitCard(app);
+                return;
+            }
+            const borrower = rootInstance(app, child);
+            const status = waitStatusOf(app, child) orelse {
+                _ = returnWaitCard(app);
+                return;
+            };
+            if (borrower.wait_card_prompt.sync(child.wait_asked, status, child.displayName())) {
+                app.shell.render_requests.request(.modal);
+            }
+        }
+
+        fn viewKeepsWaitCard(app: *App, child: *ChildAgent) bool {
+            if (alternateScreenOwned(app)) return false;
+            // The picker takes the footer, and the card comes back after it
+            // closes, oldest item first.
+            if (viewPickerHoldsItem(app)) return false;
+            const borrower = rootInstance(app, child);
+            // So does a pick its hook check still holds.
+            if (viewHookHoldsPick(app, borrower)) return false;
+            if (instanceOnScreen(app) != borrower) return false;
+            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return false;
+            if (borrower.wait_card_prompt.asked != child.wait_asked) return false;
+            return childWaitsForCard(app, child);
+        }
+
+        /// Clears the picker target once the view has left that picker,
+        /// whether the choice applied or not, so its wait comes back as the
+        /// card and the next `/model` starts from the agent on screen again.
+        pub fn settleModelChoiceTarget(app: *App) void {
+            if (comptime !@hasField(App, "model_choice_target")) return;
+            if (app.model_choice_target == null) return;
+            if (modelPickerHolds(app)) return;
+            app.model_choice_target = null;
+            // The person left the picker without a choice: the card comes
+            // back, and so does the draft the picker borrowed the composer for.
+            if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
+            debug_trace.eventf("host", "model_picker_target_cleared", .{}, "", .{});
+        }
+
+        /// Whether one view holds a subagent's item, so the footer, the agent
+        /// list, `busiest` and herdr ask for it no more. Only a lent item
+        /// counts, and the picker a view opened for a wait, since it stands
+        /// where that wait's card would: a subagent's row on its own screen
+        /// is that screen's.
+        pub fn viewShows(app: *App, child: *const ChildAgent) bool {
+            if (app.approval_lender == child or app.question_lender == child or app.wait_card_lender == child) return true;
+            return modelPickerOpenFor(app, child);
+        }
+
+        /// The card `agent` draws, when it holds one and nothing else owns the
+        /// footer. The alternate screen does, so the card waits for it to
+        /// close (`tests/tla/subagent/ViewWaits.tla` HeldUnderAltScreen).
+        pub fn waitCardFor(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+                if (alternateScreenOwned(app)) return null;
+                if (!agent.wait_card_prompt.isActive()) return null;
+                return &agent.wait_card_prompt;
+            }
+            return null;
+        }
+
+        /// Whether `agent`'s own status row waits for a sign-in: the screen's
+        /// row for the agent on it, the slot's row for a hidden one. A view
+        /// signs in for the subagent that waits, never for what the screen
+        /// waits for.
+        pub fn agentWaitsForSignIn(app: *App, agent: *AppAgent) bool {
+            if (agent == agents.screenAgentOf(app)) {
+                if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+                return app.shell.worker_status_state().waitsForSignIn();
+            }
+            const slot = hiddenSlotOf(app, agent) orelse return false;
+            return slot.transcript.notebook.worker_status.waitsForSignIn();
+        }
+
+        /// `agent`'s fast mode: the app's for the agent in context, else the
+        /// one its slot keeps while it is hidden.
+        pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(App, "fast_mode")) return false;
+            if (agent == agents.screenAgentOf(app)) return app.fast_mode;
+            const slot = hiddenSlotOf(app, agent) orelse {
+                // A closed first instance keeps no mode, and the instance on show's mode is not its.
+                if (comptime @hasField(App, "main_screen")) {
+                    if (agent == &app.main_agent) return false;
+                }
+                return app.fast_mode;
+            };
+            return slot.fast_mode;
+        }
+
+        pub fn setFastModeFor(app: *App, agent: *AppAgent, enabled: bool) void {
+            if (comptime !@hasField(App, "fast_mode")) return;
+            if (agent == agents.screenAgentOf(app)) {
+                app.fast_mode = enabled;
+                return;
+            }
+            if (hiddenSlotOf(app, agent)) |slot| slot.fast_mode = enabled;
+        }
+
+        /// The slot that keeps a hidden `agent`'s screen state: the first
+        /// instance's own slot while another instance is on show, or a
+        /// hosted child's. Null for a closed first instance, whose slot
+        /// holds nothing, and for an agent the app does not host.
+        fn hiddenSlotOf(app: *App, agent: *const AppAgent) ?*ScreenSlot {
+            if (comptime @hasField(App, "main_screen")) {
+                if (agent == &app.main_agent) return if (firstOpen(app)) &app.main_screen else null;
+            }
+            const child = hostedOf(app, agent) orelse return null;
+            return screenOf(app, child);
+        }
+
+        /// Runs the choice the person pressed on a view's card in the context
+        /// of the subagent that waits, as that subagent's own screen would.
+        /// The answer arms the Enter guard, because the card hid the view's
+        /// draft and the Enter beside it must not submit that draft. False
+        /// when no card shows.
+        pub fn answerWaitCard(app: *App, choice: wait_card.Choice) !bool {
+            const child = returnWaitCard(app) orelse return false;
+            if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm();
+            debug_trace.eventf("host", "wait_card_answered", .{}, "agent={s} choice={t}", .{ child.id, choice });
+            switch (choice) {
+                .retry => try visit(app, child, {}, continueInContext),
+                .cancel => try visit(app, child, {}, cancelInContext),
+                .sign_in => {
+                    if (comptime @hasDecl(App, "beginRecoverySignIn")) try app.beginRecoverySignIn(&child.agent);
+                },
+                .change_model => {
+                    if (comptime @hasDecl(App, "openModelPickerFor")) try app.openModelPickerFor(&child.agent);
+                },
+                .open_screen => try show(app, child),
+                .stop => try closeSubagent(app, child),
+            }
+            app.shell.render_requests.request(.modal);
+            return true;
+        }
+
+        fn continueInContext(_: void, _: *App, agent: *AppAgent) anyerror!void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
+        }
+
+        /// Cancels the waiting subagent's turn with the steps its own screen
+        /// takes and none of the app-level ones: `cancelActiveOperation` also
+        /// clears the screen's tool rows and its provider preparation, which
+        /// belong to the view's agent (`R2.4`).
+        fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
+            noteUserStop(app, agent);
+            agent.worker.requestInteractiveCancel();
+            app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
+        }
+
+        /// Whether the alternate screen holds the terminal, as the file
+        /// approval review, the full transcript or a catalog menu does.
+        fn alternateScreenOwned(app: anytype) bool {
+            const State = @TypeOf(app.*);
+            if (comptime !@hasField(State, "terminal")) return false;
+            if (comptime !@hasField(@TypeOf(app.terminal), "alternate_screen_owner")) return false;
+            return app.terminal.alternate_screen_owner != .none;
+        }
+
         /// Lends `child`'s approval to `borrower`'s prompt. Its request comes
         /// from the subagent's own worker and stays labeled with its name.
         /// It goes back when the subagent is shown, the instance gets its
-        /// own, or the subagent stops waiting (`keepLentApproval`).
+        /// own, or the subagent stops waiting (`keepLentApproval`). A request
+        /// main answers is never lent: main's screen does not show it.
         fn lendApproval(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
+            if (parentRoutedApproval(app, child)) return;
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
             app.approval_lender = child;
             debug_trace.eventf("host", "approval_lent", .{}, "agent={s}", .{child.id});
@@ -1315,6 +1917,16 @@ pub fn Runtime(comptime App: type) type {
             const lender = app.approval_lender orelse return null;
             if (agent != rootInstance(app, lender)) return null;
             return lender;
+        }
+
+        /// The worker that owns the approval `agent`'s prompt shows: the
+        /// subagent's while its request is lent to that prompt, else `agent`'s
+        /// own. Every answer, including a failed screen's deny, goes through
+        /// it, so no answer reaches a worker that does not own the request
+        /// (`tests/tla/subagent/TuiParentApproval.tla` NoAnswerToNonOwner).
+        pub fn approvalWorker(app: *App, agent: *AppAgent) *@TypeOf(agent.worker) {
+            const lender = lentApproval(app, agent) orelse return &agent.worker;
+            return &lender.agent.worker;
         }
 
         /// Runs `body`, a cancel, in the context of the subagent whose
@@ -1592,7 +2204,11 @@ pub fn Runtime(comptime App: type) type {
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                const approval = child.agent.approval_prompt.isActive();
+                // What this view shows is not asked for again here.
+                if (viewShows(app, child)) continue;
+                // A request main answers is not a wait for the person: the
+                // screen shows no prompt for it and the footer stays quiet.
+                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(app, child);
                 const asks = child.agent.question_prompt.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
@@ -1652,24 +2268,244 @@ pub fn Runtime(comptime App: type) type {
             return busyAs(most) orelse .idle;
         }
 
-        /// The first open agent other than the one on screen that is busy:
-        /// a turn going or queued, an approval or a question open, or a
-        /// request only the user can continue. Restarting fx would stop it.
-        /// Null when every other agent is idle. Its name may use `buf`.
-        /// Main loop only: it reads every agent's prompts.
-        pub fn busyAgentElsewhere(app: *App, buf: []u8) ?BusyAgent {
+        /// Whether a turn of any agent `busiest` reads began or went on since
+        /// the last call, which clears each (`WorkerRuntime.takeBeganWork`).
+        /// Main loop only.
+        pub fn takeBeganWork(app: *App) bool {
+            var began = false;
+            if (firstOpen(app)) began = app.main_agent.worker.takeBeganWork() or began;
+            for (app.child_agents.items) |child| {
+                began = child.agent.worker.takeBeganWork() or began;
+            }
+            return began;
+        }
+
+        /// The first open agent other than the one on screen that waits for
+        /// the user: an approval or a question open, or a request only the
+        /// user can continue. An upgrade's restart waits for a working agent
+        /// to stop between steps, but not for the user. Null when none
+        /// waits. Its name may use `buf`. Main loop only: it reads every
+        /// agent's prompts.
+        pub fn needsUserElsewhere(app: *App, buf: []u8) ?BusyAgent {
             if (app.agent_on_screen != null and firstOpen(app)) {
-                if (busyAs(stateOf(app, null))) |doing| {
+                if (waitsForUserAs(stateOf(app, null))) |doing| {
                     return .{ .name = noteName(app, null, buf), .doing = doing };
                 }
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (busyAs(stateOf(app, child))) |doing| {
+                if (waitsForUserAs(stateOf(app, child))) |doing| {
                     return .{ .name = noteName(app, child, buf), .doing = doing };
                 }
             }
             return null;
+        }
+
+        /// The first open agent other than the one on screen whose queued
+        /// work an upgrade's restart would drop: main, another instance, or a
+        /// subagent, each of which holds its queue while it yields
+        /// (`requestYields`). A subagent also counts when a message from its
+        /// parent waits in a host for its next work: the subagent on screen
+        /// too, since the upgrade's check of the screen's own queue does not
+        /// read hosts, and one the app does not list yet, whose start has not
+        /// reached `bindPost`. Every host is read, so Ctrl+G's check after it
+        /// asks the turns to stop sees every message that waits
+        /// (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit). Null when
+        /// none holds any. Its name may use `buf`. Main loop only.
+        pub fn queuedWorkElsewhere(app: *App, buf: []u8) ?[]const u8 {
+            if (app.agent_on_screen != null and firstOpen(app) and app.main_agent.worker.queuedPromptCount() > 0) {
+                return noteName(app, null, buf);
+            }
+            for (app.child_agents.items) |child| {
+                if (child != app.agent_on_screen and child.agent.worker.queuedPromptCount() > 0) return noteName(app, child, buf);
+                // A listed subagent goes by its own name, whatever its length.
+                if (hostOf(app, child)) |host| if (host.hasWaitingMessage(child.id)) return noteName(app, child, buf);
+            }
+            // Then every host, for a subagent the app does not list yet:
+            // main's, the one each listed subagent runs on, and each listed
+            // agent's own.
+            if (app_session_runtime.Runtime(App).subagentHost(app)) |host| if (host.waitingMessageAgent(buf)) |name| return name;
+            for (app.child_agents.items) |child| {
+                if (child.parent_host) |host| if (host.waitingMessageAgent(buf)) |name| return name;
+                if (comptime agents.hasAgentField(App, "session_persistence")) {
+                    if (child.agent.session_persistence.subagent_host) |host| if (host.waitingMessageAgent(buf)) |name| return name;
+                }
+            }
+            return null;
+        }
+
+        /// Whether fx waits for its turns to stop for an upgrade's restart:
+        /// the app's one restart phase, which Ctrl+G asks and a cancel takes
+        /// back (`requestYields`, `cancelYields`), and which every agent's
+        /// worker reads, one that comes to exist during the wait too. A
+        /// restart that waits for idle does not ask, so a subagent takes
+        /// messages then, and the idle exit waits for them
+        /// (`queuedWorkElsewhere`). An atomic read, safe on the parent's
+        /// thread.
+        pub fn restartWaits(app: *App) bool {
+            return app.restart_phase.waits();
+        }
+
+        /// Points `agent`'s worker at the app's one restart phase, when the
+        /// agent comes to exist, so it reads Ctrl+G's ask from then on, an
+        /// ask made before it too (`tests/tla/recovery/RestartWait.tla`
+        /// EveryWorkerAsked).
+        pub fn shareRestartPhase(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "restart_phase")) return;
+            agent.worker.restart_phase = &app.restart_phase;
+        }
+
+        /// Gives a new agent's worker the app's pulse, on a host whose waits
+        /// run it (`App.installCooperativePulse`).
+        fn installCooperativePulse(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(App, "installCooperativePulse")) return;
+            app.installCooperativePulse(agent);
+        }
+
+        /// Asks the running turns of main, the other instances, and the
+        /// subagents to stop at their next step boundary, and holds their
+        /// queued work, for an upgrade's restart: the app's restart phase
+        /// asks, and then each worker the app lists wakes to read it
+        /// (`WorkerRuntime.noteRestartAsked`). An agent that comes to exist
+        /// during the wait reads the ask from the phase. A turn on a provider
+        /// that cannot stop there runs to its end, and the restart waits for
+        /// it (`anyTurnRunning`), so an upgrade loses none of their work.
+        pub fn requestYields(app: *App) void {
+            app.restart_phase.ask();
+            yieldStepOnRestartAgents(app, .request);
+        }
+
+        /// Lets the turns held for the restart return (`WorkerRuntime.releaseYield`).
+        pub fn releaseYields(app: *App) void {
+            yieldStepOnRestartAgents(app, .release);
+        }
+
+        /// Takes back `requestYields` when the restart is cancelled: the
+        /// phase stops asking, and each listed worker wakes to read it
+        /// (`WorkerRuntime.noteRestartCancelled`).
+        pub fn cancelYields(app: *App) void {
+            if (!app.restart_phase.takeBack()) return;
+            yieldStepOnRestartAgents(app, .cancel);
+        }
+
+        const YieldStep = enum { request, release, cancel };
+
+        /// Takes `step` on the workers an upgrade's restart stops between
+        /// steps: main's, the other instances', and the subagents'.
+        fn yieldStepOnRestartAgents(app: *App, comptime step: YieldStep) void {
+            yieldStep(&app.main_agent.worker, step);
+            for (app.child_agents.items) |child| yieldStep(&child.agent.worker, step);
+        }
+
+        fn yieldStep(worker: anytype, comptime step: YieldStep) void {
+            switch (step) {
+                .request => worker.noteRestartAsked(),
+                .release => worker.releaseYield(),
+                .cancel => worker.noteRestartCancelled(),
+            }
+        }
+
+        /// Whether any agent's worker runs work now or holds events the main
+        /// loop has not applied, such as a finished turn's history, a
+        /// child's report or hand-off waits for the main loop to deliver it,
+        /// or a subagent's start has not reached its worker
+        /// (`anyStartInFlight`). Queued prompts do not count: every agent
+        /// holds them while it yields. An upgrade's restart waits until none
+        /// runs.
+        pub fn anyTurnRunning(app: *App) bool {
+            return anyTurnBusy(app, false);
+        }
+
+        /// Whether any agent's worker runs a turn now: main's, another
+        /// instance's, or a subagent's. A closed window then ends fx by SIGHUP
+        /// with every running request saved clean, so the next launch resumes
+        /// main's and each instance's turn; a subagent's work ends interrupted,
+        /// and its report goes to main. Unlike `anyTurnRunning` it leaves out
+        /// events the main loop has not applied, since that exit skips the
+        /// shutdown that commits an ended turn
+        /// (`tests/tla/tui_close/HangupClose.tla` RunningResumes,
+        /// IdleCloseIsGraceful).
+        pub fn anyTurnProcessing(app: *App) bool {
+            if (app.main_agent.worker.isProcessing()) return true;
+            for (app.child_agents.items) |child| {
+                if (child.agent.worker.isProcessing()) return true;
+            }
+            return false;
+        }
+
+        /// As `anyTurnRunning`, with a turn held at its step boundary for the
+        /// restart counted as stopped: the restart lets the held turns return
+        /// once this is false (`tests/tla/recovery/RestartWait.tla` Release).
+        pub fn anyTurnUnheld(app: *App) bool {
+            return anyTurnBusy(app, true);
+        }
+
+        fn anyTurnBusy(app: *App, comptime held_counts_as_stopped: bool) bool {
+            if (workerBusy(&app.main_agent.worker, held_counts_as_stopped)) return true;
+            for (app.child_agents.items) |child| {
+                const worker = &child.agent.worker;
+                if (workerBusy(worker, held_counts_as_stopped)) return true;
+            }
+            return deliveriesPending(app, null) or anyStartInFlight(app);
+        }
+
+        /// Whether a work some host started has not begun its turn on its
+        /// subagent's worker and its end is not saved yet
+        /// (`subagent_tool_host.Runtime.startInFlight`), in main's host or
+        /// a listed agent's own, which every host is. Its subagent's worker
+        /// runs nothing yet, so only this sees it: the restart waits until
+        /// the start reaches the worker, which refuses it while the restart
+        /// waits, and the parent hears that cause and not the quit's
+        /// (`tests/tla/recovery/RestartWait.tla` NoStartLostAtExit).
+        fn anyStartInFlight(app: *App) bool {
+            if (app_session_runtime.Runtime(App).subagentHost(app)) |host| if (host.startInFlight()) return true;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                for (app.child_agents.items) |child| {
+                    if (child.agent.session_persistence.subagent_host) |host| if (host.startInFlight()) return true;
+                }
+            }
+            return false;
+        }
+
+        fn workerBusy(worker: anytype, comptime held_counts_as_stopped: bool) bool {
+            const runs = if (held_counts_as_stopped) worker.turnActivity() == .running else worker.isProcessing();
+            return runs or worker.hasPendingEvents();
+        }
+
+        /// Whether a child's report or a hand-off waits for the main loop to
+        /// deliver it (`takePosts`): any report, or only `host`'s when given.
+        /// A hand-off does not name its host, so every one counts.
+        fn deliveriesPending(app: *App, host: ?*subagent_tool_host.Runtime) bool {
+            app.child_handoffs.mutex.lockUncancelable(io_mod.getIo());
+            defer app.child_handoffs.mutex.unlock(io_mod.getIo());
+            if (app.child_handoffs.posts.items.len > 0) return true;
+            const wanted = host orelse return app.child_handoffs.reports.items.len > 0;
+            for (app.child_handoffs.reports.items) |report| {
+                if (report.host == wanted) return true;
+            }
+            return false;
+        }
+
+        /// Logs the work each agent still holds as fx exits for an upgrade's
+        /// restart. After the restart's checks only reports can be here:
+        /// queued work makes it wait until idle (`queuedWorkElsewhere`), a
+        /// prompt sent during the wait goes out and the restart waits until
+        /// it has run
+        /// (`restartWhenIdleForPrompt`), and a message is refused
+        /// (`reserveMessagePlace`, `WorkerRuntime.postMailWith`). Each report
+        /// stays owed in its parent's log and comes again after the restart.
+        pub fn logHeldWork(app: *App) void {
+            if (!debug_trace.isScopeEnabled("upgrade")) return;
+            var name_buf: [32]u8 = undefined;
+            const main_queued = app.main_agent.worker.queuedPromptCount();
+            if (firstOpen(app) and main_queued > 0) {
+                debug_trace.logf("upgrade", "event=held_work_dropped agent={s} prompts={d} reason=upgrade_restart", .{ noteName(app, null, &name_buf), main_queued });
+            }
+            for (app.child_agents.items) |child| {
+                const queued = child.agent.worker.queuedPromptCount();
+                if (queued == 0) continue;
+                debug_trace.logf("upgrade", "event=held_work_dropped agent={s} prompts={d} reason=upgrade_restart", .{ noteName(app, child, &name_buf), queued });
+            }
         }
 
         fn targetAgent(app: *App, target: ?*ChildAgent) *AppAgent {
@@ -1714,19 +2550,153 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// How many of the agent on screen's own subagents have a turn going
-        /// while its own turn has ended; 0 while it has a turn of its own. A
-        /// subagent whose turn has ended but is not applied yet counts too,
-        /// as `stateOf` shows it working in the list.
+        /// while its own turn is not on screen; 0 once the loop shows a turn
+        /// of its own. A subagent whose turn has ended but is not applied
+        /// yet counts too, as `stateOf` shows it working in the list.
+        ///
+        /// It reads the loop's stream, not the worker: a subagent's message
+        /// starts main's worker before the loop applies the turn's start, and
+        /// the waiting row keeps its place until the turn's own row takes it
+        /// ("main's waiting row holds its place until the turn a subagent's
+        /// message starts shows" in `src/main.zig`).
         pub fn subagentWaitCount(app: *App) usize {
             const screen = agents.screenAgentOf(app);
-            if (turnInFlight(screen)) return 0;
+            if (screen.stream.active) return 0;
             var count: usize = 0;
             for (app.child_agents.items) |child| {
-                if (child.agent.role != .subagent) continue;
-                if (ownerOf(app, hostOf(app, child)) != screen) continue;
-                if (turnInFlight(&child.agent) or resultPending(app, child)) count += 1;
+                if (ownSubagentWorking(app, screen, child)) count += 1;
             }
             return count;
+        }
+
+        fn ownSubagentWorking(app: *App, owner: @TypeOf(agents.screenAgentOf(app)), child: *ChildAgent) bool {
+            return child.agent.role == .subagent and
+                ownerOf(app, hostOf(app, child)) == owner and
+                (turnInFlight(&child.agent) or resultPending(app, child));
+        }
+
+        /// Whether work started from the agent on screen still goes: a
+        /// subagent below it, its own or one of theirs at any depth, works or
+        /// holds an unapplied result, or a host in that tree stays busy until
+        /// its report is posted or handed over. The terminal's program status
+        /// and the turn-end sound wait for all of it. Main loop only.
+        pub fn screenSubagentsWorking(app: *App) bool {
+            const screen = agents.screenAgentOf(app);
+            if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(screen))) return true;
+            for (app.child_agents.items) |child| {
+                // The cheap checks go first: the tree walk runs only for busy ones.
+                const busy = turnInFlight(&child.agent) or resultPending(app, child) or
+                    hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(&child.agent));
+                if (busy and subagentBelow(app, screen, child)) return true;
+            }
+            return false;
+        }
+
+        /// Reports each subagent in its own record of the terminal's program
+        /// status, beside the root record that follows the agent on screen:
+        /// working while a turn of its goes, blocked while it waits on the
+        /// person, with the question or approval even when another agent's
+        /// screen borrows it, and cleared once it does neither. Run after
+        /// every agent's tick and after prompts are lent. Main loop only.
+        /// At most `program_status.max_subagent_records` subagents have a
+        /// record at once: those that wait on the person first, so a question
+        /// still reaches the terminal when records run short, then working
+        /// ones in list order. The rest have none until a record frees up.
+        pub fn reportSubagentStatus(app: *App) void {
+            if (comptime !@hasDecl(App, "writeProgramStatus")) return;
+            var slots: usize = program_status.max_subagent_records;
+            for (app.child_agents.items) |child| {
+                child.status_slot = child.agent.role == .subagent and slots > 0 and subagentWaits(app, child);
+                if (child.status_slot) slots -= 1;
+            }
+            for (app.child_agents.items) |child| {
+                if (child.agent.role != .subagent or child.status_slot or slots == 0 or !subagentWorking(app, child)) continue;
+                child.status_slot = true;
+                slots -= 1;
+            }
+            var buffer: program_status.SubagentReportBuffer = undefined;
+            // Clears go first, so the terminal never holds more than the cap.
+            for (app.child_agents.items) |child| {
+                if (child.agent.role != .subagent or child.status_slot) continue;
+                const report = child.status_record.clear(&buffer, child.id) orelse continue;
+                debug_trace.logf("program_status", "subagent report agent={s} activity=cleared", .{child.id});
+                app.writeProgramStatus(report);
+            }
+            for (app.child_agents.items) |child| {
+                if (!child.status_slot) continue;
+                var message: program_status.MessageBuilder = .{};
+                const activity = subagentActivity(app, child, &message);
+                const report = child.status_record.update(&buffer, child.id, child.displayName(), activity) orelse continue;
+                debug_trace.logf("program_status", "subagent report agent={s} activity={s}", .{ child.id, @tagName(activity) });
+                app.writeProgramStatus(report);
+            }
+        }
+
+        /// The terminal dropped every record, as when fx suspends, so each
+        /// subagent's record is reported again.
+        pub fn invalidateSubagentStatus(app: *App) void {
+            for (app.child_agents.items) |child| child.status_record.invalidate();
+        }
+
+        fn subagentActivity(app: *App, child: *ChildAgent, message: *program_status.MessageBuilder) program_status.Activity {
+            if (subagentWaitsOnApproval(app, child)) {
+                const request = subagentApproval(app, child).request.?.view();
+                return .{ .blocked = .{ .kind = .permission, .message = approval_ui.programStatusMessage(request, message) } };
+            }
+            if (subagentQuestion(app, child).projection()) |projection| {
+                return .{ .blocked = .{ .kind = .question, .message = program_status.questionMessage(projection, message) } };
+            }
+            return if (subagentWorking(app, child)) .working else .settled;
+        }
+
+        fn subagentWaits(app: *App, child: *ChildAgent) bool {
+            return subagentWaitsOnApproval(app, child) or subagentQuestion(app, child).isActive();
+        }
+
+        /// An approval on a run its parent started is the parent's to answer,
+        /// so the subagent still works rather than waiting on the person
+        /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
+        fn subagentWaitsOnApproval(app: *App, child: *ChildAgent) bool {
+            return subagentApproval(app, child).isActive() and !parentRoutedApproval(app, child);
+        }
+
+        fn subagentWorking(app: *App, child: *ChildAgent) bool {
+            return child.workGoing() or resultPending(app, child);
+        }
+
+        // A lent prompt sits in the borrowing instance's prompt until it goes
+        // back (`lendApproval`, `lendQuestion`).
+        fn subagentApproval(app: *App, child: *ChildAgent) *approval_prompt.ApprovalPrompt {
+            return if (app.approval_lender == child) &rootInstance(app, child).approval_prompt else &child.agent.approval_prompt;
+        }
+
+        fn subagentQuestion(app: *App, child: *ChildAgent) *question_prompt.QuestionPrompt {
+            return if (app.question_lender == child) &rootInstance(app, child).question_prompt else &child.agent.question_prompt;
+        }
+
+        fn hostBusy(app: *App, host: ?*subagent_tool_host.Runtime) bool {
+            const own = host orelse return false;
+            return !own.quiet() or deliveriesPending(app, own);
+        }
+
+        /// Whether `child` is a subagent that `owner` started, or one that a
+        /// subagent below `owner` started.
+        fn subagentBelow(app: *App, owner: *const AppAgent, child: *ChildAgent) bool {
+            var current = child;
+            // Each step goes one parent up; more steps than agents would be a
+            // loop in the hosts, which a parent never forms.
+            for (0..app.child_agents.items.len) |_| {
+                if (current.agent.role != .subagent) return false;
+                const parent = ownerOf(app, hostOf(app, current)) orelse return false;
+                if (parent == owner) return true;
+                current = hostedOf(app, parent) orelse return false;
+            }
+            return false;
+        }
+
+        /// Main loop only.
+        pub fn screenWorkGoing(app: *App) bool {
+            return turnInFlight(agents.screenAgentOf(app)) or screenSubagentsWorking(app);
         }
 
         /// The activity row for an agent on screen whose turn ended while its
@@ -1780,9 +2750,28 @@ pub fn Runtime(comptime App: type) type {
                 std.mem.print(buf, "{s} finished", .{name}) catch "";
         }
 
-        pub fn menuActive(app: *App) bool {
+        pub fn menuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
+        }
+
+        pub fn anyStashedDraft(app: *const App) bool {
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.draft) |*draft| {
+                    if (draft.holdsInput()) return true;
+                }
+            }
+            if (comptime @hasField(App, "main_screen")) {
+                if (app.main_screen.draft.holdsInput()) return true;
+            }
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (comptime @hasField(@TypeOf(child.*), "screen")) {
+                        if (child.screen.draft.holdsInput()) return true;
+                    }
+                }
+            }
+            return false;
         }
 
         /// Opens the agent list on the agent on screen, which Esc and Ctrl+X
@@ -1920,6 +2909,9 @@ pub fn Runtime(comptime App: type) type {
             try switchList(app, &order);
             if (order.items.len == 0) return true;
             const menu = &app.instances.agents_menu;
+            // The move starts from the agents the terminal draws, which
+            // differ from `window_start` after it shrinks.
+            menu.window_start = agents_menu_presentation.windowStart(menuProjection(app), row_budget);
             const current = @min(menu.selected, order.items.len - 1);
             if (delta < 0 and current == 0) {
                 endMenu(app);
@@ -2151,7 +3143,10 @@ pub fn Runtime(comptime App: type) type {
                 if (anyClosedWaiting(app)) debug_trace.eventf("host", "closed_drop_deferred", .{}, "reason=scrollback_handoff_pending", .{});
                 return false;
             }
-            var dropped = false;
+            var any_dropped = false;
+            // One notice for every branch the hosts closed, said even when a later branch fails (R3.8).
+            var prompts: DroppedPrompts = .{};
+            defer app_session_runtime.Runtime(App).noteDroppedPrompts(app, prompts);
             // Dropping a branch can free hosts, so each pass looks afresh.
             while (try takeAnyClosed(app)) |ids| {
                 defer {
@@ -2159,11 +3154,11 @@ pub fn Runtime(comptime App: type) type {
                     app.alloc.free(ids);
                 }
                 for (ids) |id| if (findChild(app, id)) |child| {
-                    try closeBranch(app, child);
-                    dropped = true;
+                    try closeBranch(app, child, &prompts);
+                    any_dropped = true;
                 };
             }
-            return dropped;
+            return any_dropped;
         }
 
         /// Whether some host closed a child since it was last asked.
@@ -2214,7 +3209,9 @@ pub fn Runtime(comptime App: type) type {
         /// instance (`tests/tla/agents_menu/spec/AgentsMenu.tla`
         /// CloseShowsRowAbove); the agent that started `child` does when
         /// `child` is not listed.
-        fn closeBranch(app: *App, child: *ChildAgent) !void {
+        /// Adds the prompts the branch dropped before they started to `total`, for its caller's one notice, as
+        /// soon as they are dropped, so a later failure does not lose them.
+        fn closeBranch(app: *App, child: *ChildAgent, total: *DroppedPrompts) !void {
             var branch: std.ArrayList(*ChildAgent) = .empty;
             defer branch.deinit(app.alloc);
             try branch.append(app.alloc, child);
@@ -2229,7 +3226,7 @@ pub fn Runtime(comptime App: type) type {
             const menu = &app.instances.agents_menu;
             stopSet(app, branch.items, null);
             debug_trace.eventf("host", "subagent_closed", .{}, "agent={s} subagents={d}", .{ child.id, branch.items.len - 1 });
-            dropSet(app, branch.items);
+            total.add(dropSet(app, branch.items));
             // The list's highlight stays on its agent, not on whichever row
             // took the closed one's place, or moves to the agent on screen
             // when its agent closed.
@@ -2255,6 +3252,20 @@ pub fn Runtime(comptime App: type) type {
             };
             if (inBranch(set, app.approval_lender)) _ = returnApproval(app);
             if (inBranch(set, app.question_lender)) _ = returnQuestion(app);
+            if (inBranch(set, app.wait_card_lender)) _ = returnWaitCard(app);
+            // A view's picker for one of these agents must not keep pointing at
+            // it after `dropSet` frees it (`tests/tla/subagent/ViewWaits.tla`
+            // ActionReachesOwner).
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (app.model_choice_target) |target| {
+                    for (set) |entry| {
+                        if (target != &entry.agent) continue;
+                        app.model_choice_target = null;
+                        if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
+                        break;
+                    }
+                }
+            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
@@ -2262,6 +3273,8 @@ pub fn Runtime(comptime App: type) type {
             for (set) |entry| {
                 entry.agent.worker.requestCancel();
                 entry.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
                 entry.agent.managed_executions.shutdown();
             }
             for (set) |entry| {
@@ -2275,25 +3288,26 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Drops `set`, stopped by `stopSet`, each agent before the agent
-        /// that started it.
-        fn dropSet(app: *App, set: []const *ChildAgent) void {
+        /// Drops every agent in `set`, stopped by `stopSet`, each after the subagents it started, and returns the
+        /// prompts they dropped before they started.
+        fn dropSet(app: *App, set: []const *ChildAgent) DroppedPrompts {
+            var dropped: DroppedPrompts = .{};
             var index = set.len;
             while (index > 0) {
                 index -= 1;
-                dropHosted(app, set[index]);
+                dropped.add(dropHosted(app, set[index]));
             }
+            return dropped;
         }
 
-        /// `agent`'s reasoning effort as the status line shows it beside
-        /// `model`: its name when the model takes one and it is not the
-        /// default, else empty. Borrows `agent`.
+        /// The reasoning effort `model` runs at for `agent`, as the status
+        /// line shows it: the level fitted to the saved effort when the model
+        /// does not list it (`model_capabilities.effectiveEffort`), and empty
+        /// for the provider's default. Borrows `agent`.
         fn effortLabel(app: *App, agent: *const AppAgent, model: []const u8) []const u8 {
             if (agent.effort.isDefault()) return "";
             const capabilities = model_capabilities.resolveForApp(App, app, model);
-            if (capabilities.reasoning_efforts.len == 0) return "";
-            if (!model_capabilities.reasoningEffortSupported(capabilities, agent.effort)) return "";
-            return agent.effort.displayLabel();
+            return model_capabilities.effectiveEffortLabel(capabilities, &agent.effort);
         }
 
         /// Applies every agent's finished title generation, shown or not, so
@@ -2402,9 +3416,30 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// The person answered a subagent's request on its own screen, so the
+        /// registry binding goes with it. An agent that is not a hosted child
+        /// does nothing.
+        pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent) void {
+            const child = hostedOf(app, agent) orelse return;
+            const host = hostOf(app, child) orelse return;
+            _ = host.withdrawAnsweredApproval(child.id);
+        }
+
         fn hostedOf(app: *App, agent: *const AppAgent) ?*ChildAgent {
             for (app.child_agents.items) |child| if (&child.agent == agent) return child;
             return null;
+        }
+
+        /// Whether `child`'s waiting approval came from a run main started. Main
+        /// answers those, so no instance's screen lends one and the footer and
+        /// the agent list never say the child needs the person
+        /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
+        fn parentRoutedApproval(app: *App, child: *ChildAgent) bool {
+            const run = if (child.agent.child_run) |*value| value else return false;
+            // A command's `fx mcp call` asks the person on the subagent's
+            // own worker, turn or not, and never main. Its prompt may be lent.
+            if (subagentApproval(app, child).any_time) return false;
+            return run.turn != null and run.startedByParent();
         }
 
         /// A subagent's approval or question is lent to an instance's screen
@@ -2420,15 +3455,23 @@ pub fn Runtime(comptime App: type) type {
         pub fn show(app: *App, target: ?*ChildAgent) !void {
             const from = app.agent_on_screen;
             if (from == target) return;
+            // A hidden instance is never polled, so its picker closes and its
+            // open is dropped before it leaves the screen, or that open would
+            // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
+            // SwitchAway, OpenFromCard, ThemeNotWedged).
+            if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            // A `/model <name>` waiting for the catalog was for the agent
+            // leaving; its notice goes on that agent's screen, still shown.
+            // Only here: shutdown's own `attach` drops nothing.
+            if (comptime @hasDecl(App, "dropHeldModelQueryForScreenChange")) app.dropHeldModelQueryForScreenChange();
             attach(app, target);
             if (target) |child| {
-                if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
-                // Its own session, so what changes on its screen, such as its
-                // model, is saved to it, as in a second fx. Its worker
-                // still starts with its first message.
+                // Attach the child's own saved session before rebuilding its
+                // view so `rebuildChildView` sees `v2 != null`, as `startInContext` does.
                 if (!child.session_attached) attachSession(app, agents.screenAgentOf(app), child) catch |err| {
                     debug_trace.logf("host", "session not opened on show agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
+                if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
             }
             debug_trace.eventf("host", "agent_switched", .{}, "agent={s} from={s}", .{ nameOf(target), nameOf(from) });
             // The tab names the agent on screen, as a second fx's would.
@@ -2459,8 +3502,13 @@ pub fn Runtime(comptime App: type) type {
             // so its first view comes from it. Only a subagent's is read from
             // the host that started it.
             if (child.agent.role == .instance) {
-                buildView(app, agent, child.agent.session.agent.history.items) catch |err| {
+                const instance_history = child.agent.session.agent.history.items;
+                buildView(app, agent, instance_history) catch |err| {
                     debug_trace.logf("host", "instance view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                };
+                // A fresh instance says after its welcome that its sessions are not saved, once: its view is built once.
+                if (instance_history.len == 0) app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, &child.agent) catch |err| {
+                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
                 return;
             }
@@ -2481,13 +3529,17 @@ pub fn Runtime(comptime App: type) type {
         /// text back to the agent leaving, takes the arriving agent's out of
         /// its slot, and makes it the loop's agent in context. Paints nothing.
         fn attach(app: *App, target: ?*ChildAgent) void {
-            // A question or approval lent to main goes back first, to show on
-            // its own subagent's screen.
+            // A question, approval or wait card lent to a view goes back
+            // first, to show on its own subagent's screen.
             _ = returnQuestion(app);
             _ = returnApproval(app);
+            _ = returnWaitCard(app);
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
+            // Now, before another agent's check can choose another credential: a check that holds only on screen
+            // goes with the switch, not with a later hidden tick (R4.8).
+            input_submit_runtime.SubmitRuntime(App).noteLeftScreen(app, agents.screenAgentOf(app));
             // The open list's search box lends the composer: each agent keeps
             // its own draft, and the arriving one's is set aside in turn. The
             // search typed in the box, with its cursor and selection, goes on
@@ -2498,7 +3550,6 @@ pub fn Runtime(comptime App: type) type {
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
             app.shell.swapSlot(&leaving.transcript);
-            TranscriptRuntime.slotLeftScreen(&leaving.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);
             app.shell.swapSlot(&arriving.transcript);
@@ -2535,8 +3586,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The app's subagents in the order they started, for `/trace`.
-        /// Main loop only. `alloc` owns each row's `status`.
-        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow)) !void {
+        /// Main loop only. `alloc` owns each row's `status`. A crash report
+        /// (`crash_report`) never waits on a subagent's worker.
+        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow), crash_report: bool) !void {
             for (app.child_agents.items) |child| {
                 const agent = &child.agent;
                 if (agent.role != .subagent) continue;
@@ -2546,13 +3598,24 @@ pub fn Runtime(comptime App: type) type {
                     .name = child.name,
                     .profile = if (child.profile.len > 0) child.profile else profiles.main_name,
                     .title = agent.session_title.items,
-                    .state = @tagName(stateOf(app, child)),
+                    .state = try traceState(app, child, alloc, crash_report),
                     .model = model,
                     .effort = effortLabel(app, agent, model),
                     .status = try statusText(app, child, alloc),
                     .host = child.parent_host,
                 });
             }
+        }
+
+        /// What `child`'s trace row says it is doing. A crash report reads its
+        /// worker in one try of the worker lock, and says `unavailable` while
+        /// another thread holds it, so the save never waits on a worker
+        /// (`RULES.md` R2.3).
+        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator, crash_report: bool) ![]const u8 {
+            if (!crash_report) return @tagName(stateOf(app, child));
+            const worker = (try child.agent.worker.trySnapshotState(alloc)) orelse return "unavailable";
+            defer worker.deinit(alloc);
+            return @tagName(stateRead(app, child, .{ .snapshot = &worker }));
         }
 
         /// A copy of the label on agent `target`'s status row, or empty.
@@ -2566,6 +3629,21 @@ pub fn Runtime(comptime App: type) type {
                 .turn_thinking => |row| try alloc.dupe(u8, row.label),
                 .none, .tool_slot => "",
             };
+        }
+
+        /// The draft `agent` keeps while another agent is on screen, or null
+        /// for the agent on screen, whose draft is the live composer, and
+        /// for a closed first instance, which keeps its address but no draft.
+        pub fn hiddenDraftOf(app: *App, agent: *agents.Agent) ?*composer_stash.State {
+            // `agent_on_screen`, not `screenAgentOf`: a visit puts a hidden
+            // agent's transcript on the screen while it is handled.
+            const on_screen: *agents.Agent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+            if (agent == on_screen) return null;
+            if (agent == &app.main_agent) return if (firstOpen(app)) &app.main_screen.draft else null;
+            for (app.child_agents.items) |child| {
+                if (&child.agent == agent) return &child.screen.draft;
+            }
+            return null;
         }
 
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {
@@ -2591,7 +3669,7 @@ pub fn Runtime(comptime App: type) type {
         /// finish while the reply is shown. Its reply reaches the history
         /// only after that.
         fn resultPending(app: *App, child: *ChildAgent) bool {
-            return child.hasUnapplied(pacerOf(app, child));
+            return child.hasUnapplied(pacerOf(app, child), .live);
         }
 
         /// What agent `target`, null for the first instance, waits for or
@@ -2604,17 +3682,29 @@ pub fn Runtime(comptime App: type) type {
         /// says how its last turn ended: failed or stopped, else idle, and
         /// an instance stays idle (`LastEnd`).
         fn stateOf(app: *App, target: ?*ChildAgent) InstanceState {
+            return stateRead(app, target, .live);
+        }
+
+        /// `stateOf`, reading the agent's worker as `worker` says.
+        fn stateRead(app: *App, target: ?*ChildAgent, worker: WorkerRead) InstanceState {
             if (target) |child| {
                 if (app.approval_lender == child) return .needs_approval;
                 if (app.question_lender == child) return .has_question;
+                // The view shows this wait in its card, so the row says it
+                // waits and does not ask the person again
+                // (`tests/tla/subagent/ViewWaits.tla` FooterQuietForShown).
+                if (viewShows(app, child)) return .waiting;
+                // A request main answers is main's work, not a wait for the
+                // person, so the list says working, not "needs approval".
+                if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
-            const state = instanceState(targetAgent(app, target), requestWaitsForUser(app, target), last_end);
+            const state = instanceState(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker);
             const child = target orelse return state;
             if (child.agent.role != .subagent) return state;
             return switch (state) {
-                .idle, .finished, .failed, .stopped => if (resultPending(app, child)) .working else state,
-                .working, .needs_approval, .has_question, .needs_you => state,
+                .idle, .finished, .failed, .stopped => if (child.hasUnapplied(pacerOf(app, child), worker)) .working else state,
+                .working, .waiting, .needs_approval, .has_question, .needs_you => state,
             };
         }
 
@@ -2622,6 +3712,12 @@ pub fn Runtime(comptime App: type) type {
         /// shows a request that waits for the user: the screen's row for the
         /// agent on it, the one kept with its transcript for a hidden one.
         fn requestWaitsForUser(app: *App, target: ?*ChildAgent) bool {
+            // A request whose model pick a hook check holds is being answered, not waiting for the person, until the
+            // hooks decide: so no card is lent for it, the footer and the list do not ask for it, and the keys stay
+            // with the composer and the check (`tests/tla/subagent/ViewWaits.tla` CardYieldsToHeldPick).
+            if (comptime @hasField(App, "hook_gate")) {
+                if (app.hook_gate.holdsPickFor(@intFromPtr(targetAgent(app, target)))) return false;
+            }
             if (target == app.agent_on_screen) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForUser();
@@ -2629,8 +3725,27 @@ pub fn Runtime(comptime App: type) type {
             return screenOf(app, target).transcript.notebook.worker_status.waitsForUser();
         }
 
+        /// Whether `agent`'s request waits for the person right now, which is
+        /// when a view's picker choice continues it (`tests/tla/subagent/
+        /// ViewWaits.tla` ActionReachesOwner).
+        pub fn agentRequestWaitsForUser(app: *App, agent: *AppAgent) bool {
+            const child = hostedOf(app, agent) orelse return false;
+            return requestWaitsForUser(app, child);
+        }
+
         fn nameOf(child: ?*ChildAgent) []const u8 {
             return if (child) |value| value.id else "main";
+        }
+
+        /// Drops the prompts each child agent, instance or subagent, waited to send, which no worker had, and
+        /// returns how many, for the exit line that says they were not sent (R3.8). Runs before
+        /// `shutdownChildren`, whose teardown then finds none.
+        pub fn discardChildSubmissions(app: *App) usize {
+            var dropped: usize = 0;
+            for (app.child_agents.items) |child| {
+                dropped += input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, &child.agent, "shutdown");
+            }
+            return dropped;
         }
 
         /// Stops every child agent and closes its session, each in its own
@@ -2650,6 +3765,8 @@ pub fn Runtime(comptime App: type) type {
             // never lets go is closed but kept.
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 child.agent.managed_executions.shutdown();
             }
             for (app.child_agents.items) |child| _ = child.bound.waitReleased(releaseTimeoutMs());
@@ -2700,6 +3817,8 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestCancel();
                 child.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 switch (mode) {
                     .cooperative => child.agent.managed_executions.shutdown(),
                     .force => child.agent.managed_executions.terminateForProcessExit(),
@@ -2820,6 +3939,10 @@ pub fn Runtime(comptime App: type) type {
                 defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
                 break :blk receiverOf(app, host, from_owner) orelse return error.AgentGone;
             };
+            // An agent that stops its turn for fx's restart takes no message
+            // before fx exits, and nothing saves one across it, so the
+            // sender hears at once and puts it in its report, which is kept.
+            if (receiver.worker.stopsForRestart()) return error.ReceiverRestarting;
             // The receiver outlives the sender's call: a tree closes its
             // subagents' threads before the agents that started them.
             if (!receiver.worker.reserveAgentMessage()) return error.QueueFull;
@@ -2834,6 +3957,29 @@ pub fn Runtime(comptime App: type) type {
             receiver.worker.releaseAgentMessage();
         }
 
+        /// Who started the turn that sends a message from child `child_id`
+        /// of `host`, or from `host`'s owner when `from_owner`, as the host
+        /// that runs the sender knows it. Read on the sender's thread while
+        /// that turn runs: once the main loop takes the post, the turn may
+        /// have ended. A post made after a pass took its posts waits for the
+        /// next pass, and the same pass can handle the turn's end first
+        /// (`tests/e2e/tui-host-switch.test.ts` "a subagent's message says
+        /// the user started its turn when that turn ends before the main loop
+        /// delivers the message").
+        pub fn messageStartedBy(app: *App, host: *subagent_tool_host.Runtime, from_owner: bool, child_id: []const u8) ?subagent_reports.StartedBy {
+            if (!from_owner) return host.turnStartedBy(child_id);
+            const sender_host, const sender = blk: {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                const owner = ownerOf(app, host) orelse return null;
+                const child = hostedOf(app, owner) orelse return null;
+                break :blk .{ hostOf(app, child) orelse return null, child };
+            };
+            // The sender is mid-call, so its agent and the host that runs it
+            // outlive this read.
+            return sender_host.turnStartedBy(sender.id);
+        }
+
         fn deliverReport(app: *App, post: *ReportPost) !void {
             const message = post.kind == .message;
             const target = receiverOf(app, post.host, message and post.from_owner) orelse return error.AgentGone;
@@ -2843,15 +3989,6 @@ pub fn Runtime(comptime App: type) type {
                 break :blk hostedOf(app, owner) orelse return error.AgentGone;
             } else null;
             const sender = if (owner_child) |child| (if (child.name.len > 0) child.name else child.id) else post.agent;
-            // Who started the turn that sent a message, from the host that
-            // runs the sender. That turn is still going: posts are taken
-            // each pass before the children's events, its end among them.
-            const started_by: ?subagent_reports.StartedBy = if (!message)
-                null
-            else if (owner_child) |child|
-                if (hostOf(app, child)) |host| host.turnStartedBy(child.id) else null
-            else
-                post.host.turnStartedBy(post.child_id);
             const limit = target.worker.effectiveAgentTurnSettings().max_tool_result_bytes;
             const text = switch (post.kind) {
                 .report => try subagent_reports.message(app.alloc, .{
@@ -2864,19 +4001,36 @@ pub fn Runtime(comptime App: type) type {
                     .end = post.end,
                     .idle = post.idle,
                 }, limit),
-                .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, started_by, post.typed_lines) catch |err| {
+                .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines) catch |err| {
                     target.worker.releaseAgentMessage();
                     return err;
                 },
             };
             defer app.alloc.free(text);
-            try app.postAgentMessage(target, text, .child, if (message) .message else .report);
+            app.postAgentMessage(target, text, .child, if (message) .message else .report) catch |err| {
+                // A message that came after its receiver began to stop for
+                // fx's restart is not kept across it.
+                if (err == error.ReceiverRestarting) try noteMessageDroppedForRestart(app, sender, text.len);
+                return err;
+            };
             debug_trace.eventf("host", "child_delivery_posted", .{}, "child={s} work_id={s} kind={s}", .{ post.child_id, post.work_id, @tagName(post.kind) });
+        }
+
+        /// Tells the user that a subagent's message came while fx waits to
+        /// restart and was not delivered. The trace names its size, never
+        /// its text.
+        fn noteMessageDroppedForRestart(app: *App, sender: []const u8, bytes: usize) !void {
+            debug_trace.logf("upgrade", "event=held_work_dropped kind=message bytes={d} reason=upgrade_restart", .{bytes});
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            const body = try app.alloc.print(message_dropped_for_restart_notice, .{sender});
+            defer app.alloc.free(body);
+            try app.writeDomainNotice(.{ .topic = "update", .tone = .neutral, .body = body }, true);
         }
 
         /// Takes every waiting hand-off. Runs on the main loop each pass,
         /// before the children's events are handled.
         pub fn takePosts(app: *App) void {
+            startHeldContinues(app);
             deliverReports(app);
             var posts: std.ArrayList(*Post) = .empty;
             {
@@ -2909,7 +4063,12 @@ pub fn Runtime(comptime App: type) type {
                     post.settle(.taken);
                 } else |err| {
                     debug_trace.eventf("host", "child_handoff_failed", .{}, "agent={s} kind={s} reason={s}", .{ post.turn.child_id orelse "", kind, @errorName(err) });
-                    post.settle(if (err == error.Cancelled) .closed else .failed);
+                    post.settle(switch (err) {
+                        error.Cancelled => .closed,
+                        // The slot's report names this cause to the parent.
+                        error.ReceiverRestarting => .restarting,
+                        else => .failed,
+                    });
                 }
             }
             if (held.items.len == 0) return;
@@ -2931,6 +4090,19 @@ pub fn Runtime(comptime App: type) type {
             defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
             child.parent_host = host;
             if (child.agent.root_instance == null) child.agent.root_instance = rootInstance(app, child);
+        }
+
+        /// Starts the continuations each host saved when it opened
+        /// (`subagent_tool_host.Runtime.startHeldContinues`). The main loop
+        /// runs only once the app is at its final address, after `App.init`
+        /// copies it, so a slot started here hands its turn to this app.
+        fn startHeldContinues(app: *App) void {
+            if (comptime !runtime_profile.allows(App, .auto_upgrade)) return;
+            if (app_session_runtime.Runtime(App).subagentHost(app)) |host| host.startHeldContinues();
+            for (app.child_agents.items) |child| {
+                const host = child.agent.session_persistence.subagent_host orelse continue;
+                host.startHeldContinues();
+            }
         }
 
         /// Tells every subagent host that fx is quitting, before any child
@@ -2983,20 +4155,27 @@ pub fn Runtime(comptime App: type) type {
             if (child.purpose.len == 0) if (post.turn.child_purpose) |purpose| {
                 child.purpose = try app.alloc.dupe(u8, purpose);
             };
-            // The owner counts the work's unread messages until its turn
-            // begins, which is here. A stop that came first set the cancel:
-            // the turn does not begin, and the run goes back to its slot.
+            // The owner counts the work's unread messages until the start
+            // takes them, which is here. A stop that came first set the
+            // cancel: the turn does not begin, and the run goes back to its
+            // slot.
             if (!post.turn.hostedTurnBegins()) {
                 debug_trace.logf("host", "child run refused agent={s} work_id={s}: its stop came first, so its turn does not begin and the stop counted its messages", .{ child.id, post.run.?.work_id });
                 return error.Cancelled;
             }
-            installChildRun(app, child, post.run.?);
+            // On an error the run stays with the post, which settles as failed.
+            try installChildRun(app, child, post.run.?);
             post.run = null;
             const start: Start = .{ .post = post, .child = child };
             visit(app, child, start, startInContext) catch |err| {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
             };
+            // Only now has the turn begun: a start that failed stays in
+            // flight until its slot saves that end, so an upgrade's restart
+            // cannot exit first and save it as the quit's
+            // (`tests/tla/recovery/RestartWait.tla` NoStartLostAtExit).
+            post.turn.hostedTurnTaken();
             debug_trace.eventf("host", "child_run_started", .{}, "agent={s} work_id={s}", .{ child.id, child.agent.child_run.?.work_id });
         }
 
@@ -3021,17 +4200,6 @@ pub fn Runtime(comptime App: type) type {
             try buildView(app, agent, history);
             child.view_built = true;
             debug_trace.eventf("host", "agent_view_rebuilt", .{}, "agent={s} turns={d}", .{ child.id, history.len });
-            releaseHiddenResumeFlow(app, child, "hidden_first_run");
-        }
-
-        /// Releases a child's frozen resume flow when it is not on screen, so its first
-        /// show paints its entries. Runs inside `visit`, where `app.shell` holds the child's
-        /// slot: a hidden child writes its next turn there, and the frozen flow misses those rows.
-        pub fn releaseHiddenResumeFlow(app: *App, child: *ChildAgent, reason: []const u8) void {
-            if (app.agent_on_screen != child) {
-                const released = app.shell.releaseUnpaintedResumeSource(app.alloc);
-                if (released > 0) debug_trace.logf("host", "resume flow released before first show agent={s} bytes={d} reason={s}", .{ child.id, released, reason });
-            }
         }
 
         fn startInContext(start: Start, app: *App, agent: *agents.Agent) anyerror!void {
@@ -3044,7 +4212,36 @@ pub fn Runtime(comptime App: type) type {
             // turn carries main's work id, so it is saved with it.
             agent.prompt_work_id = start.child.agent.child_run.?.work_id;
             defer agent.prompt_work_id = null;
-            if (!try app.enqueuePrompt(agent, post.message)) return error.PromptNotAdmitted;
+            if (comptime runtime_profile.allows(App, .auto_upgrade)) {
+                if (post.continues_yielded) {
+                    try continueChildYieldedTurn(app, agent, start.child);
+                    return;
+                }
+            }
+            // Its parent wrote the message that starts the run.
+            if (!try app.enqueueParentMessage(agent, post.message)) return error.PromptNotAdmitted;
+        }
+
+        fn continueChildYieldedTurn(app: *App, agent: *agents.Agent, child: *ChildAgent) !void {
+            const SessionRuntime = app_session_runtime.Runtime(App);
+            const work_id = child.agent.child_run.?.work_id;
+            const v2 = agent.session_persistence.v2 orelse {
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
+                return error.YieldedTurnMissing;
+            };
+            SessionRuntime.noteInterruptedRequest(agent, v2);
+            const resumed = agent.session_persistence.pending_request_resume;
+            const yielded = agent.session_persistence.pending_resume_yielded;
+            agent.session_persistence.pending_request_resume = null;
+            agent.session_persistence.pending_resume_yielded = false;
+            if (!yielded or resumed == null) {
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
+                return error.YieldedTurnMissing;
+            }
+            SessionRuntime.continueStoppedTurn(app, agent, resumed.?, .yielded) catch |err| {
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
+                return err;
+            };
         }
 
         /// The agent for child session `id`, its worker started on first use.
@@ -3057,13 +4254,23 @@ pub fn Runtime(comptime App: type) type {
             return child;
         }
 
+        /// The next agent's `screen_id`, never one an earlier agent had.
+        fn takeScreenId(app: *App) u64 {
+            if (comptime !@hasField(App, "next_screen_id")) return 0;
+            const id = app.next_screen_id;
+            app.next_screen_id += 1;
+            return id;
+        }
+
         /// Adds the agent for child session `id` to the end of the list,
         /// with no worker yet.
         fn addChild(app: *App, id: []const u8) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent } };
+            child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
+            shareRestartPhase(app, &child.agent);
+            installCooperativePulse(app, &child.agent);
             {
                 // Resolvers on other threads read the list.
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
@@ -3084,8 +4291,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn addInstance(app: *App) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance } };
+            child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
+            shareRestartPhase(app, &child.agent);
+            installCooperativePulse(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
             try app.child_agents.append(app.alloc, child);
@@ -3110,8 +4319,11 @@ pub fn Runtime(comptime App: type) type {
         /// first, or the next instance when `child` is the first row. The
         /// rest of the host keeps running.
         pub fn closeInstance(app: *App, child: *ChildAgent) !void {
-            try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
-            dropHosted(app, child);
+            var dropped = try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
+            // Only once the close can no longer fail and leave it open.
+            dropResumeHandoffOnClose(&child.agent, child.id);
+            dropped.add(dropHosted(app, child));
+            app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
 
         /// Closes the first instance and every subagent in its tree, as
@@ -3122,7 +4334,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
-            try closeTree(app, first, null, next, "first");
+            var dropped = try closeTree(app, first, null, next, "first");
+            dropResumeHandoffOnClose(first, "first");
+            dropInterruptedTurnHintOnClose(first);
+            // A close the user chose leaves no monitors to restart, as a quit
+            // does; after it no session is left to name the record by. It
+            // clears the record only once the close can no longer fail and
+            // leave this instance open with its monitors running.
+            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
+            first.worker.requestShutdown();
+            dropped.add(dropPrompts(app, first));
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
@@ -3131,13 +4352,40 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            forgetAgent(app, first);
+            app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
+        }
+
+        /// An instance closed while fx keeps running is not the one to resume:
+        /// a handoff it held, such as the one Ctrl+G asked for, would make
+        /// the exit or the relaunch reopen the closed conversation and leave
+        /// out the instances still open. The restart then asks the agent on
+        /// screen instead (`app_upgrade_runtime` `handOffForIdleRestart`).
+        fn dropResumeHandoffOnClose(agent: *AppAgent, name: []const u8) void {
+            const intent = agent.session_persistence.resume_handoff_intent;
+            if (intent == .none) return;
+            debug_trace.logf("host", "resume_handoff_dropped reason=instance_closed instance={s} intent={s}", .{ name, @tagName(intent) });
+            agent.session_persistence.resume_handoff_intent = .none;
+        }
+
+        /// The close resets the first instance, flag included, so the check
+        /// after the first frame (`collectInterruptedTurnHint`) would never
+        /// see a hint still waiting: the close drops it and says so
+        /// (`RULES.md` R3.8).
+        fn dropInterruptedTurnHintOnClose(first: *AppAgent) void {
+            if (!first.session_persistence.interrupted_turn_hint_pending) return;
+            first.session_persistence.interrupted_turn_hint_pending = false;
+            debug_trace.logf("session", "event=interrupted_turn_hint_dropped reason=first_instance_closed", .{});
         }
 
         /// Moves a resume request made on a subagent's screen to the instance
-        /// whose tree holds it, whose session is the one to resume. A plain
-        /// request on an instance that has saved nothing moves on to the
-        /// first open instance that has, because resuming any session of
-        /// the host brings its whole group back.
+        /// whose tree holds it, whose session is the one to resume. A request
+        /// on an instance that has saved nothing, a plain one or the one an
+        /// upgrade restart asked for, moves on to the first open instance
+        /// that has, because resuming any session of the host brings its
+        /// whole group back. An upgrade's request asks the instance on
+        /// screen, which can be one that never saved a turn, such as the one
+        /// shown after `/close`.
         pub fn liftResumeIntent(app: *App) void {
             for (app.child_agents.items) |child| {
                 if (child.agent.role != .subagent) continue;
@@ -3155,13 +4403,14 @@ pub fn Runtime(comptime App: type) type {
             const from = holder orelse return;
             const to = saved orelse return;
             if (from == to or app_session_runtime.Runtime(App).savedSessionId(from) != null) return;
+            const intent = from.session_persistence.resume_handoff_intent;
             from.session_persistence.resume_handoff_intent = .none;
-            to.session_persistence.resume_handoff_intent = .requested;
-            debug_trace.logf("host", "resume_intent_moved reason=unsaved_instance", .{});
+            to.session_persistence.resume_handoff_intent = intent;
+            debug_trace.logf("host", "resume_intent_moved reason=unsaved_instance intent={s}", .{@tagName(intent)});
         }
 
         fn noteResumeCandidate(agent: *AppAgent, holder: *?*AppAgent, saved: *?*AppAgent) void {
-            if (holder.* == null and agent.session_persistence.resume_handoff_intent == .requested) holder.* = agent;
+            if (holder.* == null and agent.session_persistence.resume_handoff_intent != .none) holder.* = agent;
             if (saved.* == null and app_session_runtime.Runtime(App).savedSessionId(agent) != null) saved.* = agent;
         }
 
@@ -3171,8 +4420,9 @@ pub fn Runtime(comptime App: type) type {
         /// when it is the first row (`tests/tla/agents_menu/spec/AgentsMenu.tla`
         /// CloseShowsRowAbove). Then stops and drops every subagent in the
         /// tree, each before the agent that started it. The instance's own
-        /// turn is cancelled; its teardown is the caller's.
-        fn closeTree(app: *App, root: *AppAgent, hosted: ?*ChildAgent, next: ?*ChildAgent, label: []const u8) !void {
+        /// turn is cancelled; its teardown is the caller's. Returns the prompts the tree's subagents dropped before
+        /// they started, which the caller counts in its one notice.
+        fn closeTree(app: *App, root: *AppAgent, hosted: ?*ChildAgent, next: ?*ChildAgent, label: []const u8) !DroppedPrompts {
             var tree: std.ArrayList(*ChildAgent) = .empty;
             defer tree.deinit(app.alloc);
             for (app.child_agents.items) |entry| {
@@ -3189,7 +4439,7 @@ pub fn Runtime(comptime App: type) type {
             stopSet(app, tree.items, root_host);
             root.worker.requestCancel();
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
-            dropSet(app, tree.items);
+            return dropSet(app, tree.items);
         }
 
         /// Stops and drops the subagents in `root`'s tree before a session
@@ -3200,8 +4450,9 @@ pub fn Runtime(comptime App: type) type {
         /// so its next open lists them again, and only the work they had
         /// running ends, as cancelled, owing no report. When one of them is
         /// on screen, `root` takes its place. Returns how many had work
-        /// running.
-        pub fn stopSubagentsForSwitch(app: *App, root: *AppAgent) !usize {
+        /// running and how many prompts they waited to send, which the switch
+        /// counts with `root`'s own in the new session's notice.
+        pub fn stopSubagentsForSwitch(app: *App, root: *AppAgent) !SwitchStop {
             var tree: std.ArrayList(*ChildAgent) = .empty;
             defer tree.deinit(app.alloc);
             var working: usize = 0;
@@ -3212,7 +4463,7 @@ pub fn Runtime(comptime App: type) type {
                     if (run.inFlight()) working += 1;
                 }
             }
-            if (tree.items.len == 0) return 0;
+            if (tree.items.len == 0) return .{};
             const hosted = hostedOf(app, root);
             if (inBranch(tree.items, app.agent_on_screen)) try show(app, hosted);
             // The root's host stops first, so no work the switch ends owes
@@ -3220,8 +4471,7 @@ pub fn Runtime(comptime App: type) type {
             const root_host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) root.session_persistence.subagent_host else null;
             stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "switch_stopped_subagents", .{}, "subagents={d} working={d}", .{ tree.items.len, working });
-            dropSet(app, tree.items);
-            return working;
+            return .{ .working = working, .dropped = dropSet(app, tree.items) };
         }
 
         /// The open instance after `child` in launch order, wrapping to the
@@ -3246,23 +4496,66 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones its worker
+        /// had queued and not started, which leave with it. Call once its worker was told to stop: a stopped worker
+        /// starts no queued prompt, so none it counts starts after. The close or the switch that drops it says so
+        /// once, for every agent it drops (R3.8). At exit, `discardChildSubmissions` counts the first kind for the
+        /// exit line instead.
+        fn dropPrompts(app: *App, agent: *AppAgent) DroppedPrompts {
+            return .{
+                .unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed"),
+                .queued = agent.worker.countPendingAcceptedUserPrompts(),
+            };
+        }
+
+        /// What an agent that leaves takes with it, in the one step both
+        /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
+        /// can take its address: a clipboard read it started finishes without
+        /// it, and a hook check it started stops, so its answer is dropped and
+        /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
+        /// HeldOnlyWhileOpen).
+        fn forgetAgent(app: *App, agent: *AppAgent) void {
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
+            if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
+        }
+
+        /// The open agent at address `key`: the first instance's while it is
+        /// open, or a subagent's or another instance's in the list. Null once
+        /// it closed. The one lookup of the agent a hook check belongs to
+        /// (`app_agent_runtime.gatedTarget`, `viewHookHoldsPick`).
+        pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
+            if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
+            for (app.child_agents.items) |child| {
+                if (@intFromPtr(&child.agent) == key) return &child.agent;
+            }
+            return null;
+        }
+
         /// Tears down hosted agent `child`, which no one else holds once its
         /// run's slot thread lets go, and drops it from the list. The slot
         /// thread still reads the agent's worker while it detaches from it, so
         /// the worker is told to stop, the slot lets go, and only then is the
-        /// agent freed. Its session closes either way.
-        pub fn dropHosted(app: *App, child: *ChildAgent) void {
+        /// agent freed. Its session closes either way. Returns the prompts it
+        /// dropped before they started, for its caller's one notice.
+        pub fn dropHosted(app: *App, child: *ChildAgent) DroppedPrompts {
             child.agent.worker.requestShutdown();
+            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             child.agent.managed_executions.shutdown();
             // A slot thread that never lets go leaves the agent allocated and
             // its worker whole, so it reads no freed memory, rather than
             // freezing the screen.
             const released = child.bound.waitReleased(releaseTimeoutMs());
+            const dropped = dropPrompts(app, &child.agent);
             const closed = if (released) visit(app, child, {}, shutdownInContext) else visit(app, child, {}, closeInContext);
             closed catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
             };
             if (!released) noteKept(child, "drop");
+            if (comptime @hasDecl(App, "writeProgramStatus")) {
+                var buffer: program_status.SubagentReportBuffer = undefined;
+                if (child.status_record.clear(&buffer, child.id)) |report| app.writeProgramStatus(report);
+            }
             {
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
                 defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
@@ -3276,13 +4569,15 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
-            if (!released) return;
+            forgetAgent(app, &child.agent);
+            if (!released) return dropped;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);
             if (child.profile.len > 0) app.alloc.free(child.profile);
             if (child.purpose.len > 0) app.alloc.free(child.purpose);
             app.alloc.free(child.id);
             app.alloc.destroy(child);
+            return dropped;
         }
 
         pub fn findChild(app: *App, id: []const u8) ?*ChildAgent {
@@ -3327,13 +4622,15 @@ pub fn Runtime(comptime App: type) type {
             endRun(run, outcome);
         }
 
-        /// The user stops a subagent's turn on its own screen (Esc, or
-        /// cancelling its approval or question) while it works for its
-        /// parent: the other agents' messages waiting in its queue are
-        /// dropped, and its parent's host drops those waiting there
-        /// (`subagent_tool_host.Runtime.userStopped`). A turn the user
-        /// started there has no parent's messages behind it.
+        /// The user stops a turn on its screen (Esc, cancelling its approval
+        /// or question, or a subagent card's cancel): the turn's own log
+        /// keeps the cancel, main's or a subagent's (D108). For a subagent's
+        /// turn while it works for its parent, the other agents' messages
+        /// waiting in its queue are dropped, and its parent's host drops
+        /// those waiting there (`subagent_tool_host.Runtime.userStopped`). A
+        /// turn the user started there has no parent's messages behind it.
         pub fn noteUserStop(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
@@ -3367,6 +4664,10 @@ pub fn Runtime(comptime App: type) type {
             noteLastEnd(app, agent, finished);
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             run.ended_as = finished.outcome;
+            // The parent hears why, such as a reply cut off at the output
+            // limit, in place of `agent_turn_failed`. A provider's own error
+            // the worker kept stays first.
+            if (run.failure == null) run.failure = types.turnFailureFor(finished);
             if (finished.outcome == .interrupted and agent.worker.handedOff(finished.turn_id)) {
                 run.handed_off = true;
                 debug_trace.eventf("host", "child_turn_handed_off", .{}, "agent={s} work_id={s} turn_id={d}", .{ run.child_id, run.work_id, finished.turn_id });
@@ -3443,6 +4744,9 @@ pub fn Runtime(comptime App: type) type {
         pub fn noteChildWaiting(app: *App, agent: *AppAgent, status: types.RouteRecoveryStatus) void {
             if (agent.role != .subagent) return;
             const child = hostedOf(app, agent) orelse return;
+            // The view's copy is ordered by this stamp, so a newer wait can
+            // never take an older one's place.
+            notePromptAsked(app, agent, .wait);
             const host = hostOf(app, child) orelse return;
             const first = if (agent.child_run) |*run| first: {
                 run.waits +|= 1;
@@ -3453,6 +4757,17 @@ pub fn Runtime(comptime App: type) type {
             // The part the parent can use, without the keys for the user.
             const text = status.text.slice();
             host.noteChildWaiting(child.id, child.displayName(), if (std.mem.find(u8, text, " \u{b7} ")) |at| text[0..at] else text, resend);
+        }
+
+        /// Posts one note for a subagent's question prompt that only the
+        /// person can answer, so main hears of it and can tell the person
+        /// (`R3.8`).
+        pub fn noteChildQuestionPrompt(app: *App, agent: *AppAgent, source: worker_runtime.QuestionPromptSource) void {
+            if (agent.role != .subagent) return;
+            const child = hostedOf(app, agent) orelse return;
+            const host = hostOf(app, child) orelse return;
+            const reason = questionNoteReason(source, agentWaitsForSignIn(app, agent)) orelse return;
+            host.noteChildNeedsUser(child.id, child.displayName(), reason);
         }
 
         /// A hosted subagent's tool events reach the app instead of its
@@ -3525,19 +4840,63 @@ pub fn Runtime(comptime App: type) type {
         /// ownership of `run`, which `app.alloc` owns. The child's turns take
         /// their effort from the admission and use ultrafast only when both main
         /// and the admission have it; every other setting follows main's. Call
-        /// on the main loop while the child is idle.
-        pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) void {
+        /// on the main loop while the child is idle. On an error the child is
+        /// unchanged and the caller still owns `run`.
+        pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
+            // Worker-owned memory uses the C allocator, matching worker deinit.
+            const settings = try (firstInstance(app) orelse &app.main_agent).worker.childTurnSettings(
+                std.heap.c_allocator,
+                .{
+                    .effort = run.admission.effort,
+                    .fast_mode = child.agent.worker.fastMode(),
+                    .ultrafast_allowed = run.admission.ultrafast_mode,
+                },
+            );
+            child.agent.worker.adoptTurnSettings(std.heap.c_allocator, settings);
             if (child.agent.child_run) |*previous| previous.deinit(app.alloc);
-            var settings = (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings;
-            settings.effort = run.admission.effort;
-            // Its own fast mode, not main's.
-            settings.fast_mode = child.agent.worker.agent_turn_settings.fast_mode;
-            settings.ultrafast_mode = settings.ultrafast_mode and run.admission.ultrafast_mode;
-            child.agent.worker.agent_turn_settings = settings;
             var owned = run;
             // Its tool calls and hooks name it, as a subagent turn's do.
             if (owned.subagent_id == 0) owned.subagent_id = debug_trace.nextSubagentId();
+            setProgramIdentity(app, child, &owned);
             child.agent.child_run = owned;
+        }
+
+        /// Gives `run` what the programs its tools start get (`child_env`):
+        /// the chat at the top of `child`'s tree and `child`'s names below it.
+        fn setProgramIdentity(app: *App, child: *const ChildAgent, run: *agents.ChildRun) void {
+            const chat = app_session_runtime.Runtime(App).activeSessionId(rootInstance(app, child)) orelse "";
+            const chat_copy = app.alloc.dupe(u8, chat) catch {
+                debug_trace.logf("host", "subagent run without program identity agent={s} err=OutOfMemory: its programs name no chat", .{child.id});
+                return;
+            };
+            const path = agentPath(app, child) catch {
+                app.alloc.free(chat_copy);
+                debug_trace.logf("host", "subagent run without program identity agent={s} err=OutOfMemory: its programs name no chat", .{child.id});
+                return;
+            } orelse blk: {
+                debug_trace.logf("host", "subagent run without agent path agent={s}: a subagent in its tree has no name, so its programs name only the chat", .{child.id});
+                break :blk @as([]u8, &.{});
+            };
+            app.alloc.free(run.program_chat_id);
+            app.alloc.free(run.program_agent_path);
+            run.program_chat_id = chat_copy;
+            run.program_agent_path = path;
+        }
+
+        /// `child`'s names below the instance at the top of its tree, joined
+        /// by `/` as `fx session <id>/<names>` takes them: `reviewer/helper`
+        /// for the subagent that `reviewer` started. Null when one of them
+        /// has no name. The caller owns the result.
+        fn agentPath(app: *App, child: *const ChildAgent) Allocator.Error!?[]u8 {
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(app.alloc);
+            var current: ?*const ChildAgent = child;
+            while (current) |agent| : (current = parentSubagent(app, agent)) {
+                if (agent.name.len == 0) return null;
+                try names.append(app.alloc, agent.name);
+            }
+            std.mem.reverse([]const u8, names.items);
+            return try std.mem.join(app.alloc, "/", names.items);
         }
 
         /// Saves and closes `agent`'s session. When the user quit from this
@@ -3566,14 +4925,21 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Stops `agent` and closes its session: its worker stops and is
-        /// joined, its finished turns are saved, and its session closes. It
-        /// frees nothing a slot thread may still read, so it also runs for an
-        /// agent whose slot thread has not let go.
+        /// joined, its cache warming stops, its finished turns are saved, and
+        /// its session closes. It frees nothing a slot thread may still read,
+        /// so it also runs for an agent whose slot thread has not let go.
         fn closeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.worker.requestShutdown();
+            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
             agent.managed_executions.shutdown();
             if (agent.worker_thread) |thread| thread.join();
             agent.worker_thread = null;
+            // Only the agent's own worker arms the warmer, and it is joined, so
+            // no ping goes out for a closed agent, nor after fx frees the
+            // providers its pings use. A slot thread that has not let go reads
+            // the worker, never the warmer.
+            agent.session.closeCacheWarmer();
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
             };
@@ -3584,8 +4950,16 @@ pub fn Runtime(comptime App: type) type {
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
+            if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
+            // Its waiting prompt and the ones held behind it never reached its worker. Their image snapshot
+            // files go with them, unless Up history names them (R3.9).
+            _ = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
             agent.worker.deinit(std.heap.c_allocator);
-            app.clearPendingImages(agent);
+            // Only `agent`'s own images. The composer's image tokens are the
+            // draft of the agent on screen, never this one's: a close shows
+            // another agent first. `app.clearPendingImages` would clear them.
+            image_attachments.discardImageSnapshots(app.alloc, agent.pending_images.items);
+            for (agent.pending_images.items) |image| types.freeImageAttachment(app.alloc, image);
             agent.pending_images.deinit(app.alloc);
             agent.session_title.deinit(app.alloc);
             app_session_runtime.Runtime(App).deinitPersistence(app, agent);
@@ -3606,6 +4980,12 @@ pub fn Runtime(comptime App: type) type {
         /// first. A child whose slot thread still holds its worker stays
         /// allocated, as `shutdownChildren` kept it.
         pub fn deinitChildren(app: *App) void {
+            // A lent prompt is swapped into the view that shows it, so it
+            // must be back with the child that owns its bytes before that
+            // child's screen is freed.
+            _ = returnWaitCard(app);
+            _ = returnQuestion(app);
+            _ = returnApproval(app);
             for (app.child_agents.items) |child| {
                 if (child.bound.held()) {
                     debug_trace.logf("host", "child_kept child={s} at=deinit reason=slot_thread_holds_worker", .{child.id});
@@ -3633,23 +5013,47 @@ test "a slot thread's hand-off returns once the main loop takes it" {
     var cancel = std.atomic.Value(bool).init(false);
     // The loop side never runs here, so the turn is never read.
     var post = Post{ .turn = undefined };
+    var stopping = std.atomic.Value(bool).init(false);
     const Loop = struct {
-        fn take(box: *Handoffs) void {
-            while (true) {
-                box.mutex.lockUncancelable(io_mod.getIo());
-                if (box.posts.pop()) |taken| {
-                    taken.settle(.taken);
-                    box.mutex.unlock(io_mod.getIo());
-                    return;
-                }
-                box.mutex.unlock(io_mod.getIo());
-                io_mod.sleep(std.time.ns_per_ms);
-            }
+        box: *Handoffs,
+        stop: *const std.atomic.Value(bool),
+
+        pub fn done(self: @This()) bool {
+            return self.stop.load(.acquire) or self.box.posts.items.len > 0;
+        }
+
+        /// Takes the post once `postAndWait` queues it, which broadcasts
+        /// `changed`. A post that never shows cancels the hand-off, so the
+        /// test fails instead of waiting forever.
+        fn take(box: *Handoffs, stop: *const std.atomic.Value(bool), give_up: *std.atomic.Value(bool)) void {
+            const io = io_mod.getIo();
+            box.mutex.lockUncancelable(io);
+            defer box.mutex.unlock(io);
+            const posted = cond_wait.waitUntil(io, &box.changed, &box.mutex, subagent_tool_host.test_wait_limit, @This(){ .box = box, .stop = stop }) catch false;
+            if (posted) if (box.posts.pop()) |taken| return taken.settle(.taken);
+            give_up.store(true, .seq_cst);
         }
     };
-    const thread = try std.Thread.spawn(.{}, Loop.take, .{&handoffs});
-    try postAndWait(&handoffs, &post, &cancel);
-    thread.join();
+    // The post goes in only once the loop waits, so the loop takes it only
+    // through the broadcast `postAndWait` sends with it.
+    var loop_waits: cond_wait.TestWaker = .{ .condition = &handoffs.changed, .mutex = &handoffs.mutex };
+    loop_waits.watch();
+    defer loop_waits.unwatch();
+    // The loop thread joins once when this block ends, so a failing step below
+    // cannot leave it running: a failed step sets `stopping` and wakes the
+    // loop's wait before the join.
+    {
+        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping, &cancel });
+        defer thread.join();
+        errdefer {
+            handoffs.mutex.lockUncancelable(io_mod.getIo());
+            stopping.store(true, .release);
+            handoffs.changed.broadcast(io_mod.getIo());
+            handoffs.mutex.unlock(io_mod.getIo());
+        }
+        loop_waits.waiting.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit) catch return error.LoopNeverWaited;
+        try postAndWait(&handoffs, &post, &cancel);
+    }
     try std.testing.expectEqual(Post.State.taken, post.state.load(.acquire));
 }
 
@@ -3667,6 +5071,16 @@ test "a hand-off withdrawn on cancel, or posted after shutdown, never reaches th
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.items.len);
 }
 
+test "a run the agent's worker refused for fx's restart hears that cause, not a failure" {
+    var handoffs: Handoffs = .{};
+    defer handoffs.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var post = Post{ .turn = undefined };
+    // The main loop settled it as `takePosts` does for the refusal.
+    post.settle(.restarting);
+    try std.testing.expectError(error.ReceiverRestarting, postAndWait(&handoffs, &post, &cancel));
+}
+
 test "a hand-off whose cancel is already set is never queued for the main loop" {
     // The list allocates on its first append, so capacity 0 shows that no post was ever queued.
     var handoffs: Handoffs = .{};
@@ -3678,7 +5092,9 @@ test "a hand-off whose cancel is already set is never queued for the main loop" 
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.capacity);
 }
 
-test "the cancel a run's wait repeats ends the question that run waits on" {
+/// Runs a question beside the cancel of the run that waits on it; `starter`
+/// starts the asker and the waiter.
+fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -3727,21 +5143,42 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
 
     var answered = std.atomic.Value(bool).init(false);
     var returned: std.Io.Event = .unset;
-    const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
     var outcome: agents.ChildRunCompletion.Outcome = .completed;
-    const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
-    const opened = Side.questionOpens(&worker);
-    cancel.store(true, .seq_cst);
-    const ended = opened and testing_event.setInTime(&returned);
-    // A question that stayed open is released, so the test fails instead of hanging.
-    if (!ended) worker.requestStop();
-    completion.finish(.cancelled);
-    waiter.join();
-    asker.join();
+    var opened = false;
+    var ended = false;
+    // Both threads join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const asker = try starter.spawn(Side.ask, .{ &worker, &entries, &answered, &returned });
+        defer asker.join();
+        // The asker waits until an answer or a stop, so a failed waiter start
+        // must stop it before its join.
+        errdefer worker.requestStop();
+        const waiter = try starter.spawn(Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        defer waiter.join();
+        opened = Side.questionOpens(&worker);
+        cancel.store(true, .seq_cst);
+        ended = opened and testing_event.setInTime(&returned);
+        // A question that stayed open is released, so the test fails instead of hanging.
+        if (!ended) worker.requestStop();
+        completion.finish(.cancelled);
+    }
     try std.testing.expect(opened);
     try std.testing.expect(ended);
     try std.testing.expect(!answered.load(.acquire));
     try std.testing.expectEqual(agents.ChildRunCompletion.Outcome.cancelled, outcome);
+}
+
+test "the cancel a run's wait repeats ends the question that run waits on" {
+    var starter: testing_threads.Starter = .{};
+    try cancelBesideQuestion(&starter);
+}
+
+test "a waiter that cannot start still ends the asker's question" {
+    // The asker blocks until an answer or a stop, so the failed waiter start
+    // must stop it, or the asker's join never returns.
+    var starter: testing_threads.Starter = .{ .fail_at = 1 };
+    try std.testing.expectError(error.SystemResources, cancelBesideQuestion(&starter));
 }
 
 test "the switch list follows the registry's start order, with an unlisted agent kept after it" {

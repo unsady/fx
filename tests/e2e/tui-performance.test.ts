@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -24,7 +25,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
-  turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 
 const ENABLED = process.env.FX_TUI_PERFORMANCE === "1";
@@ -36,19 +37,23 @@ const SAMPLES = 50;
 const LOCAL_BUDGETS_MS = { p50: 8, p90: 12, p95: 17 } as const;
 const BACKGROUND_WORK_BUDGETS_MS = { p50: 12, p90: 17, p95: 17 } as const;
 const EXTERNAL_REFRESH_BUDGETS_MS = { p50: 17, p90: 17, p95: 17 } as const;
-const APP_PANE_BUDGETS_MS = { p50: 12, p90: 17, p95: 17 } as const;
 const ACTIVE_TURN_DESCRIPTOR_BUDGET = 7;
 const TIMEOUT = 60_000;
+const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
+// After the query, a frame repaints only the changed cells. The first row the
+// query changes is drawn whole; the rows under it change only their digits,
+// and the count of `↓ 139 more` too.
+const SKILLS_QUERY_TAPE_MARKER = "needle-skill-002";
 
 const LOCAL_MENU_ACTIONS = [
-  { name: "helpOpen", command: "/help", marker: "Commands " },
+  { name: "helpOpen", command: "/help", marker: "[All]  General" },
   { name: "settingsOpen", command: "/settings", marker: "Settings" },
-  { name: "modelOpen", command: "/model", marker: "Models " },
+  { name: "modelOpen", command: "/model", marker: "models" },
   { name: "resumeOpen", command: "/resume", marker: "Sessions " },
-  { name: "mcpOpen", command: "/mcp", marker: "MCP servers" },
-  { name: "usageOpen", command: "/usage", marker: "usage: API key" },
+  { name: "mcpOpen", command: "/mcp", marker: "no MCP servers." },
+  { name: "usageOpen", command: "/usage", marker: "Usage: API key" },
   { name: "statuslineOpen", command: "/statusline", marker: "Status line" },
-  { name: "workspaceOpen", command: "/workspace", marker: "enter use" },
+  { name: "workspaceOpen", command: "/workspace", marker: "Additional directories" },
 ] as const;
 
 const MEASURED_ACTION_NAMES = [
@@ -70,10 +75,6 @@ const MEASURED_ACTION_NAMES = [
 ] as const;
 
 const INFORMATIONAL_PANE_ACTION_NAMES = new Set<string>();
-
-const APP_PANE_ACTION_NAMES = new Set<string>([
-  ...LOCAL_MENU_ACTIONS.map((action) => action.name),
-]);
 
 type Samples = {
   firstPaint: number[];
@@ -139,11 +140,15 @@ function readCompleteTape(path: string): TapeFrame[] {
   throw lastError;
 }
 
+function stripTerminalEscapes(text: string): string {
+  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+}
+
 function frameLatency(
   frames: readonly TapeFrame[],
   fromIndex: number,
   contentMarker?: string,
-): { firstPaint: number; contentReady: number } {
+): { firstPaint: number; contentReady: number } | undefined {
   const inputIndex = frames.findIndex((frame, index) =>
     index >= fromIndex && frame.kind === 2
   );
@@ -161,10 +166,15 @@ function frameLatency(
     firstPaint ??= elapsed;
     lastPaint = elapsed;
     output += frame.payload.toString("utf8");
-    if (contentMarker !== undefined && output.includes(contentMarker)) {
+    if (
+      contentMarker !== undefined &&
+      (output.includes(contentMarker) || stripTerminalEscapes(output).includes(contentMarker))
+    ) {
       return { firstPaint, contentReady: elapsed };
     }
   }
+  // A marker that is not on the tape yet is not a result: the caller re-reads.
+  if (contentMarker !== undefined) return undefined;
   if (firstPaint !== undefined && lastPaint !== undefined) {
     return { firstPaint, contentReady: lastPaint };
   }
@@ -182,31 +192,23 @@ async function measureAction(
   const fromIndex = readCompleteTape(tapePath).length;
   action();
   await waitReady();
-  return frameLatency(readCompleteTape(tapePath), fromIndex, contentMarker);
-}
-
-async function measurePaneAction(
-  action: () => void,
-  waitReady: () => Promise<unknown>,
-): Promise<{ firstPaint: number; contentReady: number }> {
-  const started = performance.now();
-  action();
-  await waitReady();
-  const elapsed = Math.ceil(performance.now() - started);
-  return { firstPaint: elapsed, contentReady: elapsed };
-}
-
-async function waitForPaneChange(
-  session: TmuxSession,
-  before: string,
-  timeoutMs = TIMEOUT,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await session.capturePane() !== before) return;
+  // fx writes each tape frame after handing the bytes to the terminal, and the
+  // default tape has no per-frame ready signal, so the re-read is bounded.
+  const deadline = Date.now() + TAPE_FRAME_WAIT_TIMEOUT_MS;
+  let lastError: unknown;
+  while (true) {
+    try {
+      const latency = frameLatency(readCompleteTape(tapePath), fromIndex, contentMarker);
+      if (latency !== undefined) return latency;
+      lastError = new Error(
+        `recording did not contain content-ready stdout after input; marker=${JSON.stringify(contentMarker)}`,
+      );
+    } catch (error) {
+      lastError = error;
+    }
+    if (Date.now() >= deadline) throw lastError;
     await Bun.sleep(1);
   }
-  throw new Error("terminal pane did not change after input");
 }
 
 async function waitForPaneText(
@@ -428,7 +430,7 @@ function sendOverlappingSkillCommands(
   session: TmuxSession,
   newestSkill: string,
 ): void {
-  execFileSync("tmux", [
+  session.run([
     "send-keys", "-t", session.name, "-l", "--", "/skills",
     ";", "send-keys", "-t", session.name, "Enter",
     ";", "send-keys", "-t", session.name, "-l", "--",
@@ -444,7 +446,7 @@ test.skipIf(!tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -460,13 +462,13 @@ test.skipIf(!tmuxAvailable())(
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
-      await session.waitForText("Skills 289", TIMEOUT);
-      await closeSurface(session, "Skills ");
+      await session.waitForText("↓ 284 more", TIMEOUT);
+      await closeSurface(session, "skills   < All >");
 
       const newest = writeGenerationSkill(fixture.generationSkillPath, 999);
       sendOverlappingSkillCommands(session, newest);
       await session.waitForText(newest, TIMEOUT);
-      await session.waitForText("Skills 289", TIMEOUT);
+      await session.waitForText("↓ 284 more", TIMEOUT);
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     } finally {
@@ -487,7 +489,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: undefined,
@@ -510,6 +512,8 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Submit without an optional home directory.");
       const pane = await active.waitForText("MISSING_HOME_PROMPT_OK", 5_000);
       expect(pane).not.toContain("HomeNotSet");
+      // With no HOME the chat cannot be saved, and fx says so in words (RULES R3.8).
+      expect(pane).toContain("Sessions are not saved: HOME is not set");
       expect(noHomeGateway.requestCount()).toBe(1);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     } finally {
@@ -535,7 +539,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -551,8 +555,8 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/skills");
-      await active.waitForText("Skills 289", TIMEOUT);
-      await closeSurface(active, "Skills ");
+      await active.waitForText("↓ 284 more", TIMEOUT);
+      await closeSurface(active, "skills   < All >");
 
       writeFileSync(
         join(candidate, "SKILL.md"),
@@ -560,7 +564,7 @@ test.skipIf(!tmuxAvailable())(
       );
       await active.sendText("/skills");
       const refreshed = await active.waitForText("late-skill", TIMEOUT);
-      expect(refreshed).toContain("Skills 290");
+      expect(refreshed).toContain("↓ 285 more");
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
@@ -593,7 +597,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: linkedHome,
@@ -615,12 +619,16 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       active.sendLiteralImmediate("$global");
       await active.waitForText("global-skill", TIMEOUT);
-      await closeSurface(active, "Skills ");
+      await closeSurface(active, "skills   < All >");
 
       sendOverlappingSkillCommands(active, "global-skill");
       await active.waitForText("global-skill", 5_000);
-      await active.waitForText("Skills 290", 5_000);
-      await closeSurface(active, "Skills ");
+      await closeSurface(active, "skills   <");
+      // `/skills show` scrolls to its skill; from the top, the more row
+      // counts the whole catalog: 5 shown and 285 below.
+      await active.sendText("/skills");
+      await active.waitForText("↓ 285 more", 5_000);
+      await closeSurface(active, "skills   <");
 
       await active.sendText("Submit after canonical home refresh.");
       await active.waitForText("SYMLINKED_HOME_PROMPT_OK", TIMEOUT);
@@ -697,7 +705,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -805,6 +813,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           cycle + 1,
         );
         await session.sendLiteralText("/skills");
+        await session.waitForPane((pane) => composerContains(pane, "/skills"), TIMEOUT);
         const open = await measureAction(
           fixture.tapePath,
           () => session!.sendKeysImmediate(["Enter"]),
@@ -814,8 +823,8 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         const query = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("needle"),
-          () => session!.waitForText("Skills 144", TIMEOUT),
-          "Skills 144",
+          () => session!.waitForText("↓ 139 more", TIMEOUT),
+          SKILLS_QUERY_TAPE_MARKER,
         );
         session.sendKeysImmediate(["Escape"]);
         await session.waitForComposer(TIMEOUT);
@@ -859,8 +868,9 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         const slashOpen = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("/"),
-          () => session!.waitForText("Results ", TIMEOUT),
-          "Results ",
+          // The first command's description marks the menu's first rows.
+          () => session!.waitForText("show available slash commands", TIMEOUT),
+          "show available slash commands",
         );
         const slashQuery = await measureAction(
           fixture.tapePath,
@@ -870,9 +880,9 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
               pane.includes("show available slash commands"),
             TIMEOUT,
           ),
-          "┃ /he",
+          "show available slash commands",
         );
-        await closeSurface(session, "Results ");
+        await closeSurface(session, "show available slash commands");
         if (cycle >= WARMUPS) {
           appendMeasured(samples.slashOpen, slashOpen);
           appendMeasured(samples.slashQuery, slashQuery);
@@ -883,16 +893,16 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         const dollarOpen = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("$"),
-          () => session!.waitForText("Skills 289", TIMEOUT),
-          "Skills 289",
+          () => session!.waitForText("↓ 284 more", TIMEOUT),
+          "↓ 284 more",
         );
         const dollarQuery = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("needle"),
-          () => session!.waitForText("Skills 144", TIMEOUT),
-          "Skills 144",
+          () => session!.waitForText("↓ 139 more", TIMEOUT),
+          SKILLS_QUERY_TAPE_MARKER,
         );
-        await closeSurface(session, "Skills ");
+        await closeSurface(session, "skills   < All >");
         if (cycle >= WARMUPS) {
           appendMeasured(samples.dollarOpen, dollarOpen);
           appendMeasured(samples.dollarQuery, dollarQuery);
@@ -913,10 +923,13 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       for (const action of LOCAL_MENU_ACTIONS) {
         for (let cycle = 0; cycle < WARMUPS + SAMPLES; cycle += 1) {
           await session.sendLiteralText(action.command);
+          await session.waitForPane((pane) => composerContains(pane, action.command), TIMEOUT);
           const before = await session.capturePane();
-          const open = await measurePaneAction(
+          const open = await measureAction(
+            fixture.tapePath,
             () => session!.sendKeysImmediate(["Enter"]),
             () => waitForPaneText(session!, action.marker, before),
+            action.marker,
           );
           await closeSurface(session, action.marker);
           if (cycle >= WARMUPS) appendMeasured(samples[action.name], open);
@@ -936,7 +949,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         if (cycle >= WARMUPS) appendMeasured(samples.questionNavigate, navigation);
       }
       session.sendKeysImmediate(["2"]);
-      await session.waitForPane((pane) => pane.includes("PERF_QUESTION_DONE") && turnSettled(pane), TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_QUESTION_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("Open the performance approval.");
@@ -952,18 +965,18 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         if (cycle >= WARMUPS) appendMeasured(samples.approvalNavigate, navigation);
       }
       session.sendKeysImmediate(["3"]);
-      await session.waitForPane((pane) => pane.includes("PERF_APPROVAL_DONE") && turnSettled(pane), TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_APPROVAL_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("Start the performance terminal.");
       await session.waitForText("PERF_TERMINAL_READY", TIMEOUT);
       session.sendKeysImmediate(["1"]);
-      await session.waitForPane((pane) => pane.includes("PERF_TERMINAL_AGENT_READY") && turnSettled(pane), TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_TERMINAL_AGENT_READY", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Close the performance terminal.");
       await session.waitForText("shell stop", TIMEOUT);
       session.sendKeysImmediate(["1"]);
-      await session.waitForPane((pane) => pane.includes("PERF_TERMINAL_CLOSED") && turnSettled(pane), TIMEOUT);
+      await session.waitForReplyAndTurnEnd("PERF_TERMINAL_CLOSED", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const resourcesBefore = await waitForResourceStability(pid);
       expect(resourcesBefore.threads - preFeatureResources.threads).toBeLessThanOrEqual(2);
@@ -979,9 +992,6 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       const resourcesAfter = await waitForResourceQuiescence(pid, resourcesBefore);
       const report = {
         boundary: "recorded application stdin frame to recorded stdout frame",
-        boundaryExceptions: {
-          catalogMenus: "user input dispatch to changed exclusive catalog pane",
-        },
         buildMode: "ReleaseSafe",
         warmups: WARMUPS,
         measuredSamples: SAMPLES,
@@ -997,7 +1007,6 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           local: LOCAL_BUDGETS_MS,
           backgroundWork: BACKGROUND_WORK_BUDGETS_MS,
           externalRefresh: EXTERNAL_REFRESH_BUDGETS_MS,
-          appPane: APP_PANE_BUDGETS_MS,
         },
         informationalActions: [...INFORMATIONAL_PANE_ACTION_NAMES],
         results: Object.fromEntries(
@@ -1017,9 +1026,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
       if (reportPath) writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 
       for (const [name, values] of Object.entries(samples)) {
-        const actionBudget = APP_PANE_ACTION_NAMES.has(name)
-          ? APP_PANE_BUDGETS_MS
-          : name === "skillsOpen" || name === "loginOpen"
+        const actionBudget = name === "skillsOpen" || name === "loginOpen"
           ? EXTERNAL_REFRESH_BUDGETS_MS
           : name === "fullScrollCacheMiss"
           ? BACKGROUND_WORK_BUDGETS_MS
@@ -1028,7 +1035,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           const measured = summary(distribution);
           expect(measured.count).toBe(SAMPLES);
           if (INFORMATIONAL_PANE_ACTION_NAMES.has(name)) continue;
-          const budget = APP_PANE_ACTION_NAMES.has(name) || name === "fullScrollCacheMiss"
+          const budget = name === "fullScrollCacheMiss"
             ? actionBudget
             : distribution === values.firstPaint
             ? LOCAL_BUDGETS_MS
@@ -1074,7 +1081,7 @@ test.skipIf(!LIVE_ENABLED || !tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -1103,7 +1110,7 @@ test.skipIf(!LIVE_ENABLED || !tmuxAvailable())(
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("/skills");
-      await session.waitForText("Skills 289", TIMEOUT);
+      await session.waitForText("↓ 284 more", TIMEOUT);
       session.sendKeysImmediate(["Escape"]);
       await session.waitForComposer(TIMEOUT);
 
@@ -1124,3 +1131,133 @@ test.skipIf(!LIVE_ENABLED || !tmuxAvailable())(
   },
   180_000,
 );
+
+describe("tape helpers", () => {
+  function tapeFrames(rows: { kind: number; deltaMs: number; text: string }[]): TapeFrame[] {
+    return rows.map((row, offset) => ({
+      index: offset + 1,
+      deltaMs: row.deltaMs,
+      kind: row.kind,
+      payload: Buffer.from(row.text),
+    }));
+  }
+
+  test("stripTerminalEscapes removes CSI sequences with SGR, colons, private markers, and intermediates", () => {
+    expect(stripTerminalEscapes("\x1b[1;31mred\x1b[0m")).toBe("red");
+    expect(stripTerminalEscapes("\x1b[38:2::255:0:0m[All]")).toBe("[All]");
+    expect(stripTerminalEscapes("\x1b[>4;2m[All]")).toBe("[All]");
+    expect(stripTerminalEscapes("\x1b[0 q[All]")).toBe("[All]");
+  });
+
+  test("stripTerminalEscapes removes OSC sequences ended by BEL or by ST", () => {
+    expect(stripTerminalEscapes("\x1b]0;title\x07[All]")).toBe("[All]");
+    expect(stripTerminalEscapes("[All]\x1b]7501;state=idle\x1b\\")).toBe("[All]");
+  });
+
+  test("frameLatency reports a marker that is in the first paint", () => {
+    const frames = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/help" },
+      { kind: 1, deltaMs: 3, text: "[All]  General" },
+      { kind: 1, deltaMs: 9, text: "tail" },
+    ]);
+    expect(frameLatency(frames, 0, "[All]  General")).toEqual({ firstPaint: 3, contentReady: 3 });
+  });
+
+  test("frameLatency waits for a marker in a later paint and reports that paint's time", () => {
+    const partial = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/skills" },
+      { kind: 1, deltaMs: 2, text: "skills header" },
+    ]);
+    expect(frameLatency(partial, 0, "generation-skill-1")).toBeUndefined();
+
+    const complete = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/skills" },
+      { kind: 1, deltaMs: 2, text: "skills header" },
+      { kind: 1, deltaMs: 25, text: "generation-skill-1" },
+      { kind: 1, deltaMs: 10, text: "late tail" },
+    ]);
+    expect(frameLatency(complete, 0, "generation-skill-1")).toEqual({ firstPaint: 2, contentReady: 27 });
+  });
+
+  test("frameLatency matches a marker that an escape splits in the raw bytes", () => {
+    const frames = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/help" },
+      { kind: 1, deltaMs: 4, text: "[All]\x1b[38:2::255:0:0m  General" },
+      { kind: 1, deltaMs: 5, text: "tail" },
+    ]);
+    expect(frameLatency(frames, 0, "[All]  General")).toEqual({ firstPaint: 4, contentReady: 4 });
+  });
+
+  test("frameLatency returns no result when the marker never appears", () => {
+    const frames = tapeFrames([
+      { kind: 2, deltaMs: 0, text: "/help" },
+      { kind: 1, deltaMs: 2, text: "unrelated" },
+    ]);
+    expect(frameLatency(frames, 0, "MARKER_THAT_NEVER_APPEARS")).toBeUndefined();
+  });
+
+  function tapeHeader(): Buffer {
+    return Buffer.concat([
+      Buffer.from("FXTP\x01", "binary"),
+      Buffer.alloc(2 + 2 + 8),
+      Buffer.from([0]),
+    ]);
+  }
+
+  function tapeFrameBytes(kind: number, deltaMs: number, text: string): Buffer {
+    const payload = Buffer.from(text);
+    const head = Buffer.alloc(9);
+    head.writeInt32LE(deltaMs, 0);
+    head.writeUInt8(kind, 4);
+    head.writeUInt32LE(payload.length, 5);
+    return Buffer.concat([head, payload]);
+  }
+
+  test("measureAction returns the latency of a marker written late, after a half-written tail", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const marker = tapeFrameBytes(1, 3, "[All]  General");
+      const latency = await measureAction(
+        tapePath,
+        () => {
+          appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+          appendFileSync(tapePath, tapeFrameBytes(1, 2, "skills header"));
+          appendFileSync(tapePath, marker.subarray(0, 12));
+          late = setTimeout(() => appendFileSync(tapePath, marker.subarray(12)), 5);
+        },
+        async () => {},
+        "[All]  General",
+      );
+      expect(latency).toEqual({ firstPaint: 2, contentReady: 5 });
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction throws naming the marker when the tape never gets it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const started = Date.now();
+      await expect(
+        measureAction(
+          tapePath,
+          () => {
+            appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+            appendFileSync(tapePath, tapeFrameBytes(1, 2, "unrelated"));
+          },
+          async () => {},
+          "MARKER_THAT_NEVER_APPEARS",
+        ),
+      ).rejects.toThrow("MARKER_THAT_NEVER_APPEARS");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TAPE_FRAME_WAIT_TIMEOUT_MS);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

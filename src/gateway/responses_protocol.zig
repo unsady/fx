@@ -1,7 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
-const model_provider = @import("../core/config/model_provider.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const types = @import("../core/shared/types.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -9,6 +8,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const served_model = @import("../core/config/served_model.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
     const source = replay orelse return null;
@@ -32,7 +32,7 @@ pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay
         const keep = if (std.mem.eql(u8, kind, "reasoning")) reasoning else if (std.mem.eql(u8, kind, "message")) text else return error.InvalidProviderState;
         if (!keep) continue;
         if (count > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-        std.json.Stringify.value(item, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(item, &out.writer) catch return error.OutOfMemory;
         count += 1;
     }
     if (count == 0) return null;
@@ -80,7 +80,7 @@ pub fn writeInput(
                 var first_part = true;
                 if (message.content) |content| if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"input_text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     first_part = false;
                 };
@@ -138,7 +138,7 @@ pub fn writeInput(
                         }
                         if (!std.mem.eql(u8, kind.string, "reasoning")) return error.InvalidProviderState;
                         try writeComma(writer, &first);
-                        try std.json.Stringify.value(item, .{}, writer);
+                        try text_utils.writeJsonCompact(item, writer);
                     }
                 }
                 if (span_end) |end| {
@@ -149,22 +149,22 @@ pub fn writeInput(
                 for (message.tool_calls) |call| {
                     try writeComma(writer, &first);
                     try writer.writeAll("{\"type\":\"function_call\",\"call_id\":");
-                    try std.json.Stringify.value(ids.resolve(call.id), .{}, writer);
+                    try text_utils.writeJsonCompact(ids.resolve(call.id), writer);
                     try writer.writeAll(",\"name\":");
-                    try std.json.Stringify.value(call.name, .{}, writer);
+                    try text_utils.writeJsonCompact(call.name, writer);
                     try writer.writeAll(",\"arguments\":");
-                    try std.json.Stringify.value(call.arguments_json, .{}, writer);
+                    try text_utils.writeJsonCompact(call.arguments_json, writer);
                     try writer.writeByte('}');
                 }
             },
             .tool => {
                 try writeComma(writer, &first);
                 try writer.writeAll("{\"type\":\"function_call_output\",\"call_id\":");
-                try std.json.Stringify.value(ids.resolve(message.tool_call_id orelse ""), .{}, writer);
+                try text_utils.writeJsonCompact(ids.resolve(message.tool_call_id orelse ""), writer);
                 try writer.writeAll(",\"output\":");
                 const tool_images = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
                 if (tool_images.len == 0) {
-                    try std.json.Stringify.value(message.content orelse "", .{}, writer);
+                    try text_utils.writeJsonCompact(message.content orelse "", writer);
                 } else {
                     const failed = message.tool_result_status == .failure;
                     const text = if (failed) try scratch_alloc.print("Tool error: {s}", .{message.content orelse ""}) else message.content orelse "";
@@ -172,7 +172,7 @@ pub fn writeInput(
                     try writer.writeByte('[');
                     if (text.len > 0) {
                         try writer.writeAll("{\"type\":\"input_text\",\"text\":");
-                        try std.json.Stringify.value(text, .{}, writer);
+                        try text_utils.writeJsonCompact(text, writer);
                         try writer.writeByte('}');
                     }
                     for (tool_images, 0..) |image, index| {
@@ -181,7 +181,7 @@ pub fn writeInput(
                         defer scratch_alloc.free(url);
                         if (index > 0 or text.len > 0) try writer.writeByte(',');
                         try writer.writeAll("{\"type\":\"input_image\",\"image_url\":");
-                        try std.json.Stringify.value(url, .{}, writer);
+                        try text_utils.writeJsonCompact(url, writer);
                         try writer.writeByte('}');
                         try budget.check();
                     }
@@ -202,11 +202,11 @@ fn replay_index(fields: std.json.ObjectMap, name: []const u8) ?usize {
 fn write_assistant_text(writer: *std.Io.Writer, first: *bool, content: []const u8, phase: ?AssistantMessagePhase) !void {
     try writeComma(writer, first);
     try writer.writeAll("{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":");
-    try std.json.Stringify.value(content, .{}, writer);
+    try text_utils.writeJsonCompact(content, writer);
     try writer.writeAll(",\"annotations\":[]}]");
     if (phase) |value| {
         try writer.writeAll(",\"phase\":");
-        try std.json.Stringify.value(@tagName(value), .{}, writer);
+        try text_utils.writeJsonCompact(@tagName(value), writer);
     }
     try writer.writeByte('}');
 }
@@ -616,7 +616,7 @@ fn writeInputImage(
     while (offset < image.bytes.len) {
         try budget.check();
         const end = @min(offset + 3 * 1024, image.bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, image.bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, image.bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}");
@@ -872,6 +872,11 @@ pub const Reducer = struct {
     finish_reason: ?types.ProviderFinishReason = null,
     usage: types.Usage = .{},
     generation_id: ?[]u8 = null,
+    response_model: ?[]u8 = null,
+    /// The model the request named, borrowed until deinit, which the reply's
+    /// model is compared with (`served_model.fromReply`). Empty when the
+    /// caller does not compare, so any model the reply names is kept.
+    requested_model: []const u8 = "",
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -899,6 +904,7 @@ pub const Reducer = struct {
         for (self.tools.items) |*tool| tool.deinit(alloc);
         self.tools.deinit(alloc);
         if (self.generation_id) |id| alloc.free(id);
+        if (self.response_model) |model| alloc.free(model);
         if (self.provider_failure_detail) |detail| alloc.free(detail);
         self.* = undefined;
     }
@@ -1086,6 +1092,10 @@ pub const Reducer = struct {
             if (stringField(response_value.object, "id")) |id| {
                 if (self.generation_id) |prior| alloc.free(prior);
                 self.generation_id = try alloc.dupe(u8, id);
+            }
+            if (stringField(response_value.object, "model")) |model| {
+                if (self.response_model) |prior| alloc.free(prior);
+                self.response_model = try alloc.dupe(u8, model);
             }
             return true;
         } else if (std.mem.eql(u8, event_type, "error")) {
@@ -1384,6 +1394,8 @@ pub const Reducer = struct {
             tool.name = &.{};
             initialized += 1;
         }
+        const served = try served_model.fromReply(alloc, self.requested_model, self.response_model);
+        errdefer if (served) |model| alloc.free(model);
         const generation_id = self.generation_id;
         self.generation_id = null;
         const provider_failure_detail = self.provider_failure_detail;
@@ -1392,6 +1404,7 @@ pub const Reducer = struct {
             .content = owned_content,
             .tool_calls = owned_tools,
             .generation_id = generation_id,
+            .served_model = served,
             .provider_failure_detail = provider_failure_detail,
             .provider_failure_cause = self.provider_failure_cause,
             .provider_state_json = owned_provider_state,
@@ -1442,6 +1455,7 @@ const ToolRecordTest = struct {
         if (completion.provider_state_json) |value| self.alloc.free(value);
         if (completion.generation_id) |value| self.alloc.free(value);
         if (completion.provider_failure_detail) |value| self.alloc.free(value);
+        if (completion.served_model) |value| self.alloc.free(value);
     }
 
     fn ignore(_: *anyopaque, _: []const u8) void {}
@@ -1463,6 +1477,29 @@ test "Responses absent final snapshot preserves completed stream evidence" {
         try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
         try std.testing.expect(completion.provider_state_json != null);
     }
+}
+
+test "Responses reply model reaches the completion as served_model" {
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    try stream.apply(
+        \\{"type":"response.completed","response":{"id":"resp_served","model":"llama3","status":"completed","output":[{"type":"message","id":"msg_served","phase":"final_answer","content":[{"type":"output_text","text":"ok"}]}]}}
+    );
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqualStrings("llama3", completion.served_model.?);
+}
+
+test "Responses keeps no served model when the reply echoes a requested model longer than the bound" {
+    const long_model = text_utils.repeat("m", 300);
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    stream.reducer.requested_model = long_model;
+    try stream.apply("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_echo\",\"model\":\"" ++ long_model ++ "\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_echo\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqualStrings("ok", completion.content.?);
+    try std.testing.expect(completion.served_model == null);
 }
 
 test "Responses output slot cannot change kind before completion" {
@@ -2064,7 +2101,7 @@ const TextRecordTest = struct {
     fn json(self: *TextRecordTest, event: anytype) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try std.json.Stringify.value(event, .{}, &out.writer);
+        try text_utils.writeJsonCompact(event, &out.writer);
         try self.apply(out.written());
     }
 
@@ -2225,11 +2262,15 @@ test "Responses text finalization releases state on allocation failure" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
+/// The most bytes of an input that the `responses_text` fuzz function reads,
+/// the first part of its buffer. A saved input past it reads as empty.
+const responses_text_buffer_bytes = 256;
+
 test "Responses text finalization fuzzes chunking and capture boundaries" {
     const Probe = struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
             var buffer: [262]u8 = undefined;
-            const len: usize = @intCast(smith.slice(buffer[0..256]));
+            const len: usize = @intCast(smith.slice(buffer[0..responses_text_buffer_bytes]));
             for (buffer[0..len]) |*byte| byte.* = 32 + byte.* % 95;
             const split = if (len == 0) 0 else buffer[0] % (len + 1);
             const separator: []const u8 = if (len == 0) "" else "\n\n";
@@ -2246,6 +2287,10 @@ test "Responses text finalization fuzzes chunking and capture boundaries" {
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "a", "two chunks", "capture limit is not receipt progress" }) ++ @import("fuzz_corpus").responses_text.*) });
+}
+
+test "every saved input of the responses_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").responses_text, responses_text_buffer_bytes);
 }
 
 test "Responses captures assistant commentary phase" {
@@ -2431,15 +2476,16 @@ test "Responses interleaved calls keep independent finalization" {
 }
 
 test "Responses finalization checks correlation types and rejects unmatched final calls" {
-    const cases = [_]struct { event: []const u8, failure: anyerror }{
-        .{ .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"other\",\"arguments\":\"{}\"}", .failure = error.ResponsesToolCallConflict },
-        .{ .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"name\":\"read_file\",\"arguments\":\"{}\"}", .failure = error.ResponsesToolCallConflict },
-        .{ .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":null,\"arguments\":\"{}\"}", .failure = error.InvalidEvent },
-        .{ .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":{}}", .failure = error.InvalidEvent },
-        .{ .event = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":null,\"arguments\":\"{}\"}}", .failure = error.InvalidEvent },
-        .{ .event = "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_2\",\"arguments\":\"{}\"}}", .failure = error.ResponsesToolCallConflict },
+    const cases = [_]struct { name: []const u8, event: []const u8, failure: anyerror }{
+        .{ .name = "final arguments with another item id", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"other\",\"arguments\":\"{}\"}", .failure = error.ResponsesToolCallConflict },
+        .{ .name = "final arguments with a name", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"name\":\"read_file\",\"arguments\":\"{}\"}", .failure = error.ResponsesToolCallConflict },
+        .{ .name = "a null item id", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":null,\"arguments\":\"{}\"}", .failure = error.InvalidEvent },
+        .{ .name = "arguments as an object", .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":{}}", .failure = error.InvalidEvent },
+        .{ .name = "a final item with a null call id", .event = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":null,\"arguments\":\"{}\"}}", .failure = error.InvalidEvent },
+        .{ .name = "a final item at another index", .event = "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_2\",\"arguments\":\"{}\"}}", .failure = error.ResponsesToolCallConflict },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(ToolRecordTest.start);
@@ -2678,7 +2724,7 @@ fn writeFunctionTool(
 ) !void {
     if (name.len == 0) return error.InvalidToolSchema;
     try writer.writeAll("{\"type\":\"function\",\"name\":");
-    try std.json.Stringify.value(name, .{}, writer);
+    try text_utils.writeJsonCompact(name, writer);
     if (description.len > 0) {
         try writer.writeAll(",\"description\":");
         try model_tool_schema.writeCappedDescriptionJsonString(alloc, writer, description);
@@ -2688,7 +2734,7 @@ fn writeFunctionTool(
         .static => |schema| try model_tool_schema.writeObjectSchema(alloc, writer, schema),
         .dynamic => |schema| {
             if (schema != .object) return error.InvalidToolSchema;
-            try std.json.Stringify.value(schema, .{}, writer);
+            try text_utils.writeJsonCompact(schema, writer);
         },
     }
     try writer.writeAll(",\"strict\":false}");
@@ -2721,10 +2767,10 @@ test "Responses tools serialize typed static and dynamic functions once" {
         .model_schema = .{
             .name = "read_file",
             .description = "Read a file.",
-            .input_schema = .{
+            .input_schema = model_tool_schema.ObjectSchema.pack(.{
                 .properties = &.{.{ .name = "path", .json_type = .string }},
                 .required = &.{"path"},
-            },
+            }),
         },
         .decode = Static.decode,
         .call = Static.call,

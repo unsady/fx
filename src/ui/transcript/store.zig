@@ -3,7 +3,7 @@
 //   transcript, entries, next_entry_id, last_rendered_cols,
 //   transcript_cache_origin_untrimmed, max_transcript_bytes,
 //   folded_command_blocks, command_output_blocks, command_output_display,
-//   tool_details, full_transcript_content_revision, pending_resume_source,
+//   tool_details, full_transcript_content_revision,
 //   replaceable_last_line, replaceable_start, transcript_release
 // - methods: assertCanMutateTranscript, advanceCursor, invalidateTranscriptAnchor,
 //   recomputeCursorFromTranscript, writeTranscriptBytes,
@@ -27,7 +27,7 @@ const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");
-const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+const question_resolution = render_engine.question_resolution;
 const source_preparation = @import("source_preparation.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
@@ -189,7 +189,10 @@ pub fn retainedStructuredBytes(self: anytype) usize {
 
 fn entryRetainedBytes(entry: TranscriptEntry) usize {
     return switch (entry) {
-        .raw_bytes => |e| e.bytes.len,
+        .raw_bytes => |e| e.bytes.len + switch (e.turn_recap) {
+            .text => |recap| recap.len,
+            .uncomputed, .empty => 0,
+        },
         .semantic_notice => |e| e.topic.len + e.body.len + e.detail.len,
         .user_turn => |e| blk: {
             var total = e.turn.text.len;
@@ -207,6 +210,7 @@ fn entryRetainedBytes(entry: TranscriptEntry) usize {
         .assistant_table => |e| tableRetainedBytes(e.table),
         .assistant_code_block => |e| e.block.language.len + e.block.code.len,
         .assistant_thematic_rule => 0,
+        .question_answers => |e| question_resolution.answersRetainedBytes(e.answers),
     };
 }
 
@@ -772,8 +776,8 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (self.transcript_window) |*window| window.reset(alloc);
         if (comptime @hasDecl(@TypeOf(self.*), "discardTranscriptArchive")) self.discardTranscriptArchive();
     }
-    // This call frees every entry, so the hold ends here, with or without a window.
-    if (comptime @hasField(@TypeOf(self.*), "unpainted_resume_hold")) self.unpainted_resume_hold = false;
+    // This call frees every entry, so no resumed row is owed any more.
+    if (comptime @hasField(@TypeOf(self.*), "installed_flow_unwritten")) self.installed_flow_unwritten = false;
     for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
     self.notebook.folded_command_blocks.clearRetainingCapacity();
     for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
@@ -946,12 +950,13 @@ fn appendSemanticNoticeEntry(
     clearAssistantTail(self, alloc);
     try self.notebook.entries.append(alloc, .{ .semantic_notice = .{
         .id = entry_id,
-        .created_at_ms = io_mod.milliTimestamp(),
+        .created_at_ms = owned.at_ms orelse io_mod.milliTimestamp(),
         .topic = owned.topic,
         .tone = owned.tone,
         .body = owned.body,
         .visibility = owned.visibility,
         .detail = owned.detail,
+        .detail_visibility = owned.detail_visibility,
         .pending_replacement = pending_replacement,
     } });
     self.notebook.next_entry_id +%= 1;
@@ -964,6 +969,71 @@ pub fn appendSemanticNoticeAtomic(
     notice: types.SemanticNotice,
 ) !u32 {
     return appendSemanticNoticeAtomicPinned(self, alloc, notice, false);
+}
+
+/// Appends a notice that shows only in the full transcript, such as a model
+/// call's line. fx writes a turn's cancellation line as the person presses
+/// Esc, and a line of that turn can come after it, as the line of a call
+/// that settled as the turn stopped does (`SemanticNotice.of_stopped_turn`).
+/// Such a line goes just above the cancellation line, even when a command
+/// wrote notices after it as the turn stopped: every line of a stopped turn
+/// shows above its end, as a resume shows them. Any other notice, such as a
+/// later command's, stays after it
+/// (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved,
+/// NoticeAfterEnd). A notice shown only in the full transcript draws nothing
+/// inline, so no row the terminal holds moves.
+fn appendFullOnlyNoticeAtomic(
+    self: anytype,
+    alloc: Allocator,
+    notice: types.SemanticNotice,
+) !u32 {
+    std.debug.assert(notice.body.len > 0 and notice.visibility == .full_only);
+    try self.assertCanMutateTranscript();
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+
+    const entry_id = try appendSemanticNoticeEntry(&shadow, alloc, notice, false);
+    const entries = shadow.notebook.entries.items;
+    if (notice.of_stopped_turn) {
+        if (stoppedTurnEnd(entries[0 .. entries.len - 1])) |end| {
+            std.mem.rotate(TranscriptEntry, entries[end..], entries.len - 1 - end);
+        }
+    }
+    try pruneOrphanedCommandState(&shadow, alloc);
+    try rebuildTranscriptCacheFromEntries(
+        &shadow,
+        alloc,
+        "full-only notice append",
+    );
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+
+    try commitAuthoritativeRecordedMutationState(
+        self,
+        &shadow,
+        alloc,
+        "atomic_full_only_notice_append",
+        .preserve_same_epoch,
+    );
+    return entry_id;
+}
+
+/// The index of the stopped turn's cancellation line, which a line of that
+/// turn goes above: the newest entry that is not a notice, when it is that
+/// line. A notice after it came after the turn ended, as a command's does.
+fn stoppedTurnEnd(entries: []const TranscriptEntry) ?usize {
+    var index = entries.len;
+    while (index > 0) {
+        index -= 1;
+        if (isTurnCancellation(entries[index])) return index;
+        if (entries[index] != .semantic_notice) return null;
+    }
+    return null;
+}
+
+fn isTurnCancellation(entry: TranscriptEntry) bool {
+    return entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation;
 }
 
 /// Appends a semantic notice the producer intends to replace in place later.
@@ -1054,6 +1124,7 @@ pub fn replaceSemanticNoticeAtomic(
         .body = owned.body,
         .visibility = owned.visibility,
         .detail = owned.detail,
+        .detail_visibility = owned.detail_visibility,
     } };
     handed_off = true;
     previous.deinit(alloc);
@@ -1859,14 +1930,25 @@ fn cloneEntries(
 
 pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !TranscriptEntry {
     return switch (entry) {
-        .raw_bytes => |raw| .{ .raw_bytes = .{
-            .id = raw.id,
-            .created_at_ms = raw.created_at_ms,
-            .inline_hidden = raw.inline_hidden,
-            .bytes = try alloc.dupe(u8, raw.bytes),
-            .class = raw.class,
-            .lifecycle_pinned = raw.lifecycle_pinned,
-        } },
+        .raw_bytes => |raw| blk: {
+            const bytes = try alloc.dupe(u8, raw.bytes);
+            errdefer alloc.free(bytes);
+            const turn_recap: transcript_blocks.TurnRecap = switch (raw.turn_recap) {
+                .uncomputed => .uncomputed,
+                .empty => .empty,
+                .text => |recap| .{ .text = try alloc.dupe(u8, recap) },
+            };
+            break :blk .{ .raw_bytes = .{
+                .id = raw.id,
+                .created_at_ms = raw.created_at_ms,
+                .inline_hidden = raw.inline_hidden,
+                .bytes = bytes,
+                .class = raw.class,
+                .lifecycle_pinned = raw.lifecycle_pinned,
+                .tail_trimmed = raw.tail_trimmed,
+                .turn_recap = turn_recap,
+            } };
+        },
         .semantic_notice => |notice| blk: {
             const owned = try types.dupeSemanticNotice(alloc, .{
                 .topic = notice.topic,
@@ -1874,6 +1956,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .body = notice.body,
                 .visibility = notice.visibility,
                 .detail = notice.detail,
+                .detail_visibility = notice.detail_visibility,
             });
             break :blk .{ .semantic_notice = .{
                 .id = notice.id,
@@ -1884,6 +1967,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .body = owned.body,
                 .visibility = owned.visibility,
                 .detail = owned.detail,
+                .detail_visibility = owned.detail_visibility,
                 .pending_replacement = notice.pending_replacement,
             } };
         },
@@ -1907,6 +1991,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .id = assistant.id,
                 .created_at_ms = assistant.created_at_ms,
                 .inline_hidden = assistant.inline_hidden,
+                .operational = assistant.operational,
                 .segments = segments,
             } };
         },
@@ -1926,6 +2011,12 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
             .id = assistant.id,
             .created_at_ms = assistant.created_at_ms,
             .inline_hidden = assistant.inline_hidden,
+        } },
+        .question_answers => |resolved| .{ .question_answers = .{
+            .id = resolved.id,
+            .created_at_ms = resolved.created_at_ms,
+            .inline_hidden = resolved.inline_hidden,
+            .answers = try question_resolution.dupeAnswers(alloc, resolved.answers),
         } },
     };
 }
@@ -1970,6 +2061,11 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     else
         null;
     errdefer if (result) |value| alloc.free(value);
+    const notice = if (source.notice) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (notice) |value| alloc.free(value);
     const result_handle = if (source.result_handle) |value|
         try alloc.dupe(u8, value)
     else
@@ -1998,6 +2094,14 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     errdefer if (mcp_server) |value| alloc.free(value);
     const mcp_tool = if (source.mcp_tool) |value| try alloc.dupe(u8, value) else null;
     errdefer if (mcp_tool) |value| alloc.free(value);
+    const opened_record = try types.dupeOpenedRecord(alloc, source.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const failure_reason = if (source.failure_reason) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (failure_reason) |value| alloc.free(value);
+    const command_session_id = if (source.command_session_id) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (command_session_id) |value| alloc.free(value);
+    const cancelled_summary = if (source.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (cancelled_summary) |value| alloc.free(value);
 
     return .{
         .entry_id = source.entry_id,
@@ -2009,6 +2113,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .command_display = command_display,
         .command_action_label = command_action_label,
         .result = result,
+        .notice = notice,
         .result_handle = result_handle,
         .command_artifact_handle = command_artifact_handle,
         .command_output_replay = command_output_replay,
@@ -2024,8 +2129,16 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .check_found_command_ended = source.check_found_command_ended,
         .resolved_path = resolved_path,
         .subagent_started = source.subagent_started,
+        .opened_record = opened_record,
+        .command_placement = source.command_placement,
         .mcp_server = mcp_server,
         .mcp_tool = mcp_tool,
+        .failure_reason = failure_reason,
+        .command_session_id = command_session_id,
+        .cancelled_summary = cancelled_summary,
+        .stopped_question = source.stopped_question,
+        .toolbox_opened_skill = source.toolbox_opened_skill,
+        .invalid_field_count = source.invalid_field_count,
     };
 }
 
@@ -2054,9 +2167,11 @@ test "a snapshot copy of a shell check keeps whether it found its command ended"
             .arguments_json = @constCast("{\"action\":\"interact\",\"session_id\":\"shell-1\"}"),
             .outcome = .completed,
             .check_found_command_ended = ended,
+            .command_placement = if (ended) .remote else null,
         });
         defer copy.deinit(alloc);
         try std.testing.expectEqual(ended, copy.check_found_command_ended);
+        try std.testing.expectEqual(if (ended) @as(?types.CommandPlacement, .remote) else null, copy.command_placement);
     }
 }
 
@@ -2107,6 +2222,39 @@ test "a snapshot copy of a tool detail keeps its subagent start mark" {
         defer copy.deinit(alloc);
         try std.testing.expectEqual(started, copy.subagent_started);
     }
+}
+
+test "a snapshot copy of a tool detail keeps what a reopened record's saved call did (D105)" {
+    const alloc = std.testing.allocator;
+    var copy = try cloneToolDetailForSnapshot(alloc, .{
+        .entry_id = 4,
+        .tool_name = @constCast("read_tool_result"),
+        .activity_kind = .read,
+        .arguments_json = @constCast("{\"handle\":\"T51\"}"),
+        .opened_record = .{ .kind = .search, .target = "ws.ping" },
+    });
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(types.OpenedRecord.Kind.search, copy.opened_record.?.kind);
+    try std.testing.expectEqualStrings("ws.ping", copy.opened_record.?.target);
+}
+
+test "a snapshot copy of a reopened record's detail leaks nothing when a later copy fails (D105)" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, cloneReopenedDetailForSnapshot, .{});
+}
+
+/// Copies a reopened record's detail that also holds the names a trimmed
+/// result keeps, so the copies after the saved call's name can each fail.
+fn cloneReopenedDetailForSnapshot(alloc: Allocator) !void {
+    var copy = try cloneToolDetailForSnapshot(alloc, .{
+        .entry_id = 4,
+        .tool_name = @constCast("read_tool_result"),
+        .activity_kind = .read,
+        .arguments_json = @constCast("{\"handle\":\"T51\"}"),
+        .opened_record = .{ .kind = .read, .target = "src/client.rs" },
+        .failure_reason = @constCast("record not found"),
+        .command_session_id = @constCast("session-7"),
+    });
+    copy.deinit(alloc);
 }
 
 fn cloneCommandLines(
@@ -2188,6 +2336,7 @@ fn cloneCommandOutputBlocks(
             .overflow_open_records = block.overflow_open_records,
             .overflow_record_visible = block.overflow_record_visible,
             .retention_overflow = block.retention_overflow,
+            .tail_trimmed = block.tail_trimmed,
             .overflow_line_index = block.overflow_line_index,
             .pruned_ranges = pruned_ranges,
             .live_entry_ids = live_entry_ids,
@@ -2629,6 +2778,18 @@ pub fn appendAssistantThematicRule(self: anytype, alloc: Allocator) !u32 {
     return appendAssistantBlockAtomic(self, alloc, entry, "assistant_rule_append", "append_assistant_thematic_rule");
 }
 
+/// Copies `answers`; the caller keeps its own.
+pub fn appendQuestionAnswers(self: anytype, alloc: Allocator, answers: []const types.QuestionAnswer) !u32 {
+    const owned = try question_resolution.dupeAnswers(alloc, answers);
+    errdefer question_resolution.freeAnswers(alloc, owned);
+    const entry: TranscriptEntry = .{ .question_answers = .{
+        .id = self.notebook.next_entry_id,
+        .created_at_ms = io_mod.milliTimestamp(),
+        .answers = owned,
+    } };
+    return appendAssistantBlockAtomic(self, alloc, entry, "question_answers_append", "append_question_answers");
+}
+
 pub fn lookupAssistantSegments(self: anytype, id: u32) ?*AssistantTurnSegments {
     for (self.notebook.entries.items) |*entry| {
         switch (entry.*) {
@@ -2779,7 +2940,7 @@ pub fn tailEntriesFromEvents(alloc: Allocator, events: []const assistant_present
             try entries.append(alloc, .{ .assistant_code_block = .{ .id = tail_entry_id, .block = owned } });
         },
         .thematic_rule => try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = tail_entry_id } }),
-        .attempt_start, .attempt_restart, .assistant_tail => {},
+        .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
     };
     return entries.toOwnedSlice(alloc);
 }
@@ -2878,6 +3039,8 @@ test "rewrite publication compatible append and same geometry status retain fast
         var source = try source_preparation.prepareRetentionSource(&runtime, alloc);
         defer source.deinit(alloc);
         runtime.transcript_commit_state = .{ .stable = .{
+            .history_catchup_pending = false,
+            .normal_buffer_recovery_pending = false,
             .flow = try alloc.dupe(u8, source.bytes),
             .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &source),
             .visual_offset = 50,
@@ -2947,6 +3110,8 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
     var before = try source_preparation.prepareRetentionSource(&runtime, alloc);
     defer before.deinit(alloc);
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, before.bytes),
         .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &before),
         .visual_offset = 0,
@@ -3021,7 +3186,7 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
 pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: ?*build_checkpoint.BuildCheckpoint) !bool {
     try build_checkpoint.poll(checkpoint);
     const identity = self.committedRetentionIdentity() orelse return false;
-    if (identity.publication_entries.len == 0 or self.fullTranscriptActive() or self.notebook.pending_resume_source != null) return false;
+    if (identity.publication_entries.len == 0 or self.fullTranscriptActive()) return false;
     if (self.transcriptCommitDiagnostic().history_visual_offset < identity.publication_release_floor) return false;
     var before = (try self.prepareCommittedRetentionSourceInterruptible(alloc, checkpoint)) orelse return false;
     defer before.deinit(alloc);
@@ -3053,6 +3218,7 @@ fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntr
             (next.notebook.entries.items.len == 0 or next.notebook.entries.items[next.notebook.entries.items.len - 1].id() != entry.id() or !self.notebook.transcript_release.assistant_tail_writable),
         .user_turn => |user| !user.inline_hidden,
         .assistant_table, .assistant_code_block, .assistant_thematic_rule => true,
+        .question_answers => |resolved| !resolved.inline_hidden,
     };
 }
 
@@ -3189,6 +3355,7 @@ pub fn streamAssistantChunk(
         .assistant_table => "assistant_table",
         .assistant_code_block => "assistant_code_block",
         .assistant_thematic_rule => "assistant_thematic_rule",
+        .question_answers => "question_answers",
     };
     const admission = try commitAssistantStreamChunkFast(self, alloc, metrics, text);
 
@@ -3208,12 +3375,10 @@ pub fn retintEntriesForTheme(
     from: shared_theme.Theme,
     to: shared_theme.Theme,
 ) !void {
-    if (from.light == to.light) return;
-    try self.assertCanMutateTranscript();
-
     var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
     const tokens = theme_retint.tokens(from, to, &token_buf);
     if (tokens.len == 0) return;
+    try self.assertCanMutateTranscript();
 
     var shadow = try cloneMutationState(self, alloc);
     defer shadow.deinit(alloc);
@@ -3244,7 +3409,7 @@ pub fn retintEntriesForTheme(
                 }
             },
             // Drawn from their source when painted, in the active theme.
-            .semantic_notice, .user_turn, .assistant_code_block, .assistant_thematic_rule => {},
+            .semantic_notice, .user_turn, .assistant_code_block, .assistant_thematic_rule, .question_answers => {},
         }
     }
 
@@ -3257,6 +3422,26 @@ pub fn retintEntriesForTheme(
         &shadow,
         alloc,
         "theme retint",
+        .preserve_same_epoch,
+    );
+}
+
+/// Draws the transcript again from its entries in the active styles, after a
+/// change that keeps every entry but changes how entries draw, such as a new
+/// terminal background or the `message_background` setting. Committed rows
+/// are kept as drawn bytes, so they change only through this rebuild.
+pub fn redrawEntriesInActiveStyles(self: anytype, alloc: Allocator) !void {
+    try self.assertCanMutateTranscript();
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "styles redraw");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationState(
+        self,
+        &shadow,
+        alloc,
+        "styles redraw",
         .preserve_same_epoch,
     );
 }
@@ -3404,7 +3589,10 @@ pub fn writeNotice(
 ) !void {
     if (notice.body.len == 0) return;
     if (record) {
-        _ = try appendSemanticNoticeAtomic(self, alloc, notice);
+        _ = if (notice.visibility == .full_only)
+            try appendFullOnlyNoticeAtomic(self, alloc, notice)
+        else
+            try appendSemanticNoticeAtomic(self, alloc, notice);
         return;
     }
 

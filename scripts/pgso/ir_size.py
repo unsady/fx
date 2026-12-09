@@ -11,7 +11,10 @@
     ir_size.py --libllvm <libLLVM.dylib> dropped-outputs <in.bc>
     ir_size.py --libllvm <libLLVM.dylib> minsize-functions <in.bc> <out.json>
     ir_size.py --libllvm <libLLVM.dylib> no-outline <in.bc> <out.bc> --functions <names.txt>
+    ir_size.py --libllvm <libLLVM.dylib> opt-size <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -126,6 +129,12 @@ the --functions file. The IR outliner and llc's machine outliner both skip
 such functions, so their code stays in place instead of moving into shared
 helpers elsewhere in the binary. It fails when no listed function is defined.
 
+opt-size adds `optsize` (never `minsize`) to the defined functions listed one
+per line in the --functions file. Linux uses it before profile use on the cold
+startup functions whose profile records were removed, so they compile for size
+at -Os without minsize codegen or cold-memops rewriting. It fails when no
+listed function is defined.
+
 Every command prints a JSON summary on stdout and exits nonzero when the
 input cannot be read. outline-helpers also fails when no allocator free helper
 matches, because that means std naming changed and the pass went stale.
@@ -136,9 +145,12 @@ import argparse
 import bisect
 import ctypes as C
 import json
+import os
 import pathlib
 import re
 import sys
+import zlib
+from collections.abc import Callable
 
 OUT_OF_LINE_HELPERS = (
     r"mem\.Allocator\.free(?:__func_\d+)?",
@@ -160,7 +172,7 @@ STORE_BYTES = 8
 # sparse-constants: a constant too large for leaf stores alone, such as a
 # struct's default value, is copied as a zero fill plus stores of its nonzero
 # leaves, at most this many and this many bytes.
-ZERO_FILL_COPY_MAX_LEAVES = 64
+ZERO_FILL_COPY_MAX_LEAVES = 128
 ZERO_FILL_COPY_MAX_BYTES = 512
 MEMSET_SITE_BYTES = 16
 # overlay-constants: at most this share of a member's bytes may be defined
@@ -171,20 +183,33 @@ OVERLAY_MAX_NONZERO_SHARE = 0.25
 OVERLAY_GUARD_BYTES = 64
 OVERLAY_MAX_ALIGN = 16
 OVERLAY_BLOB = b"pgso.overlaid_constants"
+INFLATE_ONCE_SYMBOL = b"__pgso_inflate_once"
+COMPRESS_MIN_SAVINGS_BYTES = 128
 # zero-fill-globals: writable globals at least this large whose nonzero
 # defined bytes fit in ZERO_FILL_MAX_STORED_BYTES move to zero-fill.
 ZERO_FILL_MIN_BYTES = 4096
 ZERO_FILL_MAX_STORED_BYTES = 64
 ZERO_FILL_MAX_STORES = 8
+# cold-memops: inside minsize functions, rewrite non-volatile constant-length
+# llvm.memcpy / llvm.memmove / llvm.memset intrinsics strictly longer than this
+# many bytes into nobuiltin libc calls so codegen does not unroll them inline.
+COLD_MEMOP_MIN_BYTES = 16
+COLD_MEMOP_INTRINSICS = {
+    "llvm.memcpy.p0.p0.i64": ("memcpy", False),
+    "llvm.memmove.p0.p0.i64": ("memmove", False),
+    "llvm.memset.p0.i64": ("memset", True),
+}
 
 P = C.c_void_p
 STRUCT, ARRAY, INTEGER, POINTER = 10, 11, 8, 12
 FLOATS = (1, 2, 3)
-INTERNAL_LINKAGE, PRIVATE_LINKAGE = 8, 9
+EXTERNAL_LINKAGE, INTERNAL_LINKAGE, PRIVATE_LINKAGE = 0, 8, 9
 FUNCTION_INDEX = 0xFFFFFFFF
 GET_ELEMENT_PTR = 29
 PTR_TO_INT, INT_TO_PTR = 39, 40
 GLOBAL_UNNAMED_ADDR = 2
+ATOMIC_ORDERING_ACQUIRE = 4
+INT_EQ = 32
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 OUTLINED_PREFIX = "outlined_ir_func"
 
@@ -221,6 +246,7 @@ class _Skip(Exception):
 
 class Llvm:
     def __init__(self, library: pathlib.Path) -> None:
+        self.library = library
         self.lib = C.CDLL(str(library))
         f = self._fn
         self.ContextCreate = f("LLVMContextCreate", P)
@@ -260,6 +286,7 @@ class Llvm:
         self.GetValueName2 = f("LLVMGetValueName2", C.c_char_p, P, C.POINTER(C.c_size_t))
         self.GetOperand = f("LLVMGetOperand", P, P, C.c_uint)
         self.ConstZExt = f("LLVMConstIntGetZExtValue", C.c_ulonglong, P)
+        self.ConstSExt = f("LLVMConstIntGetSExtValue", C.c_longlong, P)
         self.Int8Ty = f("LLVMInt8TypeInContext", P, P)
         self.Int64Ty = f("LLVMInt64TypeInContext", P, P)
         self.ConstInt = f("LLVMConstInt", P, P, C.c_ulonglong, C.c_int)
@@ -274,6 +301,7 @@ class Llvm:
         self.CreateEnumAttr = f("LLVMCreateEnumAttribute", P, P, C.c_uint, C.c_ulonglong)
         self.CreateStringAttr = f("LLVMCreateStringAttribute", P, P, C.c_char_p, C.c_uint, C.c_char_p, C.c_uint)
         self.AddAttr = f("LLVMAddAttributeAtIndex", None, P, C.c_uint, P)
+        self.AddCallSiteAttr = f("LLVMAddCallSiteAttribute", None, P, C.c_uint, P)
         self.GetEnumAttrAt = f("LLVMGetEnumAttributeAtIndex", P, P, C.c_uint, C.c_uint)
         self.CallSiteEnumAttr = f("LLVMGetCallSiteEnumAttribute", P, P, C.c_uint, C.c_uint)
         self.EnumAttrValue = f("LLVMGetEnumAttributeValue", C.c_ulonglong, P)
@@ -289,6 +317,9 @@ class Llvm:
         self.IsALandingPad = f("LLVMIsALandingPadInst", P, P)
         self.IsAInvoke = f("LLVMIsAInvokeInst", P, P)
         self.IsACallBr = f("LLVMIsACallBrInst", P, P)
+        self.IsACatchSwitchInst = f("LLVMIsACatchSwitchInst", P, P)
+        self.IsACatchPadInst = f("LLVMIsACatchPadInst", P, P)
+        self.IsACleanupPadInst = f("LLVMIsACleanupPadInst", P, P)
         self.IsAIntrinsic = f("LLVMIsAIntrinsicInst", P, P)
         self.GEPSourceType = f("LLVMGetGEPSourceElementType", P, P)
         self.GEPNoWrapFlags = f("LLVMGEPGetNoWrapFlags", C.c_uint, P)
@@ -347,6 +378,10 @@ class Llvm:
         self.BuildLoad2 = f("LLVMBuildLoad2", P, P, P, P, C.c_char_p)
         self.BuildSub = f("LLVMBuildSub", P, P, P, P, C.c_char_p)
         self.BuildRet = f("LLVMBuildRet", P, P, P)
+        self.BuildBr = f("LLVMBuildBr", P, P, P)
+        self.BuildCondBr = f("LLVMBuildCondBr", P, P, P, P, P)
+        self.SetOrdering = f("LLVMSetOrdering", None, P, C.c_int)
+        self.VoidTy = f("LLVMVoidTypeInContext", P, P)
         self.PositionAtEnd = f("LLVMPositionBuilderAtEnd", None, P, P)
         self.AppendBlock = f("LLVMAppendBasicBlockInContext", P, P, P, C.c_char_p)
         self.AddFunction = f("LLVMAddFunction", P, P, C.c_char_p, P)
@@ -366,6 +401,8 @@ class Llvm:
         self.IsAAllocaInst = f("LLVMIsAAllocaInst", P, P)
         self.GetNamedAlias = f("LLVMGetNamedGlobalAlias", P, P, C.c_char_p, C.c_size_t)
         self.AliasTarget = f("LLVMAliasGetAliasee", P, P)
+        self.IsAGlobalAlias = f("LLVMIsAGlobalAlias", P, P)
+        self.PointerAddressSpace = f("LLVMGetPointerAddressSpace", C.c_uint, P)
         self.IsAFunction = f("LLVMIsAFunction", P, P)
         self.IsAInlineAsm = f("LLVMIsAInlineAsm", P, P)
         self.IsATerminator = f("LLVMIsATerminatorInst", P, P)
@@ -379,9 +416,20 @@ class Llvm:
         self.BlockName = f("LLVMGetBasicBlockName", C.c_char_p, P)
         self.IsAArgument = f("LLVMIsAArgument", P, P)
         self.IsAStoreInst = f("LLVMIsAStoreInst", P, P)
+        self.IsASelectInst = f("LLVMIsASelectInst", P, P)
+        self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
+        self.BuildZExt = f("LLVMBuildZExt", P, P, P, P, C.c_char_p)
+        self.FunctionCallConv = f("LLVMGetFunctionCallConv", C.c_uint, P)
+        self.GetNamedIFunc = f("LLVMGetNamedGlobalIFunc", P, P, C.c_char_p, C.c_size_t)
+        self.DeleteFunction = f("LLVMDeleteFunction", None, P)
 
     def _fn(self, name, res, *args):
-        fn = getattr(self.lib, name)
+        # A library that is not libLLVM, or an LLVM without this function,
+        # has no such symbol; say so, not with a traceback.
+        try:
+            fn = getattr(self.lib, name)
+        except AttributeError as error:
+            raise PassError(f"{self.library} has no {name}; it is not the libLLVM this pass needs") from error
         fn.restype = res
         fn.argtypes = list(args)
         return fn
@@ -389,14 +437,14 @@ class Llvm:
     def load(self, path: pathlib.Path):
         ctx = self.ContextCreate()
         buf, msg, mod = P(), C.c_char_p(), P()
-        if self.CreateMemBuf(str(path).encode(), C.byref(buf), C.byref(msg)):
+        if self.CreateMemBuf(os.fsencode(path), C.byref(buf), C.byref(msg)):
             raise PassError(f"cannot read {path}")
         if self.ParseBC(ctx, buf, C.byref(mod)):
             raise PassError(f"cannot parse bitcode {path}")
         return ctx, mod
 
     def save(self, mod, path: pathlib.Path) -> None:
-        if self.WriteBC(mod, str(path).encode()):
+        if self.WriteBC(mod, os.fsencode(path)):
             raise PassError(f"cannot write bitcode {path}")
 
     def name(self, value) -> str:
@@ -471,7 +519,7 @@ def _leaves(llvm: Llvm, td, value, base: int, out: list) -> None:
         raise _Skip("too many defined bytes")
 
 
-def _copy_leaves(llvm: Llvm, td, init) -> tuple[list, bool]:
+def _copy_leaves(llvm: Llvm, td, init, *, ctx=None, byteorder: str | None = None) -> tuple[list, bool]:
     """The leaves a rewritten copy of `init` stores, and whether it zero-fills
     the copied bytes first. A constant within the leaf limits stores every
     defined leaf, zeros included; a larger one stores only its nonzero leaves
@@ -484,13 +532,35 @@ def _copy_leaves(llvm: Llvm, td, init) -> tuple[list, bool]:
         if str(skip) not in ("too many defined bytes", "too many defined leaves", "large defined array"):
             raise
     leaves = []
-    _nonzero_leaves(llvm, td, init, 0, leaves, ZERO_FILL_COPY_MAX_LEAVES, ZERO_FILL_COPY_MAX_BYTES)
+    _nonzero_leaves(
+        llvm,
+        td,
+        init,
+        0,
+        leaves,
+        ZERO_FILL_COPY_MAX_LEAVES,
+        ZERO_FILL_COPY_MAX_BYTES,
+        ctx=ctx,
+        byteorder=byteorder,
+    )
     return leaves, True
+
+
+def _datalayout_byteorder(llvm: Llvm, mod) -> str | None:
+    dl = llvm.GetDL(mod)
+    if not dl:
+        return None
+    if dl.startswith(b"e"):
+        return "little"
+    if dl.startswith(b"E"):
+        return "big"
+    return None
 
 
 def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
+    byteorder = _datalayout_byteorder(llvm, mod)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     builder = llvm.CreateBuilder(ctx)
     align_kind = llvm.kind("align")
@@ -521,7 +591,14 @@ def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> 
                 user = llvm.GetUser(use)
                 if not llvm.IsACallInst(user):
                     raise _Skip("non-call use")
-                if not llvm.name(llvm.CalledValue(user)).startswith("llvm.memcpy.p0.p0."):
+                callee = llvm.CalledValue(user)
+                if (
+                    not llvm.IsAIntrinsic(user)
+                    or not callee
+                    or not llvm.IsAFunction(callee)
+                    or not llvm.name(callee).startswith("llvm.memcpy.p0.p0.")
+                    or llvm.NumArgOperands(user) != 4
+                ):
                     raise _Skip("non-copy call use")
                 if llvm.GetOperand(user, 1) != glob or llvm.GetOperand(user, 0) == glob:
                     raise _Skip("constant is not only the copy source")
@@ -532,7 +609,7 @@ def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> 
                     raise _Skip("volatile copy")
                 copies.append((user, llvm.ConstZExt(length)))
                 use = llvm.NextUse(use)
-            leaves, zero_fill = _copy_leaves(llvm, td, init)
+            leaves, zero_fill = _copy_leaves(llvm, td, init, ctx=ctx, byteorder=byteorder)
             extra = 0
             for _, length in copies:
                 if any(offset < length < offset + width for offset, _, width, _ in leaves):
@@ -743,6 +820,115 @@ def _pack(members: list) -> tuple[bytearray, list[int]]:
     return blob, offsets
 
 
+def _resolve_inflate_once(llvm: Llvm, mod):
+    """Returns `(fn, alias_or_none)` for `__pgso_inflate_once` (directly or
+    through Zig's export alias) if defined in `mod`, else `(None, None)`."""
+    fn = llvm.GetNamedFunction(mod, INFLATE_ONCE_SYMBOL)
+    if fn and not llvm.IsDeclaration(fn):
+        return fn, None
+    alias = llvm.GetNamedAlias(mod, INFLATE_ONCE_SYMBOL, len(INFLATE_ONCE_SYMBOL))
+    if alias:
+        target = llvm.AliasTarget(alias)
+        if target and llvm.IsAFunction(target) and not llvm.IsDeclaration(target):
+            return target, alias
+    return None, None
+
+
+def _find_inflate_once(llvm: Llvm, ctx, mod):
+    """Returns `(fn, fn_type)` for `__pgso_inflate_once` if defined in `mod`
+    with its expected 5-argument C signature, else `None`."""
+    fn, _ = _resolve_inflate_once(llvm, mod)
+    if not fn or llvm.CountParams(fn) != 5:
+        return None
+    ptr, i64 = llvm.PointerType(ctx, 0), llvm.Int64Ty(ctx)
+    fn_type = llvm.FunctionType(llvm.VoidTy(ctx), (P * 5)(ptr, ptr, i64, ptr, i64), 5, 0)
+    return fn, fn_type
+
+
+def _mark_inflate_once_cold(llvm: Llvm, ctx, mod) -> None:
+    """Marks `__pgso_inflate_once`'s implementation `minsize`/`optsize`/`cold`
+    while keeping its external linkage intact so `public-symbols-before` and
+    `public-symbols-after` match across the IR pass pipeline."""
+    fn, _ = _resolve_inflate_once(llvm, mod)
+    if not fn:
+        return
+    for attribute in ("minsize", "optsize", "cold"):
+        llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
+
+
+def _emit_compressed_blob(
+    llvm: Llvm,
+    ctx,
+    mod,
+    raw: bytes,
+    compressed: bytes,
+    buf_name: bytes,
+    z_name: bytes,
+    state_name: bytes,
+    align: int,
+    unnamed_buf: bool = False,
+):
+    """Creates a zero-initialized `.bss` destination buffer, its raw-deflate
+    compressed rodata payload, and its 1-byte atomic state flag."""
+    i8 = llvm.Int8Ty(ctx)
+    buf_ty = llvm.ArrayType2(i8, len(raw))
+    buf = llvm.AddGlobal(mod, buf_ty, buf_name)
+    llvm.SetInitializer(buf, llvm.ConstNull(buf_ty))
+    llvm.SetLinkage(buf, INTERNAL_LINKAGE)
+    llvm.SetAlignment(buf, align)
+    if unnamed_buf:
+        llvm.SetUnnamedAddress(buf, GLOBAL_UNNAMED_ADDR)
+
+    z_glob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(compressed)), z_name)
+    llvm.SetInitializer(z_glob, llvm.ConstString(ctx, compressed, len(compressed), 1))
+    llvm.SetGlobalConstant(z_glob, 1)
+    llvm.SetLinkage(z_glob, INTERNAL_LINKAGE)
+    llvm.SetUnnamedAddress(z_glob, GLOBAL_UNNAMED_ADDR)
+    llvm.SetAlignment(z_glob, 1)
+
+    state = llvm.AddGlobal(mod, i8, state_name)
+    llvm.SetInitializer(state, llvm.ConstInt(i8, 0, 0))
+    llvm.SetLinkage(state, INTERNAL_LINKAGE)
+    llvm.SetAlignment(state, 1)
+    return buf, z_glob, state
+
+
+def _emit_inflate_guard(
+    llvm: Llvm,
+    ctx,
+    builder,
+    fn,
+    inflate_fn,
+    inflate_fn_type,
+    state_glob,
+    buf_glob,
+    raw_len: int,
+    z_glob,
+    z_len: int,
+    ready_block,
+) -> None:
+    """Emits an acquire-load fast path and cold `__pgso_inflate_once` call
+    branching to `ready_block`."""
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    inflate_block = llvm.AppendBlock(ctx, fn, b"inflate")
+    state_val = llvm.BuildLoad2(builder, i8, state_glob, b"")
+    llvm.SetAlignment(state_val, 1)
+    llvm.SetOrdering(state_val, ATOMIC_ORDERING_ACQUIRE)
+    ready = llvm.BuildICmp(builder, INT_EQ, state_val, llvm.ConstInt(i8, 2, 0), b"")
+    llvm.BuildCondBr(builder, ready, ready_block, inflate_block)
+
+    llvm.PositionAtEnd(builder, inflate_block)
+    args = (P * 5)(
+        state_glob,
+        buf_glob,
+        llvm.ConstInt(i64, raw_len, 0),
+        z_glob,
+        llvm.ConstInt(i64, z_len, 0),
+    )
+    llvm.BuildCall2(builder, inflate_fn_type, inflate_fn, args, 5, b"")
+    llvm.BuildBr(builder, ready_block)
+
+
 def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
@@ -756,10 +942,10 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
         "blob_bytes": 0,
     }
     if members:
-        blob_bytes, offsets = _pack(members)
-        summary["blob_bytes"] = len(blob_bytes)
-        blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob_bytes)), OVERLAY_BLOB)
-        llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(blob_bytes), len(blob_bytes), 1))
+        packed, offsets = _pack(members)
+        summary["blob_bytes"] = len(packed)
+        blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(packed)), OVERLAY_BLOB)
+        llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(packed), len(packed), 1))
         llvm.SetGlobalConstant(blob, 1)
         llvm.SetLinkage(blob, INTERNAL_LINKAGE)
         llvm.SetUnnamedAddress(blob, GLOBAL_UNNAMED_ADDR)
@@ -781,6 +967,43 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return summary
 
 
+def _append_coalesced_bytes(
+    llvm: Llvm,
+    ctx,
+    byteorder: str,
+    raw: bytes,
+    base: int,
+    out: list,
+    max_leaves: int,
+    max_bytes: int,
+) -> None:
+    """Splits contiguous nonzero runs in `raw` into unaligned 8-, 4-, 2-, and
+    1-byte integer stores in `byteorder`."""
+    widths = (
+        (8, llvm.Int64Ty(ctx)),
+        (4, llvm.Int32Ty(ctx)),
+        (2, llvm.Int16Ty(ctx)),
+        (1, llvm.Int8Ty(ctx)),
+    )
+    n = len(raw)
+    i = 0
+    while i < n:
+        if raw[i] == 0:
+            i += 1
+            continue
+        end = i + 1
+        while end < n and raw[end] != 0:
+            end += 1
+        while i < end:
+            rem = end - i
+            w, width_ty = next((size, ty) for size, ty in widths if rem >= size)
+            word = int.from_bytes(raw[i:i + w], byteorder)
+            out.append((base + i, llvm.ConstInt(width_ty, word, 0), w, 1))
+            if len(out) > max_leaves or sum(leaf[2] for leaf in out) > max_bytes:
+                raise _Skip("too many nonzero bytes")
+            i += w
+
+
 def _nonzero_leaves(
     llvm: Llvm,
     td,
@@ -789,6 +1012,9 @@ def _nonzero_leaves(
     out: list,
     max_leaves: int = ZERO_FILL_MAX_STORES,
     max_bytes: int = ZERO_FILL_MAX_STORED_BYTES,
+    *,
+    ctx=None,
+    byteorder: str | None = None,
 ) -> None:
     """Collects (offset, constant, size, alignment) for each defined nonzero
     scalar in `value`; undefined and zero parts hold nothing to restore."""
@@ -798,18 +1024,29 @@ def _nonzero_leaves(
     kind = llvm.TypeKind(ty)
     if kind == STRUCT:
         for i in range(llvm.CountStructElems(ty)):
-            _nonzero_leaves(
-                llvm, td, llvm.AggElem(value, i), base + llvm.OffsetOfElement(td, ty, i), out, max_leaves, max_bytes
-            )
+            elem = llvm.AggElem(value, i)
+            off = base + llvm.OffsetOfElement(td, ty, i)
+            _nonzero_leaves(llvm, td, elem, off, out, max_leaves, max_bytes, ctx=ctx, byteorder=byteorder)
         return
     if kind == ARRAY:
         element = llvm.ElementType(ty)
+        if (
+            ctx is not None
+            and byteorder is not None
+            and llvm.IsAConstantDataSequential(value)
+            and llvm.TypeKind(element) == INTEGER
+            and llvm.IntWidth(element) == 8
+        ):
+            length = C.c_size_t()
+            raw = C.string_at(llvm.GetAsString(value, C.byref(length)), length.value)
+            _append_coalesced_bytes(llvm, ctx, byteorder, raw, base, out, max_leaves, max_bytes)
+            return
         stride = llvm.ABISize(td, element)
         for i in range(llvm.ArrayLen(ty)):
             item = llvm.AggElem(value, i)
             if not item:
                 raise _Skip("unreadable array element")
-            _nonzero_leaves(llvm, td, item, base + i * stride, out, max_leaves, max_bytes)
+            _nonzero_leaves(llvm, td, item, base + i * stride, out, max_leaves, max_bytes, ctx=ctx, byteorder=byteorder)
         return
     scalar = (
         (kind == INTEGER and llvm.IsAConstantInt(value))
@@ -902,6 +1139,7 @@ def zero_fill_globals(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
 
 
 ERROR_NAME_TABLE = b"__zig_error_name_table"
+ERROR_NAME_ENTRY_BYTES = 16
 ZEXT = 31
 
 
@@ -925,7 +1163,7 @@ def _error_names(llvm: Llvm, td, table) -> list[bytes]:
         or llvm.GetLinkage(table) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE)
         or not initializer
         or llvm.TypeKind(ty) != ARRAY
-        or llvm.ABISize(td, llvm.ElementType(ty)) != 16
+        or llvm.ABISize(td, llvm.ElementType(ty)) != ERROR_NAME_ENTRY_BYTES
     ):
         raise _Skip("unexpected error name table")
     names = []
@@ -949,7 +1187,52 @@ def _error_names(llvm: Llvm, td, table) -> list[bytes]:
         if count >= len(raw) or raw[count] != 0:
             raise _Skip("error name is not NUL-terminated")
         names.append(raw[:count])
+    if not names:
+        raise _Skip("unexpected error name table")
     return names
+
+
+def _select_arm(llvm: Llvm, inst, value) -> tuple | None:
+    """When `inst` is a scalar `select` with `value` as exactly one arm,
+    returns `(condition, picks_value_on_true)`, else None."""
+    if not llvm.IsASelectInst(inst) or llvm.NumOperands(inst) != 3:
+        return None
+    cond = llvm.GetOperand(inst, 0)
+    cond_type = llvm.TypeOf(cond)
+    if llvm.TypeKind(cond_type) != INTEGER or llvm.IntWidth(cond_type) != 1:
+        return None
+    true_arm, false_arm = llvm.GetOperand(inst, 1), llvm.GetOperand(inst, 2)
+    if true_arm == false_arm or value not in (true_arm, false_arm):
+        return None
+    return cond, true_arm == value
+
+
+def _length_reads(llvm: Llvm, pointer) -> None:
+    """Verifies every use of `pointer` is a 64-bit integer load."""
+    for user in _users(llvm, pointer):
+        ty = llvm.TypeOf(user)
+        if not llvm.IsALoadInst(user) or llvm.TypeKind(ty) != INTEGER or llvm.IntWidth(ty) != 64:
+            raise _Skip("error name length used other than by a load")
+
+
+def _passes_to_length_reader(llvm: Llvm, call, field) -> bool:
+    """Whether `call` passes `field` only as arguments of a function defined in
+    the module that only loads a 64-bit length from them."""
+    callee = llvm.IsAFunction(llvm.CalledValue(call))
+    if not callee or llvm.IsDeclaration(callee):
+        return False
+    arguments = llvm.NumOperands(call) - 1
+    if arguments != llvm.CountParams(callee):
+        return False
+    passed = False
+    for i in range(arguments):
+        if llvm.GetOperand(call, i) == field:
+            passed = True
+            try:
+                _length_reads(llvm, llvm.GetParam(callee, i))
+            except _Skip:
+                return False
+    return passed
 
 
 def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
@@ -974,11 +1257,29 @@ def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
     return passed
 
 
-def _entry_reads(llvm: Llvm, entry, allow_phi: bool, allow_calls: bool = True) -> tuple[list, list, list, list, list]:
+def _entry_reads(
+    llvm: Llvm,
+    entry,
+    allow_phi: bool,
+    allow_calls: bool = True,
+    allow_select: bool = False,
+) -> tuple[list, list, list, list, list, list, list, list, list]:
     """The loads of an entry's name pointer and length, the length-field
-    addresses, the PHIs that merge entries, and the calls that pass the entry
-    to a function that only reads it. Anything else stops the pass."""
-    name_loads, length_loads, length_fields, phis, calls = [], [], [], [], []
+    addresses, the PHIs that merge entries, the calls that pass the entry to a
+    function that only reads it, the scalar selects that choose between the
+    entry (or its length field) and another pointer before reading, and the
+    PHIs and read-only calls on the length field. Anything else stops the pass."""
+    (
+        name_loads,
+        length_loads,
+        length_fields,
+        phis,
+        calls,
+        entry_selects,
+        length_selects,
+        length_phis,
+        length_calls,
+    ) = [], [], [], [], [], [], [], [], []
     for user in _users(llvm, entry):
         if llvm.IsALoadInst(user) and llvm.TypeKind(llvm.TypeOf(user)) == POINTER:
             name_loads.append(user)
@@ -993,24 +1294,74 @@ def _entry_reads(llvm: Llvm, entry, allow_phi: bool, allow_calls: bool = True) -
                 raise _Skip("error name entry read at an unexpected offset")
             for load in _users(llvm, user):
                 ty = llvm.TypeOf(load)
-                if not llvm.IsALoadInst(load) or llvm.TypeKind(ty) != INTEGER or llvm.IntWidth(ty) != 64:
+                if llvm.IsALoadInst(load) and llvm.TypeKind(ty) == INTEGER and llvm.IntWidth(ty) == 64:
+                    length_loads.append(load)
+                elif allow_phi and llvm.IsAPHINode(load):
+                    _length_reads(llvm, load)
+                    length_phis.append((load, user))
+                elif allow_calls and llvm.IsACallInst(load) and _passes_to_length_reader(llvm, load, user):
+                    length_calls.append((load, user))
+                elif allow_select and _select_arm(llvm, load, user) is not None:
+                    _length_reads(llvm, load)
+                    length_selects.append((load, user))
+                else:
                     raise _Skip("error name length used other than by a load")
-                length_loads.append(load)
             length_fields.append(user)
         elif allow_phi and llvm.IsAPHINode(user):
             phis.append(user)
         elif allow_calls and llvm.IsACallInst(user) and _passes_to_reader(llvm, user, entry):
             if user not in calls:
                 calls.append(user)
+        elif allow_select and _select_arm(llvm, user, entry) is not None:
+            _entry_reads(llvm, user, allow_phi=False, allow_calls=False, allow_select=False)
+            entry_selects.append(user)
         else:
             raise _Skip("error name entry used other than by reading it")
-    return name_loads, length_loads, length_fields, phis, calls
+    return (
+        name_loads,
+        length_loads,
+        length_fields,
+        phis,
+        calls,
+        entry_selects,
+        length_selects,
+        length_phis,
+        length_calls,
+    )
+
+
+def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
+    """For selects reading an error-name entry (and/or its +8 length field),
+    verifies they all sit in one block under one (condition, polarity) and
+    returns `(earliest_select, condition, picks_table_on_true)`."""
+    if not entry_selects and not length_selects:
+        return None
+    arms = [(_select_arm(llvm, sel, gep), sel) for sel in entry_selects]
+    arms.extend((_select_arm(llvm, sel, lf), sel) for sel, lf in length_selects)
+    if any(arm is None for arm, _ in arms):
+        raise _Skip("error name entry used other than by reading it")
+    cond, picks_true = arms[0][0]
+    block = llvm.InstParent(arms[0][1])
+    select_set = set()
+    for (c, pt), sel in arms:
+        if c != cond or pt != picks_true or llvm.InstParent(sel) != block:
+            raise _Skip("error name entry used other than by reading it")
+        select_set.add(sel)
+    inst = llvm.FirstInstruction(block)
+    while inst:
+        if inst in select_set:
+            return inst, cond, picks_true
+        inst = llvm.NextInstruction(inst)
+    raise _Skip("error name entry used other than by reading it")
 
 
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     """`pgso.error_name(index)` returns the same (pointer, length) pair as the
     table entry. The names share one blob, each still NUL-terminated, and an
-    entry's length is the distance to the next name minus its NUL."""
+    entry's length is the distance to the next name minus its NUL. When
+    `__pgso_inflate_once` is linked in the module and raw deflate shrinks the
+    blob enough to pay for the helper, the blob lives compressed in rodata and
+    inflates lazily once into zero-filled `.bss` on first cold use."""
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     blob = b"".join(name + b"\x00" for name in names)
     offsets = [0]
@@ -1020,12 +1371,44 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     values = (P * len(offsets))(*[llvm.ConstInt(width, offset, 0) for offset in offsets])
     offset_table = llvm.AddGlobal(mod, llvm.ArrayType2(width, len(offsets)), b"pgso.error_name_offsets")
     llvm.SetInitializer(offset_table, llvm.ConstArray2(width, values, len(offsets)))
-    blob_global = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob)), b"pgso.error_names")
-    llvm.SetInitializer(blob_global, llvm.ConstString(ctx, blob, len(blob), 1))
-    for glob in (offset_table, blob_global):
-        llvm.SetGlobalConstant(glob, 1)
-        llvm.SetLinkage(glob, INTERNAL_LINKAGE)
-        llvm.SetUnnamedAddress(glob, GLOBAL_UNNAMED_ADDR)
+    llvm.SetGlobalConstant(offset_table, 1)
+    llvm.SetLinkage(offset_table, INTERNAL_LINKAGE)
+    llvm.SetUnnamedAddress(offset_table, GLOBAL_UNNAMED_ADDR)
+
+    inflate = _find_inflate_once(llvm, ctx, mod)
+    compressed = zlib.compress(blob, level=9, wbits=-15) if inflate is not None else None
+    use_compressed = (
+        inflate is not None
+        and compressed is not None
+        and len(compressed) + COMPRESS_MIN_SAVINGS_BYTES <= len(blob)
+    )
+    if use_compressed:
+        blob_global, z_global, state_global = _emit_compressed_blob(
+            llvm,
+            ctx,
+            mod,
+            blob,
+            compressed,
+            b"pgso.error_names",
+            b"pgso.error_names.z",
+            b"pgso.error_names.state",
+            1,
+            unnamed_buf=False,
+        )
+        blob_info = {
+            "compressed": True,
+            "raw_blob_bytes": len(blob),
+            "compressed_blob_bytes": len(compressed),
+            "saved_blob_bytes": len(blob) - len(compressed),
+        }
+    else:
+        blob_global = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob)), b"pgso.error_names")
+        llvm.SetInitializer(blob_global, llvm.ConstString(ctx, blob, len(blob), 1))
+        llvm.SetGlobalConstant(blob_global, 1)
+        llvm.SetLinkage(blob_global, INTERNAL_LINKAGE)
+        llvm.SetUnnamedAddress(blob_global, GLOBAL_UNNAMED_ADDR)
+        z_global = state_global = None
+        blob_info = {}
 
     pointer = llvm.PointerType(ctx, 0)
     pair = llvm.StructType(ctx, (P * 2)(pointer, i64), 2, 0)
@@ -1035,7 +1418,25 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     for attribute in ("noinline", "minsize", "optsize", "nounwind"):
         llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
     builder = llvm.CreateBuilder(ctx)
-    llvm.PositionAtEnd(builder, llvm.AppendBlock(ctx, fn, b"entry"))
+    entry_bb = llvm.AppendBlock(ctx, fn, b"entry")
+    llvm.PositionAtEnd(builder, entry_bb)
+    if use_compressed:
+        lookup_bb = llvm.AppendBlock(ctx, fn, b"lookup")
+        _emit_inflate_guard(
+            llvm,
+            ctx,
+            builder,
+            fn,
+            inflate[0],
+            inflate[1],
+            state_global,
+            blob_global,
+            len(blob),
+            z_global,
+            len(compressed),
+            lookup_bb,
+        )
+        llvm.PositionAtEnd(builder, lookup_bb)
     index = llvm.GetParam(fn, 0)
     start_at = llvm.BuildGEP2(builder, width, offset_table, (P * 1)(index), 1, b"")
     end_at = llvm.BuildGEP2(builder, width, start_at, (P * 1)(llvm.ConstInt(i64, 1, 0)), 1, b"")
@@ -1046,7 +1447,281 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     result = llvm.BuildInsertValue(builder, llvm.GetPoison(pair), name, 0, b"")
     result = llvm.BuildInsertValue(builder, result, length, 1, b"")
     llvm.BuildRet(builder, result)
-    return fn, fn_type
+    return fn, fn_type, blob_info
+
+
+def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
+    """The first function name reachable from `value` through its users."""
+    if llvm.IsAInstruction(value):
+        return llvm.name(llvm.BlockParent(llvm.InstParent(value)))
+    if depth >= 4:
+        return None
+    for user in _users(llvm, value):
+        found = _enclosing_function_name(llvm, user, depth + 1)
+        if found:
+            return found
+    return None
+
+
+def _describe_table_user(llvm: Llvm, user) -> tuple[str | None, str]:
+    """Describes an unrecognized user of `__zig_error_name_table` as
+    `(function_name_or_none, user_kind)` for skip diagnostics."""
+    if llvm.IsAInstruction(user):
+        fn_name = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
+        if llvm.IsACallInst(user) or llvm.IsAInvoke(user) or llvm.IsACallBr(user):
+            kind = "call"
+        elif llvm.IsAStoreInst(user):
+            kind = "store"
+        elif llvm.IsALoadInst(user):
+            kind = "load"
+        elif llvm.IsAGEPInst(user):
+            kind = "gep"
+        elif llvm.IsAPHINode(user):
+            kind = "phi"
+        elif llvm.IsASelectInst(user):
+            kind = "select"
+        elif llvm.IsAICmpInst(user):
+            kind = "icmp"
+        else:
+            kind = f"instruction(opcode={llvm.InstOpcode(user)})"
+        return fn_name or None, kind
+    if llvm.IsAConstantExpr(user):
+        opcode = llvm.ConstOpcode(user)
+        op_name = "gep" if opcode == GET_ELEMENT_PTR else CASTS.get(opcode, f"opcode={opcode}")
+        return _enclosing_function_name(llvm, user), f"constant_expr({op_name})"
+    if llvm.IsAGlobalValue(user):
+        name = llvm.name(user)
+        return None, f"global({name})" if name else "global"
+    if llvm.IsConstant(user):
+        return _enclosing_function_name(llvm, user), "constant"
+    return None, "value"
+
+
+def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int, int] | None:
+    """When `ce` is a ConstantExpr GEP into `table` at a valid entry (`rem=0`)
+    or length-field (`rem=8`) byte offset, returns `(entry_index, rem)`."""
+    if not llvm.IsAConstantExpr(ce) or llvm.ConstOpcode(ce) != GET_ELEMENT_PTR:
+        return None
+    n = llvm.NumOperands(ce)
+    if n < 2 or llvm.GetOperand(ce, 0) != table:
+        return None
+    if n == 2:
+        idx_val = llvm.GetOperand(ce, 1)
+        if not llvm.IsAConstantInt(idx_val):
+            return None
+        byte_offset = llvm.ConstSExt(idx_val) * llvm.ABISize(td, llvm.GEPSourceType(ce))
+    elif n in (3, 4):
+        idx0, idx1 = llvm.GetOperand(ce, 1), llvm.GetOperand(ce, 2)
+        if not llvm.IsAConstantInt(idx0) or not llvm.IsAConstantInt(idx1):
+            return None
+        if llvm.ConstSExt(idx0) != 0:
+            return None
+        src_ty = llvm.GEPSourceType(ce)
+        if llvm.TypeKind(src_ty) != ARRAY:
+            return None
+        elem_ty = llvm.ElementType(src_ty)
+        if llvm.ABISize(td, elem_ty) != ERROR_NAME_ENTRY_BYTES:
+            return None
+        byte_offset = llvm.ConstSExt(idx1) * ERROR_NAME_ENTRY_BYTES
+        if n == 4:
+            idx2 = llvm.GetOperand(ce, 3)
+            if not llvm.IsAConstantInt(idx2) or llvm.TypeKind(elem_ty) != STRUCT:
+                return None
+            field = llvm.ConstSExt(idx2)
+            if field not in (0, 1):
+                return None
+            byte_offset += llvm.OffsetOfElement(td, elem_ty, field)
+    else:
+        return None
+    if byte_offset < 0:
+        return None
+    entry_index, rem = divmod(byte_offset, ERROR_NAME_ENTRY_BYTES)
+    if rem not in (0, 8) or entry_index >= count:
+        return None
+    return entry_index, rem
+
+
+def _is_eh_pad(llvm: Llvm, inst) -> bool:
+    """Whether `inst` is an exception-handling pad that must remain the first
+    non-PHI instruction in its basic block (so nothing may be inserted before it)."""
+    return bool(
+        llvm.IsACatchSwitchInst(inst)
+        or llvm.IsACatchPadInst(inst)
+        or llvm.IsACleanupPadInst(inst)
+        or llvm.IsALandingPad(inst)
+    )
+
+
+def _call_arg_max_load_align(llvm: Llvm, call, value) -> int:
+    callee = llvm.CalledValue(call)
+    if not callee or not llvm.IsAFunction(callee) or llvm.IsDeclaration(callee):
+        return 0
+    best = 0
+    for k in range(llvm.NumOperands(call) - 1):
+        if llvm.GetOperand(call, k) == value:
+            best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+    return best
+
+
+def _max_load_align(llvm: Llvm, pointer, *, allow_calls: bool = False) -> int:
+    best = 0
+    for user in _users(llvm, pointer):
+        if llvm.IsALoadInst(user):
+            best = max(best, llvm.GetAlignment(user))
+        elif llvm.IsAGEPInst(user):
+            best = max(best, _max_load_align(llvm, user, allow_calls=allow_calls))
+        elif allow_calls and llvm.IsACallInst(user):
+            best = max(best, _call_arg_max_load_align(llvm, user, pointer))
+    return best
+
+
+def _slot_alignment(llvm: Llvm, table, gep, reads) -> int:
+    """Alignment for a spilled `{ ptr, i64 }` stack slot: at least
+    `ERROR_NAME_ENTRY_BYTES`, the table's alignment, and the largest alignment
+    of any load redirected to it."""
+    best = max(ERROR_NAME_ENTRY_BYTES, llvm.GetAlignment(table))
+    _, _, _, gep_phis, gep_calls, entry_selects, length_selects, gep_length_phis, gep_length_calls = reads
+    for sel in entry_selects:
+        best = max(best, _max_load_align(llvm, sel))
+    for sel, _ in length_selects:
+        best = max(best, _max_load_align(llvm, sel))
+    for phi in gep_phis:
+        best = max(best, _max_load_align(llvm, phi, allow_calls=True))
+    for lphi, _ in gep_length_phis:
+        best = max(best, _max_load_align(llvm, lphi))
+    for call in gep_calls:
+        best = max(best, _call_arg_max_load_align(llvm, call, gep))
+    for call, lf in gep_length_calls:
+        best = max(best, _call_arg_max_load_align(llvm, call, lf))
+    return best
+
+
+def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> None:
+    """Rewrites valid instruction-only ConstantExpr GEPs into `table` (such as
+    constant error indices folded by `ipsccp`) into real GEP instructions so
+    the standard `compact-error-names` proof and rewrite handle them."""
+    builder = llvm.CreateBuilder(ctx)
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    entry_ty = llvm.ArrayType2(i8, ERROR_NAME_ENTRY_BYTES)
+    gep_cache: dict[tuple[int, int], int] = {}
+    field_cache: dict[tuple[int, int], int] = {}
+
+    def get_gep(before, entry_index: int):
+        key = (before, entry_index)
+        gep = gep_cache.get(key)
+        if gep is not None:
+            return gep
+        llvm.PositionBefore(builder, before)
+        placeholder = llvm.BuildFreeze(builder, table, b"")
+        gep = llvm.BuildGEP2(builder, entry_ty, placeholder, (P * 1)(llvm.ConstInt(i64, entry_index, 0)), 1, b"")
+        llvm.SetOperand(gep, 0, table)
+        llvm.Erase(placeholder)
+        gep_cache[key] = gep
+        return gep
+
+    def get_value(before, entry_index: int, rem: int):
+        gep = get_gep(before, entry_index)
+        if rem == 0:
+            return gep
+        key = (before, entry_index)
+        field = field_cache.get(key)
+        if field is not None:
+            return field
+        llvm.PositionBefore(builder, before)
+        field = llvm.BuildGEP2(builder, i8, gep, (P * 1)(llvm.ConstInt(i64, 8, 0)), 1, b"")
+        field_cache[key] = field
+        return field
+
+    for user in _users(llvm, table):
+        parsed = _const_gep_entry_offset(llvm, td, user, table, count)
+        if parsed is None:
+            continue
+        ce_users = _users(llvm, user)
+        if not ce_users or not all(llvm.IsAInstruction(u) for u in ce_users):
+            continue
+        # Ensure every insertion point (PHI predecessor terminator or direct
+        # user) accepts an instruction before it (never an EH pad such as catchswitch).
+        valid = True
+        for u in ce_users:
+            if llvm.IsAPHINode(u):
+                for k in range(llvm.CountIncoming(u)):
+                    if llvm.IncomingValue(u, k) == user:
+                        pred = llvm.IncomingBlock(u, k)
+                        term = llvm.BlockTerminator(pred) if pred else None
+                        if not term or _is_eh_pad(llvm, term):
+                            valid = False
+                            break
+            elif _is_eh_pad(llvm, u):
+                valid = False
+            if not valid:
+                break
+        if not valid:
+            continue
+        entry_index, rem = parsed
+        for u in ce_users:
+            if llvm.IsAPHINode(u):
+                for k in range(llvm.CountIncoming(u)):
+                    if llvm.IncomingValue(u, k) == user:
+                        term = llvm.BlockTerminator(llvm.IncomingBlock(u, k))
+                        llvm.SetOperand(u, k, get_value(term, entry_index, rem))
+            else:
+                for k in range(llvm.NumOperands(u)):
+                    if llvm.GetOperand(u, k) == user:
+                        llvm.SetOperand(u, k, get_value(u, entry_index, rem))
+
+
+def _slot_clobbered_before_read(llvm: Llvm, gep, phi, readers: set) -> bool:
+    """Whether a CFG path from `phi` can execute `gep` (overwriting its stack
+    slot) and then reach any instruction in `readers` before re-entering
+    `phi`'s block (where `phi` takes its next iteration's value)."""
+    phi_block = llvm.InstParent(phi)
+    gep_block = llvm.InstParent(gep)
+    seen_gep = False
+    inst = llvm.FirstInstruction(phi_block)
+    while inst:
+        if not llvm.IsAPHINode(inst):
+            if inst == gep:
+                seen_gep = True
+            elif inst in readers and seen_gep:
+                return True
+        inst = llvm.NextInstruction(inst)
+    worklist = []
+    visited = set()
+    term = llvm.BlockTerminator(phi_block)
+    if term:
+        for i in range(llvm.NumSuccessors(term)):
+            succ = llvm.Successor(term, i)
+            if succ != phi_block:
+                state = (succ, seen_gep)
+                if state not in visited:
+                    visited.add(state)
+                    worklist.append(state)
+    while worklist:
+        block, clobbered = worklist.pop()
+        if block == gep_block:
+            inst = llvm.FirstInstruction(block)
+            while inst:
+                if inst == gep:
+                    clobbered = True
+                elif inst in readers and clobbered:
+                    return True
+                inst = llvm.NextInstruction(inst)
+        elif clobbered:
+            inst = llvm.FirstInstruction(block)
+            while inst:
+                if inst in readers:
+                    return True
+                inst = llvm.NextInstruction(inst)
+        term = llvm.BlockTerminator(block)
+        if term:
+            for i in range(llvm.NumSuccessors(term)):
+                succ = llvm.Successor(term, i)
+                if succ != phi_block:
+                    state = (succ, clobbered)
+                    if state not in visited:
+                        visited.add(state)
+                        worklist.append(state)
+    return False
 
 
 def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
@@ -1069,46 +1744,123 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         if not table:
             raise _Skip("no error name table")
         names = _error_names(llvm, td, table)
+        _materialize_table_const_geps(llvm, ctx, td, table, len(names))
         plans, phis = [], {}
         for user in _users(llvm, table):
+            if llvm.IsAConstantExpr(user) and not _users(llvm, user):
+                continue
             if not llvm.IsAGEPInst(user) or llvm.NumOperands(user) != 2 or llvm.GetOperand(user, 0) != table:
+                fn_name, user_kind = _describe_table_user(llvm, user)
+                if fn_name:
+                    summary["function"] = fn_name
+                summary["user_kind"] = user_kind
                 raise _Skip("error name table used other than by indexing it")
             index = llvm.GetOperand(user, 1)
             index_type = llvm.TypeOf(index)
-            if llvm.ABISize(td, llvm.GEPSourceType(user)) != 16 or llvm.TypeKind(index_type) != INTEGER or llvm.IntWidth(index_type) != 64:
+            if llvm.ABISize(td, llvm.GEPSourceType(user)) != ERROR_NAME_ENTRY_BYTES or llvm.TypeKind(index_type) != INTEGER or llvm.IntWidth(index_type) != 64:
+                fn_name, user_kind = _describe_table_user(llvm, user)
+                if fn_name:
+                    summary["function"] = fn_name
+                summary["user_kind"] = user_kind
                 raise _Skip("unexpected error name index")
-            reads = _entry_reads(llvm, user, allow_phi=True)
-            plans.append((user, index, reads))
+            try:
+                reads = _entry_reads(llvm, user, allow_phi=True, allow_select=True)
+                sel_plan = _select_plan(llvm, user, reads[5], reads[6])
+                if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4, 7, 8)):
+                    raise _Skip("error name entry used other than by reading it")
+                for lphi, _ in reads[7]:
+                    if _slot_clobbered_before_read(llvm, user, lphi, set(_users(llvm, lphi))):
+                        raise _Skip("error name length used other than by a load")
+            except _Skip as reason:
+                summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
+                raise reason
+            plans.append((user, index, reads, sel_plan))
             for phi in reads[3]:
-                phis[phi] = None
-        for phi in phis:
-            # The merged pointer must itself be read only as an entry.
-            _entry_reads(llvm, phi, allow_phi=False)
+                phis.setdefault(phi, []).append(user)
+        for phi, sources in phis.items():
+            # The merged pointer must itself be read only as an entry, and no
+            # spilled GEP feeding it may overwrite its stack slot before a read.
+            try:
+                phi_reads = _entry_reads(llvm, phi, allow_phi=False)
+                readers = (
+                    set(phi_reads[0])
+                    | set(phi_reads[1])
+                    | set(phi_reads[4])
+                    | {call for call, _ in phi_reads[8]}
+                )
+                for src_gep in sources:
+                    if _slot_clobbered_before_read(llvm, src_gep, phi, readers):
+                        raise _Skip("error name entry used other than by reading it")
+            except _Skip as reason:
+                summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
+                raise reason
     except _Skip as reason:
-        llvm.save(mod, output)
+        output.write_bytes(source.read_bytes())
         summary["skipped"] = str(reason)
         return summary
 
-    fn, fn_type = _error_name_function(llvm, ctx, mod, names)
+    fn, fn_type, blob_info = _error_name_function(llvm, ctx, mod, names)
+    summary.update(blob_info)
+    _mark_inflate_once_cold(llvm, ctx, mod)
     builder = llvm.CreateBuilder(ctx)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     pair = llvm.StructType(ctx, (P * 2)(llvm.PointerType(ctx, 0), i64), 2, 0)
 
-    def new_slot(inst):
+    def new_slot(inst, align: int):
         entry_block = llvm.EntryBlock(llvm.BlockParent(llvm.InstParent(inst)))
         llvm.PositionBefore(builder, llvm.FirstInstruction(entry_block))
         slot = llvm.BuildAlloca(builder, pair, b"")
-        llvm.SetAlignment(slot, 8)
+        llvm.SetAlignment(slot, align)
         return slot
 
-    def store_pair(slot, name, length):
-        llvm.SetAlignment(llvm.BuildStore(builder, name, slot), 8)
+    def store_pair(slot, name, length, align: int):
+        llvm.SetAlignment(llvm.BuildStore(builder, name, slot), align)
         length_at = llvm.BuildGEP2(builder, i8, slot, (P * 1)(llvm.ConstInt(i64, 8, 0)), 1, b"")
         llvm.SetAlignment(llvm.BuildStore(builder, length, length_at), 8)
+        return length_at
 
-    slots = {phi: new_slot(phi) for phi in phis}
-    for gep, index, (name_loads, length_loads, length_fields, gep_phis, gep_calls) in plans:
-        call_slot = new_slot(gep) if gep_calls else None
+    for gep, index, reads, sel_plan in plans:
+        (
+            name_loads,
+            length_loads,
+            length_fields,
+            gep_phis,
+            gep_calls,
+            entry_selects,
+            length_selects,
+            gep_length_phis,
+            gep_length_calls,
+        ) = reads
+        if sel_plan is not None:
+            first_sel, cond, picks_true = sel_plan
+            slot_align = _slot_alignment(llvm, table, gep, reads)
+            slot = new_slot(first_sel, slot_align)
+            llvm.PositionBefore(builder, first_sel)
+            zero = llvm.ConstInt(i64, 0, 0)
+            # When the select takes the other pointer, `index` may not be read
+            # in the original program; index 0 is always in bounds in the offset table.
+            safe_index = (
+                llvm.BuildSelect(builder, cond, index, zero, b"")
+                if picks_true
+                else llvm.BuildSelect(builder, cond, zero, index, b"")
+            )
+            call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(safe_index), 1, b"")
+            name = llvm.BuildExtractValue(builder, call, 0, b"")
+            length = llvm.BuildExtractValue(builder, call, 1, b"")
+            length_at = store_pair(slot, name, length, slot_align)
+            arm = 1 if picks_true else 2
+            for sel in entry_selects:
+                llvm.SetOperand(sel, arm, slot)
+            for sel, _ in length_selects:
+                llvm.SetOperand(sel, arm, length_at)
+            for field in length_fields:
+                llvm.Erase(field)
+            summary["spilled_reads"] += 1
+            llvm.Erase(gep)
+            continue
+        needs_slot = bool(gep_phis or gep_calls or gep_length_phis or gep_length_calls)
+        slot_align = _slot_alignment(llvm, table, gep, reads) if needs_slot else 0
+        spill_slot = new_slot(gep, slot_align) if needs_slot else None
         llvm.PositionBefore(builder, gep)
         call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
         name = llvm.BuildExtractValue(builder, call, 0, b"")
@@ -1119,22 +1871,27 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         for load in length_loads:
             llvm.ReplaceAllUses(load, length)
             llvm.Erase(load)
-        for field in length_fields:
-            llvm.Erase(field)
-        for phi in gep_phis:
-            slot = slots[phi]
-            store_pair(slot, name, length)
-            for k in range(llvm.CountIncoming(phi)):
-                if llvm.IncomingValue(phi, k) == gep:
-                    llvm.SetOperand(phi, k, slot)
-            summary["spilled_reads"] += 1
-        if call_slot is not None:
-            store_pair(call_slot, name, length)
+        if spill_slot is not None:
+            length_at = store_pair(spill_slot, name, length, slot_align)
+            for phi in gep_phis:
+                for k in range(llvm.CountIncoming(phi)):
+                    if llvm.IncomingValue(phi, k) == gep:
+                        llvm.SetOperand(phi, k, spill_slot)
+            for lphi, lf in gep_length_phis:
+                for k in range(llvm.CountIncoming(lphi)):
+                    if llvm.IncomingValue(lphi, k) == lf:
+                        llvm.SetOperand(lphi, k, length_at)
             for passing in gep_calls:
                 for k in range(llvm.NumOperands(passing) - 1):
                     if llvm.GetOperand(passing, k) == gep:
-                        llvm.SetOperand(passing, k, call_slot)
+                        llvm.SetOperand(passing, k, spill_slot)
+            for passing, lf in gep_length_calls:
+                for k in range(llvm.NumOperands(passing) - 1):
+                    if llvm.GetOperand(passing, k) == lf:
+                        llvm.SetOperand(passing, k, length_at)
             summary["spilled_reads"] += 1
+        for field in length_fields:
+            llvm.Erase(field)
         if name_loads or length_loads:
             summary["rewritten_reads"] += 1
         llvm.Erase(gep)
@@ -1156,7 +1913,7 @@ def _instructions(llvm: Llvm, fn):
 
 def _expandable_operands(llvm: Llvm, inst) -> range:
     count = llvm.NumOperands(inst)
-    if llvm.IsAPHINode(inst) or llvm.IsALandingPad(inst) or llvm.IsAIntrinsic(inst):
+    if llvm.IsAPHINode(inst) or _is_eh_pad(llvm, inst) or llvm.IsAIntrinsic(inst):
         return range(0)
     if llvm.IsACallInst(inst) or llvm.IsAInvoke(inst) or llvm.IsACallBr(inst):
         # The last operand is the callee.
@@ -1281,7 +2038,7 @@ def _widenable_operands(llvm: Llvm, inst) -> range:
         # block, and where that block is in a region and the PHI is not, the
         # outliner can drop the region's store of the PHI's value.
         llvm.IsAPHINode(inst)
-        or llvm.IsALandingPad(inst)
+        or _is_eh_pad(llvm, inst)
         or llvm.IsAAllocaInst(inst)
         # The outliner only matches GEPs with equal indices, and struct
         # indices must stay constant.
@@ -1491,8 +2248,21 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return {"pass": "minsize-functions", "defined_functions": len(defined), "minsize_functions": len(small)}
 
 
+def _function_names(functions: pathlib.Path) -> set[str]:
+    """The function names listed in `functions`, one to a line. A file that is
+    not UTF-8, or that cannot be read, is a PassError that names the list,
+    which main reports on one escaped line, not a traceback."""
+    try:
+        text = functions.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise PassError(f"{functions} is not UTF-8: {error}") from error
+    except OSError as error:
+        raise PassError(f"could not read --functions list: {functions}: {error.strerror or error}") from error
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
 def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    names = _function_names(functions)
     ctx, mod = llvm.load(source)
     marked = 0
     fn = llvm.FirstFunction(mod)
@@ -1507,6 +2277,23 @@ def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions
     return {"pass": "no-outline", "listed_functions": len(names), "marked_functions": marked}
 
 
+def opt_size(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
+    names = _function_names(functions)
+    ctx, mod = llvm.load(source)
+    optsize = llvm.kind("optsize")
+    marked = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn) and llvm.name(fn) in names:
+            llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, optsize, 0))
+            marked += 1
+        fn = llvm.NextFunction(fn)
+    if marked == 0:
+        raise PassError(f"no function listed in {functions} is defined")
+    llvm.save(mod, output)
+    return {"pass": "opt-size", "listed_functions": len(names), "marked_functions": marked}
+
+
 def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     named = 0
@@ -1518,6 +2305,343 @@ def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> di
         fn = llvm.NextFunction(fn)
     llvm.save(mod, output)
     return {"pass": "name-functions", "named_functions": named}
+
+
+def cold_memops(
+    llvm: Llvm,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    min_bytes: int = COLD_MEMOP_MIN_BYTES,
+) -> dict:
+    """Inside `minsize` functions, rewrite non-volatile constant-length memory
+    intrinsics strictly larger than `min_bytes` into `nobuiltin` libc calls.
+
+    Hot functions without `minsize` keep inline copies and fills; volatile
+    operations, variable lengths, inline-only intrinsics, and lengths at or
+    under `min_bytes` are left untouched.
+    """
+    if min_bytes < 0:
+        raise PassError("--min-bytes must be non-negative")
+    ctx, mod = llvm.load(source)
+    minsize_kind = llvm.kind("minsize")
+    nobuiltin_attr = llvm.CreateEnumAttr(ctx, llvm.kind("nobuiltin"), 0)
+    ptr_ty = llvm.PointerType(ctx, 0)
+    i32_ty = llvm.Int32Ty(ctx)
+    i64_ty = llvm.Int64Ty(ctx)
+    builder = llvm.CreateBuilder(ctx)
+    libc_targets: dict[str, tuple[object, object] | None] = {}
+
+    def get_libc_target(libc_name: str, is_memset: bool):
+        if libc_name in libc_targets:
+            return libc_targets[libc_name]
+        param_tys = (P * 3)(ptr_ty, i32_ty if is_memset else ptr_ty, i64_ty)
+        fn_type = llvm.FunctionType(ptr_ty, param_tys, 3, 0)
+        raw_name = libc_name.encode()
+        existing = llvm.GetNamedFunction(mod, raw_name)
+        if existing:
+            if (
+                not llvm.IsDeclaration(existing)
+                or llvm.GetLinkage(existing) != EXTERNAL_LINKAGE
+                or llvm.FunctionCallConv(existing) != 0
+                or llvm.GlobalValueType(existing) != fn_type
+            ):
+                libc_targets[libc_name] = None
+                return None
+            target_fn = existing
+        elif (
+            llvm.GetNamedGlobal(mod, raw_name)
+            or llvm.GetNamedAlias(mod, raw_name, len(raw_name))
+            or llvm.GetNamedIFunc(mod, raw_name, len(raw_name))
+        ):
+            libc_targets[libc_name] = None
+            return None
+        else:
+            target_fn = llvm.AddFunction(mod, raw_name, fn_type)
+            if llvm.name(target_fn) != libc_name:
+                llvm.DeleteFunction(target_fn)
+                libc_targets[libc_name] = None
+                return None
+        libc_targets[libc_name] = (target_fn, fn_type)
+        return libc_targets[libc_name]
+
+    summary = {
+        "pass": "cold-memops",
+        "min_bytes": min_bytes,
+        "minsize_functions": 0,
+        "rewritten_memcpy": 0,
+        "rewritten_memmove": 0,
+        "rewritten_memset": 0,
+        "rewritten_calls": 0,
+        "rewritten_bytes": 0,
+        "skipped_non_minsize": 0,
+        "skipped_volatile": 0,
+        "skipped_non_constant": 0,
+        "skipped_small": 0,
+        "skipped_signature": 0,
+    }
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn):
+            fn_name = llvm.name(fn)
+            if fn_name not in ("memcpy", "memmove", "memset"):
+                is_minsize = bool(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind))
+                if is_minsize:
+                    summary["minsize_functions"] += 1
+                for inst in _instructions(llvm, fn):
+                    if not llvm.IsACallInst(inst) or not llvm.IsAIntrinsic(inst):
+                        continue
+                    callee = llvm.CalledValue(inst)
+                    if not callee or not llvm.IsAFunction(callee):
+                        continue
+                    spec = COLD_MEMOP_INTRINSICS.get(llvm.name(callee))
+                    if spec is None:
+                        continue
+                    if not is_minsize:
+                        summary["skipped_non_minsize"] += 1
+                        continue
+                    if llvm.NumArgOperands(inst) != 4:
+                        continue
+                    vol = llvm.GetOperand(inst, 3)
+                    if not llvm.IsAConstantInt(vol) or llvm.ConstZExt(vol) != 0:
+                        summary["skipped_volatile"] += 1
+                        continue
+                    length = llvm.GetOperand(inst, 2)
+                    if not llvm.IsAConstantInt(length):
+                        summary["skipped_non_constant"] += 1
+                        continue
+                    n = int(llvm.ConstZExt(length))
+                    if n <= min_bytes:
+                        summary["skipped_small"] += 1
+                        continue
+                    libc_name, is_memset = spec
+                    resolved = get_libc_target(libc_name, is_memset)
+                    if resolved is None:
+                        summary["skipped_signature"] += 1
+                        continue
+                    libc_fn, fn_type = resolved
+                    llvm.PositionBefore(builder, inst)
+                    dst = llvm.GetOperand(inst, 0)
+                    src_or_val = llvm.GetOperand(inst, 1)
+                    if is_memset:
+                        src_or_val = llvm.BuildZExt(builder, src_or_val, i32_ty, b"")
+                    call = llvm.BuildCall2(
+                        builder, fn_type, libc_fn, (P * 3)(dst, src_or_val, length), 3, b""
+                    )
+                    llvm.AddCallSiteAttr(call, FUNCTION_INDEX, nobuiltin_attr)
+                    loc = llvm.DebugLoc(inst)
+                    if loc:
+                        llvm.SetDebugLoc(call, loc)
+                    llvm.Erase(inst)
+                    summary[f"rewritten_{libc_name}"] += 1
+                    summary["rewritten_calls"] += 1
+                    summary["rewritten_bytes"] += n
+        fn = llvm.NextFunction(fn)
+    llvm.save(mod, output)
+    return summary
+
+
+def _has_alias_user(llvm: Llvm, value, depth: int = 0) -> bool:
+    use = llvm.FirstUse(value)
+    while use:
+        user = llvm.GetUser(use)
+        if llvm.IsAGlobalAlias(user):
+            return True
+        if not llvm.IsAInstruction(user) and not llvm.IsAGlobalValue(user) and (depth >= 4 or _has_alias_user(llvm, user, depth + 1)):
+            return True
+        use = llvm.NextUse(use)
+    return False
+
+
+def _string_address_used(llvm: Llvm, value) -> bool:
+    """True when `value` (or a GEP, select, PHI, or constant-expr pointer
+    derived from it) reaches an `icmp` or `ptrtoint` instruction."""
+    stack = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        current, depth = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        use = llvm.FirstUse(current)
+        while use:
+            user = llvm.GetUser(use)
+            if llvm.IsAInstruction(user):
+                opcode = llvm.InstOpcode(user)
+                if llvm.IsAICmpInst(user) or opcode == PTR_TO_INT:
+                    return True
+                if (
+                    llvm.IsAGEPInst(user)
+                    or llvm.IsASelectInst(user)
+                    or llvm.IsAPHINode(user)
+                    or opcode in CASTS
+                ):
+                    if depth >= 8:
+                        return True
+                    stack.append((user, depth + 1))
+            elif llvm.IsAConstantExpr(user):
+                if llvm.ConstOpcode(user) == PTR_TO_INT:
+                    return True
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            elif not llvm.IsAGlobalValue(user):
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            use = llvm.NextUse(use)
+    return False
+
+
+def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
+    """Folds internal/private `unnamed_addr` byte-string constants that are
+    exact suffixes of longer constants into constant GEPs into the superstring.
+
+    NUL-terminated C-strings (no interior NUL, explicit `align 1`) merge only
+    into longer NUL-terminated C-strings so every trailing NUL terminator stays
+    intact and Mach-O `__TEXT,__cstring` atoms stay valid. Non-NUL explicit
+    `align 1` byte arrays may merge into longer byte arrays or into the non-NUL
+    body of a surviving C-string. Globals in non-zero address spaces, without
+    `unnamed_addr`, with address comparisons, `ptrtoint`, or `GlobalAlias`
+    users, explicit sections, omitted or >1 alignment, or `llvm.used` entries
+    are left untouched."""
+    ctx, mod = llvm.load(source)
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    listed = _listed_as_used(llvm, mod)
+
+    cstrings: list[tuple[bytes, int, str, object]] = []
+    byte_arrays: list[tuple[bytes, int, str, object]] = []
+    glob = llvm.FirstGlobal(mod)
+    while glob:
+        nxt = llvm.NextGlobal(glob)
+        if (
+            glob not in listed
+            and llvm.GetLinkage(glob) in (INTERNAL_LINKAGE, PRIVATE_LINKAGE)
+            and llvm.IsGlobalConstant(glob)
+            and llvm.GetUnnamedAddress(glob) == GLOBAL_UNNAMED_ADDR
+            and llvm.PointerAddressSpace(llvm.TypeOf(glob)) == 0
+            and not llvm.GetSection(glob)
+            and not llvm.IsThreadLocal(glob)
+            and not llvm.GetComdat(glob)
+            and not llvm.IsExternallyInitialized(glob)
+            and llvm.GetAlignment(glob) == 1
+            and llvm.FirstUse(glob)
+            and not _string_address_used(llvm, glob)
+            and not _has_alias_user(llvm, glob)
+        ):
+            init = llvm.GetInitializer(glob)
+            if init and llvm.IsAConstantDataSequential(init):
+                ty = llvm.GlobalValueType(glob)
+                if (
+                    llvm.TypeKind(ty) == ARRAY
+                    and llvm.TypeKind(llvm.ElementType(ty)) == INTEGER
+                    and llvm.IntWidth(llvm.ElementType(ty)) == 8
+                ):
+                    n = C.c_size_t()
+                    ptr = llvm.GetAsString(init, C.byref(n))
+                    raw = C.string_at(ptr, n.value)
+                    if len(raw) >= 2:
+                        name = llvm.name(glob)
+                        if raw.endswith(b"\x00") and b"\x00" not in raw[:-1]:
+                            cstrings.append((raw, len(raw), name, glob))
+                        elif not raw.endswith(b"\x00"):
+                            byte_arrays.append((raw, len(raw), name, glob))
+        glob = nxt
+
+    def replace_suffix(sub_glob, super_glob, offset: int) -> None:
+        if offset == 0:
+            replacement = super_glob
+        else:
+            replacement = llvm.ConstGEP2(i8, super_glob, (P * 1)(llvm.ConstInt(i64, offset, 0)), 1)
+        llvm.ReplaceAllUses(sub_glob, replacement)
+        llvm.DeleteGlobal(sub_glob)
+
+    # Pool 1: NUL-terminated C-strings sorted by reversed bytes; walking
+    # backwards resolves every transitive suffix chain directly to its longest
+    # surviving superstring.
+    cstrings_sorted = sorted(
+        [(raw[::-1], length, name, g) for raw, length, name, g in cstrings],
+        key=lambda item: (item[0], item[2]),
+    )
+    surviving_cstrings: list[tuple[bytes, int, str, object]] = []
+    merged_cstrings = 0
+    saved_cstring_bytes = 0
+    super_rev: bytes | None = None
+    super_len = 0
+    super_glob = None
+    for rev, length, name, g in reversed(cstrings_sorted):
+        if super_rev is not None and super_rev.startswith(rev):
+            replace_suffix(g, super_glob, super_len - length)
+            merged_cstrings += 1
+            saved_cstring_bytes += length
+        else:
+            super_rev, super_len, super_glob = rev, length, g
+            # Strip trailing NUL so Pool 2 non-NUL arrays can match its suffix.
+            surviving_cstrings.append((rev[1:], length - 1, name, g))
+
+    # Pool 2: non-NUL align-1 byte arrays may merge into longer byte arrays or
+    # into the non-NUL body of a surviving C-string. C-strings themselves are
+    # never merged in this step (kind=1 sorts after kind=0 on exact ties so a
+    # surviving C-string wins as the superstring over an equal non-NUL array).
+    pool2 = [
+        (raw[::-1], length, 0, name, g)
+        for raw, length, name, g in byte_arrays
+    ] + [
+        (body_rev, body_len, 1, name, g)
+        for body_rev, body_len, name, g in surviving_cstrings
+        if body_len >= 2
+    ]
+    pool2.sort(key=lambda item: (item[0], item[2], item[3]))
+    merged_byte_arrays = 0
+    saved_byte_array_bytes = 0
+    super_rev = None
+    super_len = 0
+    super_glob = None
+    for rev, length, is_cstr, _name, g in reversed(pool2):
+        if not is_cstr and super_rev is not None and super_rev.startswith(rev):
+            replace_suffix(g, super_glob, super_len - length)
+            merged_byte_arrays += 1
+            saved_byte_array_bytes += length
+        else:
+            super_rev, super_len, super_glob = rev, length, g
+
+    llvm.save(mod, output)
+    return {
+        "pass": "tail-merge-strings",
+        "cstrings": len(cstrings),
+        "merged_cstrings": merged_cstrings,
+        "saved_cstring_bytes": saved_cstring_bytes,
+        "byte_arrays": len(byte_arrays),
+        "merged_byte_arrays": merged_byte_arrays,
+        "saved_byte_array_bytes": saved_byte_array_bytes,
+        "saved_bytes": saved_cstring_bytes + saved_byte_array_bytes,
+    }
+
+
+def _json_line(summary: dict) -> str:
+    """`summary` as one JSON line, as `runner.json_result` writes it: every
+    "##[" is written as "##\\u005b". The summary holds names from the
+    bitcode, such as the functions of dropped-outputs, and the pipeline copies
+    this script's stdout to the CI log as it comes, where GitHub Actions reads
+    "##[command]" anywhere in a line. "#" appears in JSON only inside a string,
+    so the value reads back the same. The rule is written out here, not
+    imported, so that a normal run's imports stay as they are."""
+    return json.dumps(summary, sort_keys=True).replace("##[", "##\\u005b") + "\n"
+
+
+def _display_rule() -> Callable[[str], str]:
+    """The rule for showing outside text on one line, `runner.display_line`.
+    The error names outside text, such as the --libllvm path, and the pipeline
+    copies this script's stderr to the terminal as it comes, so a line break
+    in it must not start a line of its own. The script runs by its path, so it
+    finds the `scripts` package from its own place, and only on the error
+    path, which keeps a normal run's imports as they are."""
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.pgso.runner import display_line
+
+    return display_line
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1538,17 +2662,23 @@ def main(argv: list[str] | None = None) -> int:
             "dropped-outputs",
             "minsize-functions",
             "no-outline",
+            "opt-size",
             "name-functions",
+            "tail-merge-strings",
+            "cold-memops",
         ),
     )
     parser.add_argument("source", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path, nargs="?")
     parser.add_argument("--functions", type=pathlib.Path)
+    parser.add_argument("--min-bytes", type=int)
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
-    if (args.functions is None) == (args.command == "no-outline"):
-        parser.error("--functions goes with no-outline, and only with it")
+    if (args.functions is None) == (args.command in ("no-outline", "opt-size")):
+        parser.error("--functions goes with no-outline and opt-size, and only with them")
+    if args.min_bytes is not None and args.command != "cold-memops":
+        parser.error("--min-bytes goes only with cold-memops")
     try:
         llvm = Llvm(args.libllvm)
         if args.command == "check-outlined":
@@ -1557,6 +2687,11 @@ def main(argv: list[str] | None = None) -> int:
             summary = dropped_outputs(llvm, args.source)
         elif args.command == "no-outline":
             summary = no_outline(llvm, args.source, args.output, args.functions)
+        elif args.command == "opt-size":
+            summary = opt_size(llvm, args.source, args.output, args.functions)
+        elif args.command == "cold-memops":
+            min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
+            summary = cold_memops(llvm, args.source, args.output, min_bytes=min_bytes)
         else:
             run = {
                 "outline-helpers": outline_helpers,
@@ -1569,12 +2704,14 @@ def main(argv: list[str] | None = None) -> int:
                 "widen-constants": widen_constants,
                 "minsize-functions": minsize_functions,
                 "name-functions": name_functions,
+                "tail-merge-strings": tail_merge_strings,
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:
-        sys.stderr.write(f"ir_size: {error}\n")
+        display = _display_rule()
+        sys.stderr.write(f"ir_size: {display(str(error))}\n")
         return 1
-    sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
+    sys.stdout.write(_json_line(summary))
     return 0
 
 

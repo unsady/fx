@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cache_warming = @import("cache_warming.zig");
 const gateway_step = @import("gateway_step.zig");
+const auth_runtime = @import("../../auth/auth_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -25,6 +26,8 @@ pub const ArmInput = struct {
     provider: agent_stream_provider.Provider,
     model: []const u8,
     session_id: ?[]const u8,
+    /// The agent that sent the request, so each ping names the same one.
+    agent_trace: agent_stream_provider.AgentTrace,
     /// The exact body the request sent.
     body: []const u8,
     api_key: []const u8,
@@ -41,6 +44,8 @@ const Snapshot = struct {
     provider: agent_stream_provider.Provider,
     model: []u8,
     session_id: ?[]u8,
+    trace_kind: agent_stream_provider.AgentTrace.Kind,
+    parent_session_id: ?[]u8,
     ping_body: []u8,
     api_key: []u8,
     credential_source: ?types.CredentialSource,
@@ -54,6 +59,8 @@ const Snapshot = struct {
         errdefer alloc.free(model);
         const session_id = if (input.session_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (session_id) |value| alloc.free(value);
+        const parent_session_id = if (input.agent_trace.parent_session_id) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (parent_session_id) |value| alloc.free(value);
         const api_key = try alloc.dupe(u8, input.api_key);
         errdefer {
             std.crypto.secureZero(u8, api_key);
@@ -68,6 +75,8 @@ const Snapshot = struct {
             .provider = input.provider,
             .model = model,
             .session_id = session_id,
+            .trace_kind = input.agent_trace.kind,
+            .parent_session_id = parent_session_id,
             .ping_body = ping_body,
             .api_key = api_key,
             .credential_source = input.credential_source,
@@ -80,6 +89,7 @@ const Snapshot = struct {
     fn destroy(self: *Snapshot, alloc: Allocator) void {
         alloc.free(self.model);
         if (self.session_id) |value| alloc.free(value);
+        if (self.parent_session_id) |value| alloc.free(value);
         alloc.free(self.ping_body);
         std.crypto.secureZero(u8, self.api_key);
         alloc.free(self.api_key);
@@ -93,9 +103,13 @@ const Snapshot = struct {
 /// such as libfx's WebAssembly core, keeps nothing warm.
 const threads = !builtin.single_threaded;
 
-/// The longest a ping may take before it counts as failed. A ping reads a
-/// cached prefix and writes one token, so it answers in about a second.
-const max_ping_ms: i64 = 15_000;
+/// The longest a ping may take before it counts as failed, which stops
+/// warming. A ping reads a cached prefix and writes one token, but on a
+/// conversation of several hundred thousand tokens the provider can take
+/// 10 to 15 seconds or more to answer it. The deadline stays far below the
+/// 270-second interval, so a slow ping still answers before the next is due
+/// (`tests/tla/cache_warming/CacheWarming.tla` NoDeadlineOnLivePing).
+const max_ping_ms: i64 = 60_000;
 
 pub const Warmer = struct {
     mutex: std.Io.Mutex = .init,
@@ -251,7 +265,7 @@ pub const Warmer = struct {
         const started_ms = self.state.in_flight_started_ms;
         debug_trace.logf("cache_warming", "event=ping model={s} generation={d} ping={d}", .{ snapshot.model, generation, self.state.pings });
         self.mutex.unlock(io);
-        const answer = sendPing(snapshot, &self.cancel);
+        const answer = self.sendPingWithStoredCredential(snapshot, generation);
         self.mutex.lockUncancelable(io);
         self.sending = null;
         if (snapshot != self.armed) snapshot.destroy(std.heap.c_allocator);
@@ -270,12 +284,53 @@ pub const Warmer = struct {
         if (self.closing) return;
         self.apply(.{ .answered = .{ .now_ms = now_ms, .generation = generation, .outcome = answer.outcome } });
     }
+
+    /// Sends a ping without the mutex, and when the gateway refuses its
+    /// credential, sends it once more with the login another fx stored after
+    /// renewing it. The ping only reads the store, as a session title does,
+    /// and never calls the issuer: only the main turn renews the login every
+    /// fx shares, so a login that expired with no fx to renew it stops
+    /// warming. The stored token replaces the snapshot's, so later pings send
+    /// it. The planner allows the resend only for the request it still holds
+    /// and before the late cutoff (`cache_warming.resend`); the session can
+    /// move on while the store is read, so the check runs again just before
+    /// the resend. Only the ping task reads or writes the snapshot on the wire.
+    fn sendPingWithStoredCredential(self: *Warmer, snapshot: *Snapshot, generation: u64) Answer {
+        const first = sendPing(snapshot, &self.cancel);
+        if (!first.unauthorized or !self.mayResend(generation, .check)) return first;
+        if (!adoptStoredCredential(snapshot)) return first;
+        if (!self.mayResend(generation, .commit)) return first;
+        return sendPing(snapshot, &self.cancel);
+    }
+
+    /// Whether the refused ping of `generation` may go out again now. A
+    /// commit also records the resend's start, the ping's touch from then on.
+    /// Takes the mutex.
+    fn mayResend(self: *Warmer, generation: u64, mode: enum { check, commit }) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closing or self.cancel.load(.acquire)) return false;
+        const now_ms = io_mod.milliTimestamp();
+        const skip = switch (mode) {
+            .check => cache_warming.resendSkip(&self.state, self.timing, generation, now_ms),
+            .commit => cache_warming.resend(&self.state, self.timing, generation, now_ms),
+        };
+        if (skip) |reason| {
+            debug_trace.logf("cache_warming", "event=resend_skipped reason={s} generation={d}", .{ @tagName(reason), generation });
+            return false;
+        }
+        if (mode == .commit) debug_trace.logf("cache_warming", "event=resend generation={d}", .{generation});
+        return true;
+    }
 };
 
 const Answer = struct {
     outcome: cache_warming.Outcome,
     usage: ?types.Usage = null,
     err: []const u8 = "",
+    /// The gateway refused the ping's credential.
+    unauthorized: bool = false,
 };
 
 fn ignoreEvent(_: *anyopaque, _: agent_stream_provider.Event) void {}
@@ -298,6 +353,7 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
             .tenant_context = snapshot.gateway_team,
         } },
         .session_id = snapshot.session_id,
+        .agent_trace = .{ .kind = snapshot.trace_kind, .parent_session_id = snapshot.parent_session_id },
         .model = snapshot.model,
         // One attempt: a ping that fails is not worth a second.
         .retry_count = 1,
@@ -316,9 +372,37 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     }) catch |err| return .{ .outcome = .failed, .err = @errorName(err) };
     defer result.deinit(alloc);
     return switch (result) {
-        .failed => |failure| .{ .outcome = .failed, .err = @tagName(failure.kind) },
+        .failed => |failure| .{ .outcome = .failed, .err = @tagName(failure.kind), .unauthorized = failure.kind == .unauthorized },
         .completed => |completed| .{ .outcome = outcomeOf(completed.completion.usage), .usage = completed.completion.usage },
     };
+}
+
+/// Replaces the snapshot's token with the stored one of the same sign-in:
+/// the same source, account, and team. False when the store holds none, the
+/// refused token, or another team's sign-in.
+fn adoptStoredCredential(snapshot: *Snapshot) bool {
+    const alloc = std.heap.c_allocator;
+    const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team) orelse {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=not_shared", .{});
+        return false;
+    };
+    var stored = (auth_runtime.storedReplacement(alloc, sign_in, snapshot.api_key) catch |err| {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason={s}", .{@errorName(err)});
+        return false;
+    }) orelse {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=no_stored_replacement", .{});
+        return false;
+    };
+    defer stored.deinit(alloc);
+    const api_key = alloc.dupe(u8, stored.token) catch {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=OutOfMemory", .{});
+        return false;
+    };
+    std.crypto.secureZero(u8, snapshot.api_key);
+    alloc.free(snapshot.api_key);
+    snapshot.api_key = api_key;
+    debug_trace.logf("cache_warming", "event=credential_renewed from=store", .{});
+    return true;
 }
 
 /// A ping read the entry when the provider served most of it from the
@@ -481,8 +565,15 @@ const FakeProvider = struct {
     bodies: std.ArrayList([]u8) = .empty,
     models: std.ArrayList([]u8) = .empty,
     session_ids: std.ArrayList(?[]u8) = .empty,
+    /// The last ping's agent trace; its parent id is owned.
+    trace_kind: ?agent_stream_provider.AgentTrace.Kind = null,
+    parent_session_id: ?[]u8 = null,
     max_output_tokens: ?u32 = null,
     retry_count: usize = 0,
+    /// How long the last ping had left before its deadline when it arrived,
+    /// and the clock that deadline runs on.
+    deadline_left_ms: ?i64 = null,
+    deadline_clock: ?std.Io.Clock = null,
     usage: types.Usage = .{ .cache_read_tokens = 9_530, .cache_write_tokens = 0, .output_tokens = 1 },
     fail: bool = false,
     block: bool = false,
@@ -500,8 +591,16 @@ const FakeProvider = struct {
             try self.bodies.append(testing.allocator, try testing.allocator.dupe(u8, request.prepared_request_body.?));
             try self.models.append(testing.allocator, try testing.allocator.dupe(u8, request.model));
             try self.session_ids.append(testing.allocator, if (request.session_id) |id| try testing.allocator.dupe(u8, id) else null);
+            const trace = request.agent_trace.?;
+            self.trace_kind = trace.kind;
+            if (self.parent_session_id) |old| testing.allocator.free(old);
+            self.parent_session_id = if (trace.parent_session_id) |id| try testing.allocator.dupe(u8, id) else null;
             self.max_output_tokens = request.max_output_tokens;
             self.retry_count = request.retry_count;
+            if (request.deadline) |deadline| {
+                self.deadline_left_ms = @intCast(@divTrunc(deadline.durationFromNow(io).raw.nanoseconds, std.time.ns_per_ms));
+                self.deadline_clock = deadline.clock;
+            }
         }
         try request.admission.admit();
         request.delivery.markPossiblySent();
@@ -527,6 +626,7 @@ const FakeProvider = struct {
         self.models.deinit(testing.allocator);
         for (self.session_ids.items) |id| if (id) |value| testing.allocator.free(value);
         self.session_ids.deinit(testing.allocator);
+        if (self.parent_session_id) |id| testing.allocator.free(id);
     }
 };
 
@@ -536,12 +636,18 @@ const test_body =
 
 /// A warmer with a two-second lifetime whose first ping is due at once.
 fn armedForTest(fake: *FakeProvider) !*Warmer {
+    return armedForTestAs(fake, "s1", .{ .kind = .main });
+}
+
+/// The same, for the agent `agent_trace` names with session `session_id`.
+fn armedForTestAs(fake: *FakeProvider, session_id: []const u8, agent_trace: agent_stream_provider.AgentTrace) !*Warmer {
     const warmer = try Warmer.create();
     warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
     warmer.arm(.{
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
-        .session_id = "s1",
+        .session_id = session_id,
+        .agent_trace = agent_trace,
         .body = test_body,
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
@@ -588,6 +694,13 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     try testing.expectEqualStrings("s1", fake.session_ids.items[0].?);
     try testing.expectEqual(@as(?u32, 1), fake.max_output_tokens);
     try testing.expectEqual(@as(usize, 1), fake.retry_count);
+    // A ping on a conversation of several hundred thousand tokens can take
+    // 10 to 15 seconds or more, so it gets 60 on the awake clock
+    // (`tests/e2e/tui-gateway-stream-lifecycle.test.ts` "a ping slower than
+    // 15 seconds that reads the entry keeps warming").
+    const deadline_left_ms = fake.deadline_left_ms.?;
+    try testing.expect(deadline_left_ms > 55_000 and deadline_left_ms <= 60_000);
+    try testing.expectEqual(std.Io.Clock.awake, fake.deadline_clock.?);
     // The ping read the entry, so the next one waits a full interval.
     try testing.expect(warmer.state.armed);
     try testing.expectEqual(@as(usize, 1), fake.pings());
@@ -600,6 +713,20 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     try testing.expectEqual(@as(?*Snapshot, null), warmer.armed);
 }
 
+test "a ping names the agent whose request it keeps warm" {
+    var fake: FakeProvider = .{};
+    defer fake.deinit();
+    var parent_buf = "main_1".*;
+    const warmer = try armedForTestAs(&fake, "child_1", .{ .kind = .subagent, .parent_session_id = &parent_buf });
+    defer warmer.destroy();
+    // `arm` keeps its own copy, so the caller's buffer may change before the ping.
+    parent_buf = "xxxxxx".*;
+    // The fake records the trace under the lock `pinged` reads.
+    try waitFor(pinged, &fake);
+    try testing.expectEqualStrings("child_1", fake.session_ids.items[0].?);
+    try testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, fake.trace_kind.?);
+    try testing.expectEqualStrings("main_1", fake.parent_session_id.?);
+}
 test "a failed ping stops warming until the next arm" {
     var fake: FakeProvider = .{ .fail = true };
     defer fake.deinit();
@@ -648,6 +775,7 @@ test "closing while waiting for the next ping does not wait for it" {
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
         .session_id = null,
+        .agent_trace = .{ .kind = .main },
         .body = test_body,
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
@@ -672,6 +800,7 @@ test "a request whose body is not a JSON object is not armed" {
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
         .session_id = null,
+        .agent_trace = .{ .kind = .main },
         .body = "[{\"maxOutputTokens\":10}]",
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,

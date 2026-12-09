@@ -14,6 +14,7 @@ import {
   supportsJspi,
   utf8Prefix,
 } from "./engine.js";
+import { redirectStatus } from "./oauth.js";
 import { loadModule } from "./wasm-module.js";
 
 const workspaceInfoLimit = 4 * 1024;
@@ -160,6 +161,7 @@ function createRuntime(options) {
   let steeringOpen = false;
   // A steer that cannot join the running turn waits to run next.
   let steeringHandoff = false;
+  let yieldRequested = false;
   // Raw payloads beside ACP frames: the core copies inbound bytes into its
   // own memory and publishes outbound bytes for the agent to take.
   const inboundAttachments = new Map();
@@ -177,9 +179,14 @@ function createRuntime(options) {
   let coreOutput;
   let outputError;
   const exited = new Promise((resolve) => { exitedResolve = resolve; });
+  // A character cut between two stderr chunks waits for the next chunk; the end of the stream flushes the rest.
+  const stderrDecoder = new TextDecoder();
+  const warnStderr = (text) => { if (text) console.warn(text); };
   const markExited = (code) => {
     if (exitCode !== null) return;
     exitCode = code;
+    // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
+    try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
   };
   const memory = () => instance.exports.memory;
@@ -233,7 +240,7 @@ function createRuntime(options) {
         });
       }
       else if (typeof options.stderr === "function") options.stderr(chunk);
-      else console.warn(decoder.decode(chunk));
+      else warnStderr(stderrDecoder.decode(chunk, { stream: true }));
     }
     writeU32(nwritten, total);
     return 0;
@@ -308,6 +315,12 @@ function createRuntime(options) {
     return headers;
   }
 
+  // fx's model, usage and sign-in requests carry a credential or a sign-in
+  // secret, and a 307 or 308 would send their body on, so neither host call
+  // follows a redirect. fx refuses a 3xx, and shows its body as the refusal,
+  // as the native host does. A redirect the host's fetch hid, an opaque one
+  // or one it followed (`redirectStatus` 0), reaches fx as status 0 with no
+  // body, a failed request: fx never reads the redirect target's answer.
   function streamOpen(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen) {
     const controller = new AbortController();
     const handle = nextHandle++;
@@ -316,6 +329,7 @@ function createRuntime(options) {
       reader: null,
       leftover: new Uint8Array(),
       response: null,
+      status: 0,
       responseError: null,
       responseSettled: null,
       pendingRead: null,
@@ -328,10 +342,14 @@ function createRuntime(options) {
       method: text(methodPtr, methodLen),
       headers: headersFromJson(headersPtr, headersLen),
       body: bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined,
+      redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
+      const hidden = redirectStatus(response) === 0;
       state.response = response;
-      state.reader = response.body?.getReader() || null;
+      state.status = hidden ? 0 : response.status;
+      if (hidden) void cancelResponseBody(response);
+      else state.reader = response.body?.getReader() || null;
     }).catch((error) => {
       state.responseError = error;
     });
@@ -344,7 +362,7 @@ function createRuntime(options) {
     const settled = () => {
       if (state.responseError) return state.responseError?.name === "AbortError" ? -2 : -1;
       if (!state.response) return 0;
-      new DataView(memory().buffer).setUint16(statusOut, state.response.status, true);
+      new DataView(memory().buffer).setUint16(statusOut, state.status, true);
       return 1;
     };
     const immediate = settled();
@@ -417,11 +435,17 @@ function createRuntime(options) {
         method: text(methodPtr, methodLen),
         headers: headersFromJson(headersPtr, headersLen),
         body: bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined,
+        redirect: "manual",
         signal: controller.signal,
       });
       if (controller.signal.aborted) {
         void cancelResponseBody(response);
         return -1;
+      }
+      if (redirectStatus(response) === 0) {
+        void cancelResponseBody(response);
+        new DataView(memory().buffer).setUint16(statusOut, 0, true);
+        return 0;
       }
       const body = new Uint8Array(await response.arrayBuffer());
       if (controller.signal.aborted) return -1;
@@ -440,6 +464,8 @@ function createRuntime(options) {
     steering.length = 0;
     steeringBytes = 0;
     steeringHandoff = false;
+    if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened or closed");
+    yieldRequested = false;
   }
 
   function queueSteering(text, id = "") {
@@ -952,6 +978,8 @@ function createRuntime(options) {
     // -1 once the turn takes no more steering, else twice how many steers
     // wait, plus one when a handoff does.
     fx_steering_state() { return steeringOpen ? steering.length * 2 + (steeringHandoff ? 1 : 0) : -1; },
+    // 1 once the host asked the running turn to stop at its next safe point.
+    fx_steering_yield() { return steeringOpen && yieldRequested ? 1 : 0; },
     fx_attachment_size: attachmentSize,
     fx_attachment_take: attachmentTake,
     fx_attachment_put: attachmentPut,
@@ -997,6 +1025,12 @@ function createRuntime(options) {
     handOffSteering() {
       if (!steeringOpen) return false;
       steeringHandoff = true;
+      return true;
+    },
+    // Stops the running turn at its next safe point; false when none runs.
+    requestYield() {
+      if (!steeringOpen) return false;
+      yieldRequested = true;
       return true;
     },
     closeSteering() { steeringOpen = false; clearSteering(); },

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 
@@ -489,12 +490,12 @@ pub fn canonicalizeForegroundResult(
     for ([_]Stream{ .stdout, .stderr }) |stream| {
         const label = @tagName(stream);
         var open_buf: [16]u8 = undefined;
-        const open = std.mem.print(&open_buf, "<{s}>\n", .{label}) catch
+        const open = fmt_rt.bufPrint(&open_buf, "<{s}>\n", .{label}) catch
             unreachable;
         if (!std.mem.startsWith(u8, remaining, open)) continue;
 
         var close_buf: [20]u8 = undefined;
-        const close = std.mem.print(&close_buf, "\n</{s}>\n", .{label}) catch
+        const close = fmt_rt.bufPrint(&close_buf, "\n</{s}>\n", .{label}) catch
             unreachable;
         const body_and_tail = remaining[open.len..];
         const close_start = std.mem.find(u8, body_and_tail, close) orelse {
@@ -687,9 +688,13 @@ test "canonical equality distinguishes transforms from literal projections" {
     try std.testing.expect(eql(literal_live, literal_result));
 }
 
+/// The most bytes of an input that `fuzzCommandOutputContent` reads. A saved input past it
+/// reads as empty.
+const command_output_content_buffer_bytes = 4096;
+
 fn fuzzCommandOutputContent(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var input_buffer: [4096]u8 = undefined;
+    var input_buffer: [command_output_content_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     const split = input.len / 2;
@@ -714,4 +719,8 @@ test "fuzz command output content" {
             "\xff\x00\xe2\x82",
         }) ++ @import("fuzz_corpus").command_output_content.*),
     });
+}
+
+test "every saved input of the command_output_content fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").command_output_content, command_output_content_buffer_bytes);
 }

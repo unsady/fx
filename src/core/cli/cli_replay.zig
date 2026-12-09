@@ -4,12 +4,14 @@
 //! the top-level CLI dispatch.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const record_tape = @import("../workspace/record_tape.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -31,12 +33,12 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 const ReplayFlag = enum { frames, golden, frames_dir, json };
-const replay_flag_ids = cli_flags.idTable(ReplayFlag, &builtin_commands.replay_options);
+const replay_flag_ids = cli_flags.idTable(ReplayFlag, builtin_commands.replay_options);
 
 pub fn parseArgs(args: []const [:0]const u8) Error!Options {
     var opts: Options = .{};
     var positional_seen = false;
-    var parser: cli_flags.Parser = .init(&builtin_commands.replay_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.replay_options, args);
     while (parser.next() catch return flagError(parser.failure.?)) |item| switch (item) {
         .positional => |arg| {
             if (positional_seen) return Error.TooManyArgs;
@@ -108,13 +110,17 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
 
     var grid = try vt_emulator.Grid.init(alloc, parser.header.cols, parser.header.rows);
     defer grid.deinit();
+    // A tape holds what fx wrote to a terminal: an older fx, or a program in
+    // a hosted terminal, can write a link longer than the engine reads, which
+    // a terminal draws unlinked, so the replay does too instead of failing.
+    grid.over_limit = .drop;
 
     if (opts.json) {
         try summary.writer.print(
             "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
             .{ parser.header.cols, parser.header.rows, parser.header.epoch_ms },
         );
-        try std.json.Stringify.value(parser.header.version, .{}, &summary.writer);
+        try text_utils.writeJsonCompact(parser.header.version, &summary.writer);
         try summary.writer.writeAll(",\"frames\":[");
     }
 
@@ -166,7 +172,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
             if (!first_json_frame) try summary.writer.writeAll(",");
             first_json_frame = false;
             try summary.writer.print("{{\"delta_ms\":{d},\"kind\":", .{frame.delta_ms});
-            try std.json.Stringify.value(frameKindName(frame.kind), .{}, &summary.writer);
+            try text_utils.writeJsonCompact(frameKindName(frame.kind), &summary.writer);
             try summary.writer.print(",\"len\":{d}}}", .{frame.payload.len});
         }
 
@@ -274,7 +280,7 @@ fn writeFrameArtifacts(
         "{{\"index\":{d},\"delta_ms\":{d},\"elapsed_ms\":{d},\"kind\":",
         .{ index, frame.delta_ms, elapsed_ms },
     );
-    try std.json.Stringify.value(frameKindName(frame.kind), .{}, &out.writer);
+    try text_utils.writeJsonCompact(frameKindName(frame.kind), &out.writer);
     try out.writer.print(
         ",\"payload_len\":{d},\"size\":{{\"cols\":{d},\"rows\":{d}}},\"cursor\":{{\"row\":{d},\"col\":{d},\"visible\":{s}}},\"footer_candidates\":",
         .{
@@ -309,7 +315,7 @@ fn writeFramesManifest(
         "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
         .{ header.cols, header.rows, header.epoch_ms },
     );
-    try std.json.Stringify.value(header.version, .{}, &out.writer);
+    try text_utils.writeJsonCompact(header.version, &out.writer);
     try out.writer.print(
         ",\"frame_count\":{d},\"resize_count\":{d},\"stdout_bytes\":{d},\"frames_dir\":\"frames\"}}\n",
         .{ frame_count, resize_count, stdout_bytes },
@@ -354,7 +360,7 @@ fn writeVisibleMarkers(writer: anytype, snapshot: []const u8, markers: []const [
         if (std.mem.find(u8, snapshot, marker) == null) continue;
         if (!first) try writer.writeByte(',');
         first = false;
-        try std.json.Stringify.value(marker, .{}, writer);
+        try text_utils.writeJsonCompact(marker, writer);
     }
     try writer.writeByte(']');
 }
@@ -414,7 +420,11 @@ fn replyError(
     message: []const u8,
 ) !u8 {
     if (!json) {
-        output.writeStderr(message) catch {};
+        output.writeStderr(message) catch |err| {
+            if (err == error.TerminalHungUp or err == error.TerminalInputClosed or err == error.OutputReaderGone) {
+                return err;
+            }
+        };
         return 1;
     }
     const rendered = try (output_contracts.CommandFailureSnapshot{
@@ -423,8 +433,18 @@ fn replyError(
         .code = code,
     }).renderJson(alloc);
     defer alloc.free(rendered);
-    output.writeStdout(rendered) catch {};
-    output.writeStdout("\n") catch {};
+    output.writeStdout(rendered) catch |err| {
+        if (err == error.TerminalHungUp or err == error.TerminalInputClosed or err == error.OutputReaderGone) {
+            return err;
+        }
+        return 1;
+    };
+    output.writeStdout("\n") catch |err| {
+        if (err == error.TerminalHungUp or err == error.TerminalInputClosed or err == error.OutputReaderGone) {
+            return err;
+        }
+        return 1;
+    };
     return 1;
 }
 
@@ -447,19 +467,26 @@ fn replyParseError(
 }
 
 fn argsContainJson(args: []const [:0]const u8) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) return true;
-    }
-    return false;
+    return cli_flags.hasJsonFlag(.init(builtin_commands.replay_options, args));
 }
 
 const ProcessOutput = struct {
+    fn classifyWriteError(fd: std.posix.fd_t, err: anyerror) anyerror {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+        return err;
+    }
+
     fn writeStdout(_: *@This(), text: []const u8) !void {
-        try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
+        std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+            return classifyWriteError(std.posix.STDOUT_FILENO, err);
+        };
     }
 
     fn writeStderr(_: *@This(), text: []const u8) !void {
-        try std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text);
+        std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+            return classifyWriteError(std.posix.STDERR_FILENO, err);
+        };
     }
 };
 
@@ -600,6 +627,32 @@ test "minimal stdout tape replays to final grid snapshot" {
     const exit_code = try runCaptured(alloc, &.{tape_arg}, &capture);
     try testing.expectEqual(@as(u8, 0), exit_code);
     try testing.expectEqualStrings("|hi   |\n|     |\n", capture.stdout.written());
+    try testing.expectEqualStrings("", capture.stderr.written());
+}
+
+test "a tape with a link longer than the engine reads replays its text unlinked" {
+    // From FXC-3395: such a tape, from an older fx or a program in a hosted
+    // terminal, failed to replay.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tape_path = try testPath(alloc, tmp.dir, "long-link.fxtape");
+    defer alloc.free(tape_path);
+    const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", vt_emulator.max_string_bytes) ++ "\x1b\\";
+    const tape = try buildTape(alloc, 5, 2, "vtest", &.{
+        .{ .delta_ms = 0, .kind = .stdout, .payload = "a" ++ long_link[0..2048] },
+        .{ .delta_ms = 0, .kind = .stdout, .payload = long_link[2048..] ++ "b\x1b]8;;\x1b\\c" },
+    });
+    defer alloc.free(tape);
+    try writeTestFile(tape_path, tape);
+    const tape_arg = try alloc.dupeSentinel(u8, tape_path, 0);
+    defer alloc.free(tape_arg);
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const exit_code = try runCaptured(alloc, &.{tape_arg}, &capture);
+    try testing.expectEqual(@as(u8, 0), exit_code);
+    try testing.expectEqualStrings("|abc  |\n|     |\n", capture.stdout.written());
     try testing.expectEqualStrings("", capture.stderr.written());
 }
 
@@ -937,4 +990,39 @@ test "run malformed tape returns bad tape stderr" {
     const exit_code = try runCaptured(alloc, &.{tape_arg}, &capture);
     try testing.expectEqual(@as(u8, 1), exit_code);
     try testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx replay: bad tape"));
+}
+
+test "argsContainJson uses cli_flags and skips --golden values and operands after --" {
+    const alloc = testing.allocator;
+    try testing.expect(!argsContainJson(&.{ "bad.fxtape", "--golden", "--json" }));
+    try testing.expect(argsContainJson(&.{ "bad.fxtape", "--json" }));
+    try testing.expect(!argsContainJson(&.{ "bad.fxtape", "--", "--json" }));
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const exit_code = try runCaptured(alloc, &.{ "--golden", "--json" }, &capture);
+    try testing.expectEqual(@as(u8, output_contracts.usage_exit_code), exit_code);
+    try testing.expectEqualStrings("", capture.stdout.written());
+    try testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx replay: missing tape path"));
+}
+
+test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving real file errors" {
+    const test_pty = @import("../shared/test_pty.zig");
+    try testing.expectEqual(@as(anyerror, error.OutputReaderGone), ProcessOutput.classifyWriteError(-1, error.BrokenPipe));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(testing.io, "out.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    try testing.expectEqual(@as(anyerror, error.InputOutput), ProcessOutput.classifyWriteError(file.handle, error.InputOutput));
+
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |f| f.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+    try testing.expectEqual(@as(anyerror, error.TerminalHungUp), ProcessOutput.classifyWriteError(slave.handle, error.InputOutput));
 }

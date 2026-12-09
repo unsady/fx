@@ -29,6 +29,13 @@ pub const ToolPresentationRecord = struct {
     cancellation_presentation: CancellationPresentation = .none,
     phase: ToolLifecyclePhase,
     focus_seq: u64,
+
+    /// Whether the row shows the call's end: the call ended, or the cancel
+    /// key showed it cancelled. A shown end never changes, so a late start,
+    /// progress, or name leaves the row as it is.
+    pub fn showsEnd(self: ToolPresentationRecord) bool {
+        return self.phase == .terminal or self.cancellation_presentation == .tool_status;
+    }
 };
 
 pub const ActivityProjection = union(enum) {
@@ -41,6 +48,15 @@ pub const ActivityProjection = union(enum) {
         warning,
         success,
         danger,
+
+        /// Whether a row in this tone blinks its bullet, so fx keeps drawing
+        /// frames for as long as it shows, even when its label never changes.
+        pub fn blinks(tone: Tone) bool {
+            return switch (tone) {
+                .thinking, .live => true,
+                .neutral, .warning, .success, .danger => false,
+            };
+        }
     };
 
     pub const TurnThinking = struct {

@@ -5,11 +5,11 @@ const auth_transition = @import("../auth/auth_transition.zig");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
-const session_display_metadata = @import("session_display_metadata.zig");
-const session = @import("session.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const gateway_step = @import("../agent/runtime/gateway_step.zig");
 const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
@@ -26,9 +26,7 @@ pub const default_timeout_ms: u32 = 15_000;
 /// How long a turn that has ended still waits for its title before it
 /// cancels the call. The title runs alongside the whole turn, so only a
 /// call slower than the turn waits at all, and a stuck model call holds the
-/// turn's end for at most this long instead of `default_timeout_ms`. A read
-/// of the shared sign-in that waits for another fx process's lock can hold it
-/// longer, because cancelling does not interrupt that wait.
+/// turn's end for at most this long instead of `default_timeout_ms`.
 pub const after_turn_grace_ms: u32 = 2_000;
 const max_output_tokens: u32 = 128;
 const content_capture_limit: usize = 4 * 1024;
@@ -128,6 +126,9 @@ pub const Request = struct {
     /// after a 401 sends once more only with a stored token that replaced the
     /// rejected one. It never refreshes the sign-in itself.
     shared_sign_in: ?auth_runtime.SharedSignIn = null,
+    /// The session's AI Gateway routing; the title request sends what a side
+    /// request sends.
+    gateway_routing: model_capabilities.GatewayRouting = .{},
 };
 
 /// Why a title generation attempt did not install a generated title. Static
@@ -181,8 +182,14 @@ pub fn run(alloc: Allocator, request: Request) !Outcome {
 
     var sent = try send(alloc, request, token.bytes, deadline);
     defer sent.deinit(alloc);
-    if (request.shared_sign_in) |sign_in| {
-        if (rejectedAsStale(sent, sign_in)) {
+    if (rejectedAsStale(sent, request.shared_sign_in)) {
+        if (renewsOnReplay(sent)) {
+            debug_trace.logf("session", "event=title_generation replay=command_auth", .{});
+            sent.deinit(alloc);
+            // Keeps the deferred deinit safe if the next send fails.
+            sent = .{ .unavailable = .{ .reason = .cancelled } };
+            sent = try send(alloc, request, token.bytes, deadline);
+        } else if (request.shared_sign_in) |sign_in| {
             if (try auth_runtime.storedReplacement(alloc, sign_in, token.bytes)) |replacement| {
                 token.adopt(alloc, replacement);
                 debug_trace.logf("session", "event=title_generation replay=stored_credential", .{});
@@ -229,21 +236,31 @@ const Sent = union(enum) {
     }
 };
 
-/// Whether the gateway rejected the request with 401, which a token another
-/// fx process already replaced can explain (tests/tla/session_title/
-/// SessionTitle.tla TitleGivesUpOnlyWhenUnrecoverable). The title has no tools
-/// and shows nothing while it streams, so sending it again is always safe.
-fn rejectedAsStale(sent: Sent, sign_in: auth_runtime.SharedSignIn) bool {
-    const failure = switch (sent) {
+fn sentFailure(sent: Sent) ?stream_provider.Failure {
+    return switch (sent) {
         .result => |result| switch (result) {
             .failed => |failed| failed,
-            .completed => return false,
+            .completed => null,
         },
-        .unavailable => return false,
+        .unavailable => null,
     };
+}
+
+fn renewsOnReplay(sent: Sent) bool {
+    const failure = sentFailure(sent) orelse return false;
+    return failure.renews_credential_on_replay;
+}
+
+/// Whether the gateway rejected the request with 401, which a token another
+/// fx process already replaced (or a connection whose helper refreshes on the
+/// next send) can explain (`tests/tla/session_title/SessionTitle.tla`
+/// TitleGivesUpOnlyWhenUnrecoverable). The title has no tools and shows
+/// nothing while it streams, so sending it again is always safe.
+fn rejectedAsStale(sent: Sent, sign_in: ?auth_runtime.SharedSignIn) bool {
+    const failure = sentFailure(sent) orelse return false;
     return auth_transition.decideAuthReplay(.{
         .authentication_rejected = failure.kind == .unauthorized,
-        .refreshable = credentials.sourceRefreshable(sign_in.source),
+        .refreshable = failure.renews_credential_on_replay or if (sign_in) |shared| credentials.sourceRefreshable(shared.source) else false,
         .delivery_safe = true,
         .already_replayed = false,
     }) == .refresh_and_replay;
@@ -278,7 +295,7 @@ fn send(alloc: Allocator, request: Request, token: []const u8, deadline: std.Io.
             .messages = &messages,
             .tools = .{},
             .tool_choice = .none,
-            .provider_options = .{},
+            .provider_options = request.gateway_routing.apply(.{}, .side),
             .max_output_tokens = max_output_tokens,
             .budget = .{ .cancel_flag = request.cancel_flag, .deadline = deadline },
             .deadline = deadline,
@@ -327,11 +344,11 @@ fn finish(alloc: Allocator, request: Request, sent: Sent) !Outcome {
 fn ignoreEvent(_: *anyopaque, _: stream_provider.Event) void {}
 
 /// One background title generation call with owned inputs. The model call is
-/// bounded by `default_timeout_ms`, and a read of the shared sign-in can also
-/// wait for another fx process that holds the store's lock, which cancelling
-/// does not interrupt. `destroy` cancels, joins, and frees, so it is safe
-/// before `spawn` returns and after completion. All fields are written before
-/// `done` is published and read after it (or after join).
+/// bounded by `default_timeout_ms`, and a read of the shared sign-in never
+/// waits for another fx process that holds the store's lock. `destroy`
+/// cancels, joins, and frees, so it is safe before `spawn` returns and after
+/// completion. All fields are written before `done` is published and read
+/// after it (or after join).
 pub const Task = struct {
     /// Terminal state of the attempt, readable once `done` is set.
     pub const Status = enum { pending, generated, unavailable };
@@ -351,6 +368,9 @@ pub const Task = struct {
     /// Sends with the stored token of a shared sign-in (`Request.shared_sign_in`).
     reads_shared_sign_in: bool = false,
     stream_provider: stream_provider.Provider,
+    /// An owned copy of the session's provider list, and its strict flag.
+    gateway_order: []const []const u8 = &.{},
+    gateway_strict: bool = false,
     title: ?[]u8 = null,
     failure: ?anyerror = null,
     started_at_ms: i64 = 0,
@@ -371,6 +391,7 @@ pub const Task = struct {
         credential_source: ?types.CredentialSource = null,
         reads_shared_sign_in: bool = false,
         stream_provider: stream_provider.Provider,
+        gateway_routing: model_capabilities.GatewayRouting = .{},
     };
 
     /// Copies every input; the task owns its copies. Uses c_allocator because
@@ -389,6 +410,8 @@ pub const Task = struct {
         errdefer if (gateway_team) |value| alloc.free(value);
         const account_id: ?[]u8 = if (init.account_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (account_id) |value| alloc.free(value);
+        const gateway_order = try copyOrder(alloc, init.gateway_routing.order);
+        errdefer provider_order.free(alloc, gateway_order);
 
         const task = try alloc.create(Task);
         task.* = .{
@@ -402,8 +425,19 @@ pub const Task = struct {
             .credential_source = init.credential_source,
             .reads_shared_sign_in = init.reads_shared_sign_in,
             .stream_provider = init.stream_provider,
+            .gateway_order = gateway_order,
+            .gateway_strict = init.gateway_routing.strict,
         };
         return task;
+    }
+
+    fn copyOrder(alloc: Allocator, order: []const []const u8) ![]const []const u8 {
+        if (order.len == 0) return &.{};
+        const slugs = try alloc.alloc([]const u8, order.len);
+        @memset(slugs, "");
+        errdefer provider_order.free(alloc, slugs);
+        for (order, slugs) |slug, *slot| slot.* = try alloc.dupe(u8, slug);
+        return slugs;
     }
 
     pub fn spawn(self: *Task) !void {
@@ -430,8 +464,22 @@ pub const Task = struct {
 
     /// Joins like `join`, but cancels the call once `owner_cancel` is set or
     /// `grace_ms` has passed, so a finished or cancelled turn does not wait
-    /// out the title deadline. The session then keeps its derived title.
+    /// out the title deadline. With `grace_ms == 0` (`fx ask`), any call still
+    /// running at exit is cancelled at once with no wait. The session then
+    /// keeps its derived title.
     pub fn joinOrCancel(self: *Task, owner_cancel: *const std.atomic.Value(bool), grace_ms: u32) void {
+        if (grace_ms == 0) {
+            if (!self.isDone()) {
+                const why: []const u8 = if (owner_cancel.load(.seq_cst))
+                    "turn_cancelled"
+                else
+                    "exit_no_wait";
+                debug_trace.logf("session", "event=title_generation_dropped reason={s} session={s}", .{ why, self.session_id });
+                self.cancel();
+            }
+            self.join();
+            return;
+        }
         const zio = io_mod.getIo();
         const grace_end = std.Io.Clock.Timestamp.fromNow(zio, .{ .clock = .awake, .raw = .fromMilliseconds(grace_ms) });
         while (!self.isDone()) {
@@ -465,6 +513,7 @@ pub const Task = struct {
         }
         if (self.gateway_team) |team| alloc.free(team);
         if (self.account_id) |id| alloc.free(id);
+        provider_order.free(alloc, self.gateway_order);
         if (self.title) |title| alloc.free(title);
         alloc.destroy(self);
     }
@@ -495,27 +544,35 @@ pub const Task = struct {
                 auth_runtime.SharedSignIn.forSource(self.credential_source, self.account_id, self.gateway_team)
             else
                 null,
+            .gateway_routing = .{ .order = self.gateway_order, .strict = self.gateway_strict },
         }) catch |err| {
             self.failure = err;
             self.status = .unavailable;
             self.failure_detail = @errorName(err);
             self.finished_at_ms = io_mod.milliTimestamp();
+            self.done.store(true, .release);
             debug_trace.logf("session", "event=title_generation result=unavailable session={s} err={s}", .{ self.session_id, @errorName(err) });
+            debug_trace.logf("session", "event=title_generation_done status=unavailable session={s}", .{self.session_id});
             return;
         };
         switch (outcome) {
             .generated => |title| {
                 self.title = title;
                 self.status = .generated;
+                self.finished_at_ms = io_mod.milliTimestamp();
+                self.done.store(true, .release);
                 debug_trace.logf("session", "event=title_generation result=generated session={s}", .{self.session_id});
+                debug_trace.logf("session", "event=title_generation_done status=generated session={s}", .{self.session_id});
             },
             .unavailable => |failure| {
                 self.status = .unavailable;
                 self.failure_reason = failure.reason;
                 self.failure_detail = failure.detail;
+                self.finished_at_ms = io_mod.milliTimestamp();
+                self.done.store(true, .release);
+                debug_trace.logf("session", "event=title_generation_done status=unavailable session={s}", .{self.session_id});
             },
         }
-        self.finished_at_ms = io_mod.milliTimestamp();
     }
 };
 
@@ -883,6 +940,60 @@ test "run sends the stored token of a shared sign-in, and replays a 401 only wit
     try std.testing.expectEqual(@as(usize, 1), other_team.sends);
 }
 
+test "run replays a marked 401 once without a shared sign-in" {
+    const alloc = std.testing.allocator;
+    const MarkedProvider = struct {
+        sends: usize = 0,
+        reject_all: bool = false,
+
+        fn stream(raw: ?*anyopaque, a: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.sends += 1;
+            if (self.reject_all or self.sends == 1) {
+                return .{ .failed = .{
+                    .kind = .unauthorized,
+                    .http_status = .unauthorized,
+                    .detail = try a.dupe(u8, "unauthorized"),
+                    .renews_credential_on_replay = true,
+                    .ownership = .owned,
+                } };
+            }
+            return .{ .completed = .{ .completion = .{
+                .content = try a.dupe(u8, "Fix the renderer"),
+                .finish_reason = .stop,
+            }, .ownership = .owned } };
+        }
+    };
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    {
+        var provider: MarkedProvider = .{};
+        try expectTitle(try run(alloc, .{
+            .stream_provider = .{ .context = &provider, .stream_fn = MarkedProvider.stream },
+            .model = "test/title",
+            .api_key = "",
+            .credential_source = .configured,
+            .prompt_excerpt = "fix the renderer",
+            .cancel_flag = &cancelled,
+        }));
+        try std.testing.expectEqual(@as(usize, 2), provider.sends);
+    }
+    {
+        var provider: MarkedProvider = .{ .reject_all = true };
+        const outcome = try run(alloc, .{
+            .stream_provider = .{ .context = &provider, .stream_fn = MarkedProvider.stream },
+            .model = "test/title",
+            .api_key = "",
+            .credential_source = .configured,
+            .prompt_excerpt = "fix the renderer",
+            .cancel_flag = &cancelled,
+        });
+        try std.testing.expectEqual(FailureReason.provider_failure, outcome.unavailable.reason);
+        try std.testing.expectEqual(@as(usize, 2), provider.sends);
+    }
+}
+
 test "run frees every stored token when an allocation fails" {
     const Sweep = struct {
         fn run_once(alloc: Allocator, home: *stored_login_testing.StoredLoginHome) !void {
@@ -962,4 +1073,89 @@ test "joinOrCancel keeps a title that answers within the grace" {
     const title = task.takeTitle().?;
     defer std.heap.c_allocator.free(title);
     try std.testing.expectEqualStrings("Fix the renderer", title);
+}
+
+test "joinOrCancel with zero grace drops a pending title without waiting and keeps one already done" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "session");
+    defer debug_trace.resetForTest();
+
+    const pending = try Task.create(.{
+        .session_id = "session-zero-pending",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
+    });
+    defer pending.destroy();
+    try pending.spawn();
+    var turn_cancel = std.atomic.Value(bool).init(false);
+    const started = io_mod.milliTimestamp();
+    pending.joinOrCancel(&turn_cancel, 0);
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expectEqual(Task.Status.unavailable, pending.status);
+    try std.testing.expectEqual(FailureReason.cancelled, pending.failure_reason.?);
+
+    const cancelled_task = try Task.create(.{
+        .session_id = "session-zero-cancelled",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
+    });
+    defer cancelled_task.destroy();
+    try cancelled_task.spawn();
+    var cancelled_flag = std.atomic.Value(bool).init(true);
+    const cancelled_started = io_mod.milliTimestamp();
+    cancelled_task.joinOrCancel(&cancelled_flag, 0);
+    try std.testing.expect(io_mod.milliTimestamp() - cancelled_started < 1_000);
+    try std.testing.expectEqual(Task.Status.unavailable, cancelled_task.status);
+    try std.testing.expectEqual(FailureReason.cancelled, cancelled_task.failure_reason.?);
+
+    const Fast = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{
+                .content = "Fast Ready Title",
+                .finish_reason = .stop,
+            }, .ownership = .borrowed } };
+        }
+    };
+    const ready = try Task.create(.{
+        .session_id = "session-zero-ready",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = Fast.stream },
+    });
+    defer ready.destroy();
+    try ready.spawn();
+    ready.join();
+    ready.joinOrCancel(&turn_cancel, 0);
+    try std.testing.expectEqual(Task.Status.generated, ready.status);
+    const title = ready.takeTitle().?;
+    defer std.heap.c_allocator.free(title);
+    try std.testing.expectEqualStrings("Fast Ready Title", title);
+
+    debug_trace.resetForTest();
+    var trace_file = try tmp.dir.openFile(io_mod.getIo(), "trace.log", .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=title_generation_dropped reason=exit_no_wait session=session-zero-pending") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=title_generation_dropped reason=turn_cancelled session=session-zero-cancelled") != null);
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "session=session-zero-ready") != null) {
+            try std.testing.expect(std.mem.find(u8, line, "event=title_generation_dropped") == null);
+        }
+    }
 }

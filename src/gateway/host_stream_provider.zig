@@ -1,11 +1,13 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const secret = @import("../core/auth/secret.zig");
 const gateway_client = @import("client.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
-const credential_authority = @import("../core/auth/credential_authority.zig");
 
 const Allocator = std.mem.Allocator;
 const max_error_body_bytes = 1024 * 1024;
@@ -76,6 +78,13 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = vercel_protocol.selectReplayParts,
+        // The host writes no compaction block, but its replies bind their
+        // reasoning as the native Gateway's do.
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        // The host sends the native Gateway's request body, so a GPT-6 turn
+        // keeps the session's first effort and names a change as an update.
+        .effort_updates_fn = vercel_model_policy.effortUpdates,
     };
 }
 
@@ -85,6 +94,31 @@ pub fn initContext(
     transport: Transport,
 ) ProviderContext {
     return .{ .build_fn = build_fn, .endpoint = endpoint, .transport = transport };
+}
+
+test "host provider says which replies bind their reasoning and writes no compaction block" {
+    var context: ProviderContext = undefined;
+    const adapter = provider(&context);
+    const binds = adapter.binds_reasoning_fn.?;
+    try std.testing.expect(binds("anthropic/claude-opus-5.5"));
+    try std.testing.expect(binds("openai/gpt-6.1-sol"));
+    try std.testing.expect(!binds("google/gemini-3-flash"));
+    try std.testing.expect(!binds("anthropic/claude-sonnet-4.5"));
+    // A reply another route wrote names its model its own way.
+    try std.testing.expect(binds("claude-opus-4-6"));
+    try std.testing.expect(binds("gpt-6.1-sol"));
+    try std.testing.expect(!binds("gemini-4-hydrogen"));
+    try std.testing.expect(adapter.provider_compaction_fn == null);
+    try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.5") == null);
+}
+
+test "host provider takes effort updates for GPT-6 models only" {
+    var context: ProviderContext = undefined;
+    const adapter = provider(&context);
+    try std.testing.expect(adapter.effortUpdates("openai/gpt-6.1-sol"));
+    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6-sol"));
+    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-flash"));
 }
 
 test "host provider selects replay without changing canonical input" {
@@ -143,10 +177,10 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         try context.build_fn(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     const auth = if (request.credential.secret()) |credential|
-        try alloc.print("Bearer {s}", .{credential})
+        try secret.allocPrint(alloc, "Bearer {s}", .{credential})
     else
         null;
-    defer if (auth) |value| alloc.free(value);
+    defer if (auth) |value| secret.zeroAndFree(alloc, value);
 
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(alloc);
@@ -165,6 +199,8 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         .{ .name = "x-session-id", .value = session_id },
         .{ .name = "x-session-affinity", .value = session_id },
     });
+    var trace_headers: [gateway_client.agent_trace_headers_max]std.http.Header = undefined;
+    try headers.appendSlice(alloc, gateway_client.agentTraceHeaders(&trace_headers, request.session_id, request.agent_trace));
 
     const opened = try openPost(alloc, transport, request, context.endpoint.url(), headers.items, payload);
     defer transport.close(opened.handle);
@@ -192,6 +228,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         request.deadline,
         request.cooperative_pulse,
     );
+    defer reader.deinit();
     var events = request.events;
     const completion = gateway_client.consumeGatewaySseStream(
         alloc,
@@ -232,9 +269,11 @@ pub fn openPost(
     headers: []const std.http.Header,
     payload: []const u8,
 ) !OpenedPost {
-    var headers_json: std.Io.Writer.Allocating = .init(alloc);
+    // The headers hold the request's `authorization`.
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer headers_json.deinit();
-    try std.json.Stringify.value(headers, .{}, &headers_json.writer);
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     try request.admission.admit();
     request.delivery.markPossiblySent();
@@ -267,11 +306,13 @@ pub const GetResponse = struct {
 };
 
 /// Sends one GET through the host and reads its whole body, up to
-/// `max_body_bytes`. Checks `cancel_flag` and `deadline` before every host
-/// call, and pulses while the host has nothing ready, so a single-threaded
-/// runtime keeps serving input meanwhile. Headers reach the host as a JSON
-/// list of `{name, value}` objects. The handle is closed before returning.
-pub fn get(
+/// `max_body_bytes`. A body over the limit fails with `error.ResponseTooLarge`,
+/// so a caller can tell a size cap from a failed stream. Checks `cancel_flag`
+/// and `deadline` before every host call, and pulses while the host has nothing
+/// ready, so a single-threaded runtime keeps serving input meanwhile. Headers
+/// reach the host as a JSON list of `{name, value}` objects. The handle is
+/// closed before returning.
+pub fn getBounded(
     alloc: Allocator,
     transport: Transport,
     url: []const u8,
@@ -281,9 +322,11 @@ pub fn get(
     deadline: ?std.Io.Clock.Timestamp,
     cooperative_pulse: ?stream_provider.CooperativePulse,
 ) !GetResponse {
-    var headers_json: std.Io.Writer.Allocating = .init(alloc);
+    // The headers hold the request's `authorization`.
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer headers_json.deinit();
-    try std.json.Stringify.value(headers, .{}, &headers_json.writer);
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const handle = try transport.open("GET", url, headers_json.writer.buffered(), "");
@@ -301,7 +344,7 @@ pub fn get(
         try pulse(cooperative_pulse);
     }
     const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
-    const body = try readBody(alloc, transport, handle, max_body_bytes, cancel_flag, deadline, cooperative_pulse);
+    const body = try readBoundedBody(alloc, transport, handle, max_body_bytes, cancel_flag, deadline, cooperative_pulse);
     return .{ .status = http_status, .body = body };
 }
 
@@ -313,6 +356,71 @@ pub fn readErrorBody(
     request: stream_provider.ModelRequest,
 ) ![]u8 {
     return readBody(alloc, transport, handle, max_error_body_bytes, request.cancel_flag, request.deadline, request.cooperative_pulse);
+}
+
+/// The failure for a request the provider refused, from the `body` that
+/// `readErrorBody` read, which this takes over. The body can quote the
+/// credential the request sent, so the detail masks it as the direct paths'
+/// details do, and the raw body goes back wiped. The result owns the detail.
+pub fn refusedFailure(alloc: Allocator, opened: OpenedPost, request: stream_provider.ModelRequest, body: []u8) Allocator.Error!stream_provider.Result {
+    const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body);
+    return .{ .failed = .{
+        .kind = kind,
+        .http_status = opened.status,
+        .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+        .retry_after_seconds = opened.retry_after_seconds,
+        .ownership = .owned,
+    } };
+}
+
+test "a refusal's detail masks the credential its body quotes, and the raw body goes back wiped" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    const request = fake.request(.{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription } });
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"token SECRET_MARK was refused\"}}",
+        "{\"error\":{\"message\":\"token \\u0053ECRET_MARK was refused\"}}",
+        "token SECRET_MARK was refused",
+    }) |raw| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try refusedFailure(alloc, .{ .handle = 1, .status = .unauthorized }, request, try alloc.dupe(u8, raw));
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "was refused") != null);
+        // Freed through the scan too: a detail that kept the token would count.
+        result.deinit(alloc);
+        try scan.expectWiped();
+    }
+}
+
+test "a 429 refusal that names a quota wipes every copy its parse decoded from the body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    // The marker is not the token, so no mask removes it: only wipes keep it
+    // out of the blocks given back. The escape makes the parse decode a copy.
+    const request = fake.request(.{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .chatgpt_subscription } });
+    const raw = "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"\\u0053ECRET_MARK is out of credit\"}}";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result = try refusedFailure(alloc, .{ .handle = 1, .status = .too_many_requests }, request, try alloc.dupe(u8, raw));
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, result.failed.kind);
+    // The detail keeps the body's own text; every other block went back wiped.
+    try scan.expectWiped();
+}
+
+test "a refusal keeps the response's Retry-After" {
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    const alloc = std.testing.allocator;
+    const opened: OpenedPost = .{ .handle = 1, .status = .too_many_requests, .retry_after_seconds = 30 };
+    var result = try refusedFailure(alloc, opened, fake.request(.host_managed), try alloc.dupe(u8, "{\"error\":{\"message\":\"slow down\"}}"));
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
+    try std.testing.expectEqual(@as(?u64, 30), result.failed.retry_after_seconds);
+    try std.testing.expectEqual(@as(?std.http.Status, .too_many_requests), result.failed.http_status);
 }
 
 pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
@@ -526,9 +634,30 @@ fn readBody(
     deadline: ?std.Io.Clock.Timestamp,
     cooperative_pulse: ?stream_provider.CooperativePulse,
 ) ![]u8 {
+    return readBoundedBody(alloc, transport, handle, max_bytes, cancel_flag, deadline, cooperative_pulse) catch |err| switch (err) {
+        error.ResponseTooLarge => error.HostStreamFailed,
+        else => |other| other,
+    };
+}
+
+/// `readBody`, but a body over `max_bytes` fails with `error.ResponseTooLarge`.
+fn readBoundedBody(
+    alloc: Allocator,
+    transport: Transport,
+    handle: i32,
+    max_bytes: usize,
+    cancel_flag: *std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    cooperative_pulse: ?stream_provider.CooperativePulse,
+) ![]u8 {
+    // A refusal's body can quote the key; each block it grows out of, and a
+    // partial body on an error, goes back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    const wiped = wiping.allocator();
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
+    errdefer out.deinit(wiped);
     var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         if (deadlineExpired(deadline)) return error.Timeout;
@@ -541,10 +670,10 @@ fn readBody(
         if (count < 0) return error.HostStreamFailed;
         if (count == 0) break;
         const len: usize = @intCast(count);
-        if (len > max_bytes - out.items.len) return error.HostStreamFailed;
-        try out.appendSlice(alloc, chunk[0..len]);
+        if (len > max_bytes - out.items.len) return error.ResponseTooLarge;
+        try out.appendSlice(wiped, chunk[0..len]);
     }
-    return out.toOwnedSlice(alloc);
+    return out.toOwnedSlice(wiped);
 }
 
 /// Adapts one open host response into a `std.Io.Reader` that honors the
@@ -581,6 +710,12 @@ pub const HostStreamReader = struct {
                 null,
         };
         self.interface = .{ .vtable = &.{ .stream = streamReader, .readVec = readVec }, .buffer = &self.buffer, .seek = 0, .end = 0 };
+    }
+
+    /// Wipes the bytes it read: the stream, an error event's too, can quote
+    /// the key the request sent.
+    pub fn deinit(self: *@This()) void {
+        std.crypto.secureZero(u8, &self.buffer);
     }
 
     fn readVec(reader: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
@@ -649,49 +784,66 @@ pub const HostStreamReader = struct {
     }
 };
 
+/// A host whose one response is a 500 with `body`.
+const ErrorBodyTransport = struct {
+    body: []const u8,
+    offset: usize = 0,
+
+    fn transport(self: *ErrorBodyTransport) Transport {
+        return .{ .context = self, .open_fn = open, .status_fn = status, .next_fn = next, .close_fn = close };
+    }
+
+    fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+        return 1;
+    }
+
+    fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+        status_out.* = 500;
+        return 1;
+    }
+
+    fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const len = @min(out.len, self.body.len - self.offset);
+        if (len == 0) return 0;
+        @memcpy(out[0..len], self.body[self.offset..][0..len]);
+        self.offset += len;
+        return @intCast(len);
+    }
+
+    fn close(_: ?*anyopaque, _: i32) void {}
+};
+
 test "error response bodies are bounded" {
-    const FakeTransport = struct {
-        body: []const u8,
-        offset: usize = 0,
-
-        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
-            return 1;
-        }
-
-        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
-            status_out.* = 500;
-            return 1;
-        }
-
-        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const len = @min(out.len, self.body.len - self.offset);
-            if (len == 0) return 0;
-            @memcpy(out[0..len], self.body[self.offset..][0..len]);
-            self.offset += len;
-            return @intCast(len);
-        }
-
-        fn close(_: ?*anyopaque, _: i32) void {}
-    };
-
     const body = try std.testing.allocator.alloc(u8, max_error_body_bytes + 1);
     defer std.testing.allocator.free(body);
     @memset(body, 'x');
-    var fake = FakeTransport{ .body = body };
-    const transport = Transport{
-        .context = &fake,
-        .open_fn = FakeTransport.open,
-        .status_fn = FakeTransport.status,
-        .next_fn = FakeTransport.next,
-        .close_fn = FakeTransport.close,
-    };
+    var fake = ErrorBodyTransport{ .body = body };
     var cancel_flag = std.atomic.Value(bool).init(false);
 
     try std.testing.expectError(
         error.HostStreamFailed,
-        readBody(std.testing.allocator, transport, 1, max_error_body_bytes, &cancel_flag, null, null),
+        readBody(std.testing.allocator, fake.transport(), 1, max_error_body_bytes, &cancel_flag, null, null),
     );
+}
+
+test "an error body read through the host is wiped as it grows, over the limit too" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    for ([_]usize{ 16 * 1024, max_error_body_bytes }) |pad| {
+        const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", pad);
+        defer std.testing.allocator.free(body);
+        var fake = ErrorBodyTransport{ .body = body };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        if (readBody(scan.allocator(), fake.transport(), 1, max_error_body_bytes, &cancel_flag, null, null)) |read| {
+            // The caller owns the body it read and frees it wiped.
+            try std.testing.expect(pad < max_error_body_bytes);
+            std.crypto.secureZero(u8, read);
+            std.testing.allocator.free(read);
+        } else |err| try std.testing.expectEqual(error.HostStreamFailed, err);
+        try scan.expectWiped();
+    }
 }
 
 /// A host that answers one GET as a test scripts it.
@@ -771,7 +923,7 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     var host: ScriptedGet = .{ .pending_statuses = 2, .not_ready_reads = 1, .chunks = &.{ "hello ", "world" } };
     var pulses: CountingPulse = .{};
     var cancel_flag = std.atomic.Value(bool).init(false);
-    const response = try get(
+    const response = try getBounded(
         std.testing.allocator,
         host.transport(),
         "https://usage.example.test/v1/report",
@@ -793,35 +945,35 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     try std.testing.expectEqual(@as(usize, 1), host.closes);
 }
 
-test "a host GET stops at its limit, on cancellation, on a failed status and at its deadline" {
+test "a host GET stops on cancellation, on a failed status and at its deadline" {
     const io = std.testing.io;
     const Case = struct {
+        name: []const u8,
         host: ScriptedGet,
-        max_body_bytes: usize = 64,
         cancelled_before: bool = false,
         cancel_on_pulse: bool = false,
         expired: bool = false,
         expected: anyerror,
     };
     const cases = [_]Case{
-        .{ .host = .{ .chunks = &.{ "hello ", "world" } }, .max_body_bytes = 5, .expected = error.HostStreamFailed },
-        .{ .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
-        .{ .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
-        .{ .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
-        .{ .host = .{ .status_result = -2 }, .expected = error.Cancelled },
-        .{ .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
+        .{ .name = "cancelled before the request", .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
+        .{ .name = "cancelled while it waits", .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
+        .{ .name = "a failed status", .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
+        .{ .name = "a status the host cancelled", .host = .{ .status_result = -2 }, .expected = error.Cancelled },
+        .{ .name = "past its deadline", .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var host = case.host;
         var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
         var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
         const deadline: ?std.Io.Clock.Timestamp = if (case.expired) std.Io.Clock.Timestamp.now(io, .awake) else null;
-        try std.testing.expectError(case.expected, get(
+        try std.testing.expectError(case.expected, getBounded(
             std.testing.allocator,
             host.transport(),
             "https://usage.example.test/v1/report",
             &.{},
-            case.max_body_bytes,
+            64,
             &cancel_flag,
             deadline,
             pulses.callback(),
@@ -829,6 +981,51 @@ test "a host GET stops at its limit, on cancellation, on a failed status and at 
         // A request that was sent is always closed, once.
         try std.testing.expectEqual(host.opens, host.closes);
         try std.testing.expectEqual(@as(usize, if (case.cancelled_before) 0 else 1), host.opens);
+    }
+}
+
+test "a host GET over its limit reports ResponseTooLarge" {
+    const url = "https://usage.example.test/v1/report";
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var bounded_host: ScriptedGet = .{ .chunks = &.{ "hello ", "world" } };
+    try std.testing.expectError(error.ResponseTooLarge, getBounded(std.testing.allocator, bounded_host.transport(), url, &.{}, 5, &cancel_flag, null, null));
+    try std.testing.expectEqual(bounded_host.opens, bounded_host.closes);
+}
+
+test "a host request gives back wiped every block that held its authorization header" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const Unbuilt = struct {
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+    };
+    const token = "SECRET_MARK-host-header";
+    {
+        // The refusal does not quote the token, so only the header's copies can hold it.
+        var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 401, .body = "{\"detail\":\"refused\"}" }} };
+        defer fake.deinit();
+        var context = initContext(Unbuilt.build, .{ .fixed = "https://example.invalid" }, fake.transport());
+        var scan: testing_allocator.ReleaseScan = .{ .needle = token };
+        const alloc = scan.allocator();
+        var result = try stream(&context, alloc, fake.request(.{ .direct = .{ .secret_bytes = token } }));
+        result.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, fake.headers[0], "Bearer " ++ token) != null);
+        try scan.expectWiped();
+    }
+    {
+        var host: ScriptedGet = .{ .chunks = &.{"{}"} };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = token };
+        const alloc = scan.allocator();
+        const response = try getBounded(alloc, host.transport(), "https://usage.example.test/v1/report", &.{
+            .{ .name = "authorization", .value = "Bearer " ++ token },
+            .{ .name = "x-vercel-ai-gateway-team", .value = "team-with-a-long-enough-name-to-grow-the-header-list" },
+        }, 64, &cancel_flag, null, null);
+        alloc.free(response.body);
+        try std.testing.expect(std.mem.find(u8, host.headers, token) != null);
+        try scan.expectWiped();
     }
 }
 
@@ -1083,5 +1280,108 @@ test "a host's Retry-After and status reach the failure, and a host without one 
         try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure.kind);
         try std.testing.expectEqual(@as(?std.http.Status, @fromBackingInt(529)), failure.http_status);
         try std.testing.expectEqual(case.expected, failure.retry_after_seconds);
+    }
+}
+
+test "host provider sends AI Gateway's agent trace headers" {
+    const FakeTransport = struct {
+        headers: ?[]u8 = null,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        offset: usize = 0,
+
+        const body = "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(raw: ?*anyopaque, _: []const u8, _: []const u8, headers: []const u8, _: []const u8) !i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.headers = try std.testing.allocator.dupe(u8, headers);
+            return 7;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 200;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const len = @min(out.len, body.len - self.offset);
+            @memcpy(out[0..len], body[self.offset..][0..len]);
+            self.offset += len;
+            return @intCast(len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn emit(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) !void {}
+    };
+    const cases = [_]struct {
+        session_id: ?[]const u8,
+        agent_trace: ?stream_provider.AgentTrace,
+        present: []const []const u8,
+        absent: []const []const u8,
+    }{
+        .{
+            .session_id = "main_123",
+            .agent_trace = .{ .kind = .main },
+            .present = &.{ "{\"name\":\"x-ai-trace-id\",\"value\":\"main_123\"}", "{\"name\":\"x-ai-trace-kind\",\"value\":\"main\"}" },
+            .absent = &.{"x-ai-parent-trace-id"},
+        },
+        .{
+            .session_id = "child_456",
+            .agent_trace = .{ .kind = .subagent, .parent_session_id = "main_123" },
+            .present = &.{
+                "{\"name\":\"x-ai-trace-id\",\"value\":\"child_456\"}",
+                "{\"name\":\"x-ai-trace-kind\",\"value\":\"subagent\"}",
+                "{\"name\":\"x-ai-parent-trace-id\",\"value\":\"main_123\"}",
+            },
+            .absent = &.{},
+        },
+        .{
+            .session_id = "has space",
+            .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" },
+            .present = &.{"{\"name\":\"x-ai-trace-kind\",\"value\":\"subagent\"}"},
+            .absent = &.{ "x-ai-trace-id", "x-ai-parent-trace-id" },
+        },
+    };
+    for (cases) |case| {
+        var fake: FakeTransport = .{};
+        defer if (fake.headers) |headers| std.testing.allocator.free(headers);
+        var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
+            .context = &fake,
+            .open_fn = FakeTransport.open,
+            .status_fn = FakeTransport.status,
+            .next_fn = FakeTransport.next,
+            .close_fn = FakeTransport.close,
+        });
+        var delivery: stream_provider.DeliveryCertainty = .init();
+        var attempt: stream_provider.AttemptEvidence = .{};
+        var owned = try stream(&context, std.testing.allocator, .{
+            .credential = .host_managed,
+            .session_id = case.session_id,
+            .agent_trace = case.agent_trace,
+            .model = "fixture-model",
+            .retry_count = 0,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &attempt,
+            .events = .{ .context = &fake, .emit_fn = FakeTransport.emit },
+            .admission = .{ .context = &fake, .admit_fn = FakeTransport.admit },
+            .cancel_flag = &fake.cancel_flag,
+        });
+        defer owned.deinit(std.testing.allocator);
+        const headers = fake.headers.?;
+        for (case.present) |expected| {
+            if (std.mem.find(u8, headers, expected) == null) {
+                std.debug.print("missing {s} in {s}\n", .{ expected, headers });
+                return error.TestExpectedEqual;
+            }
+        }
+        for (case.absent) |name| try std.testing.expect(std.mem.find(u8, headers, name) == null);
     }
 }

@@ -207,6 +207,37 @@ test "automatic text steering resumes the same turn without interrupted history"
     try std.testing.expectEqualStrings("second update", execution.steering[1].text);
 }
 
+test "a steer that joins before a step's first request does not spend the step" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"a\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "first output" } }};
+    // The tool's run sets the cancel and its result stands, so the cancel is
+    // seen at the top of step 2, before its request goes out.
+    hooks.set_on_exec = &fixture.cancel_flag;
+    const steering = [_][]const u8{"STEER_BEFORE_REQUEST"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var config = fixture.config();
+    // Step 2 is the last step: the steer joins its request and must not spend it.
+    config.agent_step_limit = 2;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "first output", "user_steering", "STEER_BEFORE_REQUEST" });
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try std.testing.expectEqualStrings("Answer", hooks.finish_assistant_text.?);
+}
+
 test "streamed presentation preserves raw partial through cancellation" {
     const alloc = std.testing.allocator;
     const invisible_chunks = [_][]const u8{" \t\r\n"};
@@ -509,6 +540,38 @@ test "a tool's notice raised before a later call is cancelled stays in the inter
         "<turn_aborted>",
         "go on",
     });
+}
+
+test "a call that finishes as the user cancels keeps its result, and no model request follows it" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_done", "read_file", "{\"path\":\"a\"}")};
+    // The second completion is the request the cancelled turn must not make.
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "never asked for" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The call returns its result, not marked cancelled, and the flag is set as it returns.
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "finished result" } }};
+    hooks.cancel_on_execute = &fixture.cancel_flag;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+    const follow_completions = [_]FakeCompletion{.{ .content = "Carrying on." }};
+    var follow_gateway = FakeGateway.init(alloc, &follow_completions);
+    defer follow_gateway.deinit();
+    var follow_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer follow_hooks.deinit();
+    var follow_fixture = PromptFixture{};
+    var follow_job = follow_fixture.job();
+    follow_job.prompt = @constCast("go on");
+    follow_job.history = hooks.history_turns.items;
+    try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
+    try expectBodyContainsInOrder(&follow_gateway, 0, &.{ "finished result", "<turn_aborted>", "go on" });
 }
 
 test "processQueuedPrompt projects no-output interrupted turn as closed before follow-up" {

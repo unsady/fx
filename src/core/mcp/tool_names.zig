@@ -1,9 +1,13 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const Allocator = std.mem.Allocator;
 const collections = @import("../shared/collections.zig");
 const core_types = @import("../shared/types.zig");
 const max_mcp_tool_tags: usize = 16;
+/// The most bytes in an alias; a longer one is cut here, so it may lose the
+/// end of its tool's name.
+pub const max_alias_bytes = 64;
 
 /// One alias authority for a session. Retired names remain reserved so a later
 /// catalog cannot silently assign an advertised name to a different tool.
@@ -11,8 +15,8 @@ pub const Registry = struct {
     const max_aliases: usize = 64 * 1024;
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
-    by_identity: std.StringHashMapUnmanaged([]u8) = .empty,
-    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    by_identity: collections.StringArrayMap([]u8) = .empty,
+    aliases: collections.StringArrayMap([]const u8) = .empty,
 
     pub fn init(alloc: Allocator) Registry {
         return .{ .alloc = alloc };
@@ -42,7 +46,7 @@ pub const Registry = struct {
         const io = @import("../shared/io.zig").getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const identity = try self.alloc.print("{d}:{s}{s}", .{ server.len, server, tool });
+        const identity = try fmt_rt.allocPrint(self.alloc, "{d}:{s}{s}", .{ server.len, server, tool });
         defer self.alloc.free(identity);
         if (self.by_identity.get(identity)) |existing| return alloc.dupe(u8, existing);
         if (self.by_identity.count() >= max_aliases) return error.McpToolNameLimitExceeded;
@@ -115,13 +119,13 @@ fn writeSanitizedSegment(writer: *std.Io.Writer, segment: []const u8) !void {
 }
 
 fn candidateWithSuffix(alloc: Allocator, base: []const u8, suffix_index: ?usize) ![]u8 {
-    const max_name_len = 64;
+    const max_name_len = max_alias_bytes;
     if (suffix_index) |index| {
-        const suffix = try alloc.print("_{d}", .{index});
+        const suffix = try fmt_rt.allocPrint(alloc, "_{d}", .{index});
         defer alloc.free(suffix);
 
         const prefix_len = @min(base.len, max_name_len - suffix.len);
-        return alloc.print("{s}{s}", .{ base[0..prefix_len], suffix });
+        return fmt_rt.allocPrint(alloc, "{s}{s}", .{ base[0..prefix_len], suffix });
     }
 
     return alloc.dupe(u8, base[0..@min(base.len, max_name_len)]);

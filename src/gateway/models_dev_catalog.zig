@@ -14,7 +14,6 @@
 //! its declared models.
 
 const std = @import("std");
-const http_tls = @import("../core/shared/http_tls.zig");
 const catalog = @import("../core/gateway/model_catalog.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const models_dev = @import("../core/config/models_dev.zig");
@@ -156,19 +155,6 @@ fn download(alloc: Allocator, id: []const u8, cancel_flag: ?*std.atomic.Value(bo
     return entry.models_json;
 }
 
-/// Downloads models.dev and returns provider `id`'s entry, saving its models
-/// to the cache as a refresh would. `fx login` reads the provider's name,
-/// base URL, and key variable from it. Caller owns the result.
-pub fn lookup(alloc: Allocator, id: []const u8) !models_dev.Provider {
-    if (comptime host_target.is_wasm) return error.ModelsDevUnavailable;
-    const entry = try downloadProvider(alloc, id, null);
-    writeCache(alloc, id, entry.models_json) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("gateway", "models_dev cache not saved provider={s} error={s}", .{ id, @errorName(err) });
-    };
-    return entry;
-}
-
 fn downloadProvider(alloc: Allocator, id: []const u8, cancel_flag: ?*std.atomic.Value(bool)) !models_dev.Provider {
     const url = io_mod.getenv(test_url_env) orelse default_url;
     if (io_mod.getenv(test_url_env) != null and !gateway_client.isLoopbackHttpUrl(url)) return error.InvalidModelsDevTestUrl;
@@ -208,7 +194,7 @@ const Download = struct {
         const buffer = try self.alloc.alloc(u8, max_api_bytes + 1);
         defer self.alloc.free(buffer);
         var body = std.Io.Writer.fixed(buffer);
-        const result = http_tls.fetch(&client, .{
+        const result = gateway_client.fetchWithClient(&client, .{
             .location = .{ .url = self.url },
             .method = .GET,
             .headers = .{ .user_agent = .{ .override = gateway_client.user_agent } },

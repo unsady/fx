@@ -12,7 +12,21 @@ pub const EventLoopCallbacks = struct {
     settle_delivery_epoch: *const fn (*anyopaque) anyerror!void,
     commit_frame: *const fn (*anyopaque) anyerror!void,
     poll_timeout_ms: ?*const fn (*anyopaque, i32) i32 = null,
+    /// The terminal to watch for room while it holds back owed bytes, so the
+    /// loop wakes to drain them (`transcript_io.owedOutputHandle`); null
+    /// while nothing is owed.
+    owed_output_handle: ?*const fn (*anyopaque) ?std.posix.fd_t = null,
 };
+
+/// Waits for input, and for room on the terminal while it is owed bytes.
+fn pollLoop(terminal: anytype, callbacks: EventLoopCallbacks, timeout_ms: i32) !shell_runtime.PollResult {
+    if (comptime @hasDecl(@TypeOf(terminal), "pollInputOrWritable")) {
+        if (callbacks.owed_output_handle) |handle| {
+            if (handle(callbacks.ctx)) |output| return terminal.pollInputOrWritable(timeout_ms, output);
+        }
+    }
+    return terminal.pollInput(timeout_ms);
+}
 
 const max_input_reads_per_fact_collection = 32;
 
@@ -30,6 +44,9 @@ pub const ExitCause = enum {
 };
 
 pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventLoopCallbacks) !?ExitCause {
+    // As `run` checks after its facts: an exit a step before the pump asked
+    // for, such as a replayed `/exit`, handles no further byte.
+    if (should_exit.*) return .requested_exit;
     var buf: [128]u8 = undefined;
     var handled_input = false;
 
@@ -92,7 +109,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
             resolve(callbacks.ctx, poll_timeout_ms)
         else
             poll_timeout_ms;
-        var poll_result = try terminal.pollInput(timeout_ms);
+        var poll_result = try pollLoop(terminal, callbacks, timeout_ms);
         var input_reads: usize = 0;
         while (poll_result.readable and input_reads < max_input_reads_per_fact_collection) : (input_reads += 1) {
             const read_len = try terminal.read(&buf);
@@ -326,6 +343,34 @@ test "cooperative input pump is idle when no input is ready" {
     try std.testing.expectEqual(@as(?ExitCause, null), exit_cause);
     try std.testing.expect(!should_exit);
     try std.testing.expectEqual(@as(usize, 0), trace.len);
+}
+
+test "cooperative input pump handles no byte once an exit was asked" {
+    const Terminal = struct {
+        fn pollInput(_: @This(), _: i32) !shell_runtime.PollResult {
+            return error.UnexpectedPoll;
+        }
+
+        fn read(_: @This(), _: []u8) !usize {
+            return error.UnexpectedRead;
+        }
+    };
+
+    var should_exit = true;
+    var trace = EventLoopTestTrace{ .should_exit = &should_exit };
+    trace.collected[0] = 'x';
+    trace.collected_len = 1;
+    const exit_cause = try pump_ready_input(Terminal{}, &should_exit, .{
+        .ctx = &trace,
+        .collect_facts = collectEventLoopTestFacts,
+        .next_collected_byte = nextCollectedEventLoopByte,
+        .handle_byte = rejectUnexpectedEventLoopByte,
+        .settle_delivery_epoch = rejectUnexpectedEventLoopCommit,
+        .commit_frame = rejectUnexpectedEventLoopCommit,
+    });
+
+    try std.testing.expectEqual(@as(?ExitCause, .requested_exit), exit_cause);
+    try std.testing.expectEqual(@as(usize, 0), trace.collected_index);
 }
 
 test "event loop settles a facts-only delivery epoch before committing" {

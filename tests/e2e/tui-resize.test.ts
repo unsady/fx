@@ -3,7 +3,6 @@
  * structure, not by absolute terminal row.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync, execSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -16,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -28,9 +27,13 @@ import {
   startFakeGateway,
   startDynamicFakeGateway,
   TmuxSession,
+  tmux,
+  tmuxArgv,
   tmuxAvailable,
   tmuxRawPasteFlags,
-  turnSettled,
+  tmuxShellCommand,
+  shellQuote,
+  shellWord,
 } from "./tmux-helpers";
 import {
   findActiveFileApprovalBlock,
@@ -38,9 +41,11 @@ import {
   isDividerRow,
   isInputRow,
   type FooterBlock,
+  catalogMenuItemCount,
 } from "./tui-render-assertions";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
-import { logLines, onlySessionId, sessionDir } from "./saved-sessions";
+import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
+import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -132,7 +137,7 @@ async function launchRecordedSurfaceSession(
   tempDirs.push(root);
 
   const active = await createResizeSession({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -628,7 +633,7 @@ async function waitForSkillsMenuGrid(
   while (Date.now() < deadline) {
     last = await s.capturePaneGrid();
     const text = last.join("\n");
-    if (text.includes(`Skills ${count}`) && findInlineSkillsPicker(last) !== null) {
+    if (catalogMenuItemCount(last, "skills") === count && findInlineSkillsPicker(last) !== null) {
       return last;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -644,12 +649,9 @@ function expectSkillsMenuGrid(
   names: string[],
 ): void {
   const text = grid.join("\n");
-  expect(text).toContain(`Skills ${count}`);
-  expect(text).toContain("[All]");
-  expect(text).toContain("fx");
-  expect(text).not.toContain("[Fx]");
-  expect(text).toContain("Workspace");
-  expect(text).toContain("Codex");
+  expect(catalogMenuItemCount(grid, "skills")).toBe(count);
+  // The title shows only the active source; Tab moves through the rest.
+  expect(text).toContain("skills   < All >");
   expect(text).toContain("fx · Global");
   expect(names.some((name) => text.includes(name))).toBe(true);
   expect(text).not.toContain("Visible skills (");
@@ -663,11 +665,11 @@ function expectNoTranscriptSkillInventory(scrollback: string): void {
 
 function globalTmuxOptions(): { server: string; window: string } {
   return {
-    server: execFileSync("tmux", ["show-options", "-g"], {
+    server: tmux(["show-options", "-g"], {
       encoding: "utf8",
       stdio: "pipe",
     }),
-    window: execFileSync("tmux", ["show-options", "-gw"], {
+    window: tmux(["show-options", "-gw"], {
       encoding: "utf8",
       stdio: "pipe",
     }),
@@ -677,8 +679,7 @@ function globalTmuxOptions(): { server: string; window: string } {
 function matchingTestSessions(): string[] {
   const prefix = `fx-test-${process.pid}-`;
   try {
-    return execFileSync(
-      "tmux",
+    return tmux(
       ["list-sessions", "-F", "#{session_name}"],
       { encoding: "utf8", stdio: "pipe" },
     )
@@ -688,10 +689,6 @@ function matchingTestSessions(): string[] {
   } catch {
     return [];
   }
-}
-
-function quoteShellPath(path: string): string {
-  return `'${path.replaceAll("'", "'\\''")}'`;
 }
 
 type LargeSkillFixture = {
@@ -944,7 +941,7 @@ async function waitForResizeAndInputTapeFrames(
 }
 
 function setPaneBackground(session: TmuxSession, colour: string): void {
-  execFileSync("tmux", [
+  session.run([
     "set-option",
     "-p",
     "-t",
@@ -960,11 +957,11 @@ function sendRawTmuxBytes(
   bytes: Buffer,
 ): void {
   const buffer = `${session.name}-${bufferSuffix}`;
-  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+  session.run(["load-buffer", "-b", buffer, "-"], {
     input: bytes,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  execFileSync("tmux", [
+  session.run([
     "paste-buffer",
     ...tmuxRawPasteFlags(),
     "-d",
@@ -1070,7 +1067,7 @@ function findFooter(grid: string[]): FooterBlock | null {
 function findInlineSkillsPicker(
   grid: string[],
 ): { input: number; topDivider: number; header: number; bottomDivider: number; hint: number } | null {
-  const header = grid.findIndex((line) => line.includes("Skills "));
+  const header = grid.findIndex((line) => /^skills\s/.test(line));
   if (header <= 1 || !isDividerRow(grid[header - 1]!)) return null;
   const input = header - 2;
   if (!isInputRow(grid[input]!)) return null;
@@ -1135,8 +1132,8 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
       "tmux_remain_on_exit=on",
       `minimum_history_lines=${MINIMUM_RESIZE_HISTORY_LINES}`,
       "1. /skills list",
-      `2. tmux resize-window 70x${shrinkRows}`,
-      "3. tmux resize-window 120x34",
+      `2. resize the window to 70x${shrinkRows}`,
+      "3. resize the window to 120x34",
       "4. wait for retained footer-only commit",
       "5. /skills list",
       "",
@@ -1146,7 +1143,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
   let s: TmuxSession | null = null;
   try {
     s = await createResizeSession({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: fixture.workspace,
       env: {
         HOME: fixture.home,
@@ -1171,7 +1168,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
     expect(historyLimit).toBeGreaterThanOrEqual(MINIMUM_RESIZE_HISTORY_LINES);
     await s.waitForComposer(10_000);
 
-    const menuHeading = `Skills ${LARGE_SKILL_COUNT}`;
+    const menuHeading = "skills   < All >";
     await s.sendText("/skills list");
     const beforeShrinkGrid = await waitForSkillsMenuGrid(
       s,
@@ -1336,9 +1333,9 @@ async function runRapidSkillResizeAttempt(
       `inter_resize_delay_ms=${delayMs}`,
       "tmux_size=120x34",
       "1. /skills list",
-      "2. tmux resize-window 70x24",
+      "2. resize the window to 70x24",
       `3. wait ${delayMs} ms`,
-      "4. tmux resize-window 120x34",
+      "4. resize the window to 120x34",
       "5. /skills list",
       "",
     ].join("\n"),
@@ -1347,7 +1344,7 @@ async function runRapidSkillResizeAttempt(
   let s: TmuxSession | null = null;
   try {
     s = await createResizeSession({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: fixture.workspace,
       env: {
         HOME: fixture.home,
@@ -1492,7 +1489,7 @@ async function runRapidSkillResizeAttempt(
 describe.skipIf(SKIP)("tui: resize", () => {
   for (const mode of ["choose-tree", "copy-mode"] as const) {
     test(
-      `tmux ${mode} survives settled resize without auto closing`,
+      `tmux's ${mode} survives settled resize without auto closing`,
       async () => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-resize-${mode}-`)));
         tempDirs.push(root);
@@ -1501,15 +1498,12 @@ describe.skipIf(SKIP)("tui: resize", () => {
         writeFileSync(stderrPath, "");
         // Never change the developer's tmux prefix, bindings, or server state.
         const socketName = `fx-resize-${mode}-${process.pid}-${Date.now()}`;
-        const tmux = (...args: string[]) => execFileSync(
-          "tmux",
-          ["-L", socketName, ...args],
-          { encoding: "utf8", stdio: "pipe" },
-        ).trim();
+        const onServer = (...args: string[]) =>
+          tmux(args, { encoding: "utf8", stdio: "pipe", server: socketName }).trim();
         let client: ReturnType<typeof Bun.spawn> | undefined;
         try {
           // Isolate configuration too: the shared helper expects window index 0.
-          tmux("-f", "/dev/null", "new-session", "-d", "-s", "bootstrap", "sleep 120");
+          onServer("-f", "/dev/null", "new-session", "-d", "-s", "bootstrap", "sleep 120");
           session = await createResizeSession({
             isolated: true,
             socketName,
@@ -1528,11 +1522,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
             },
           });
           const active = session;
-          tmux("kill-session", "-t", "bootstrap");
+          onServer("kill-session", "-t", "bootstrap");
           await active.waitForComposer(10_000);
-          const pane = tmux("display-message", "-p", "-t", active.name, "#{pane_id}");
+          const pane = onServer("display-message", "-p", "-t", active.name, "#{pane_id}");
           const format = (value: string) =>
-            tmux("display-message", "-p", "-t", pane, value);
+            onServer("display-message", "-p", "-t", pane, value);
           const waitForFormat = async (value: string, expected: string) => {
             const deadline = Date.now() + 5_000;
             let actual = "";
@@ -1541,7 +1535,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
               if (actual === expected) return;
               await Bun.sleep(10);
             }
-            throw new Error(`tmux ${value}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+            throw new Error(`tmux format ${value}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
           };
           const waitForSettledResize = (afterLine: number) =>
             waitForCommittedTraceAttempt(
@@ -1551,11 +1545,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
                 attemptLine(attempt, "tmux_clear_history_complete") !== undefined,
               10_000,
             );
-          tmux("set-option", "-g", "prefix", "C-a");
-          tmux("bind-key", "-T", "prefix", "s", "choose-tree", "-Zs");
-          tmux("bind-key", "-T", "prefix", "[", "copy-mode");
-          tmux("set-option", "-g", "status", "off");
-          client = Bun.spawn(["tmux", "-L", socketName, "attach-session", "-t", active.name], {
+          onServer("set-option", "-g", "prefix", "C-a");
+          onServer("bind-key", "-T", "prefix", "s", "choose-tree", "-Zs");
+          onServer("bind-key", "-T", "prefix", "[", "copy-mode");
+          onServer("set-option", "-g", "status", "off");
+          client = Bun.spawn(tmuxArgv(["attach-session", "-t", active.name], socketName), {
             env: { ...process.env, TMUX: undefined, TERM: "xterm-256color" },
             terminal: {
               cols: 120,
@@ -1567,8 +1561,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
           const terminal = client.terminal!;
 
           const beforeSplit = readTraceLines(tracePath).length - 1;
-          tmux("split-window", "-v", "-d", "-t", pane, "sleep 120");
-          tmux("select-pane", "-t", pane);
+          onServer("split-window", "-v", "-d", "-t", pane, "sleep 120");
+          onServer("select-pane", "-t", pane);
           await waitForSettledResize(beforeSplit);
           await active.waitForComposer(10_000);
           expect(format("#{window_zoomed_flag}")).toBe("0");
@@ -1630,7 +1624,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             }
           } finally {
             // afterEach still owns the TmuxSession fixture and temporary files.
-            try { tmux("kill-server"); } catch {}
+            try { onServer("kill-server"); } catch {}
           }
         }
       },
@@ -1688,7 +1682,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
 
       await expect(
         createResizeSession({
-          cmd: `printf reached > ${quoteShellPath(markerPath)}`,
+          cmd: `printf reached > ${shellQuote(markerPath)}`,
           remainOnExit: true,
           minimumHistoryLines: Number.MAX_SAFE_INTEGER,
         }),
@@ -1728,8 +1722,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const gateway = startFakeGateway([fakeGatewayFinalText(response)]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: `sh -c ${quoteShellPath(
-          `printf 'PRE_FX_MARKER_long_resize\\n'; exec ${quoteShellPath(FX_BIN)}`,
+        cmd: `sh -c ${shellQuote(
+          `printf 'PRE_FX_MARKER_long_resize\\n'; exec ${shellQuote(FX_BIN)}`,
         )}`,
         cwd: workspace,
         env: {
@@ -1807,8 +1801,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: `sh -c ${quoteShellPath(
-          `printf '${preFxMarker}\\n'; exec ${quoteShellPath(FX_BIN)}`,
+        cmd: `sh -c ${shellQuote(
+          `printf '${preFxMarker}\\n'; exec ${shellQuote(FX_BIN)}`,
         )}`,
         cwd: workspace,
         env: {
@@ -1920,7 +1914,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         : `RETAIN_OLD_${String(id).padStart(4, "0")} immutable sentinel\n\n`;
       const tail = (id: number) => inertRow(`RETAIN_TAIL_${String(id).padStart(4, "0")}`);
       session = await createResizeSession({
-        cmd: FX_BIN, cwd: workspace, width: 168, height: 75,
+        cmd: shellQuote(FX_BIN), cwd: workspace, width: 168, height: 75,
         isolated: true, remainOnExit: true, minimumHistoryLines: 10_000, stderrPath,
         env: {
           HOME: home, AI_GATEWAY_API_KEY: "synthetic-retention-key",
@@ -2131,13 +2125,13 @@ describe.skipIf(SKIP)("tui: resize", () => {
         let passed = false;
         try {
           session = await createResizeSession({
-            cmd: quoteShellPath(FX_BIN), cwd: workspace, env,
+            cmd: shellQuote(FX_BIN), cwd: workspace, env,
             isolated: true, remainOnExit: true, width: 80, height: 32,
             minimumHistoryLines: 20_000, stderrPath,
           });
           await session.waitForStableComposer(15_000);
           await session.sendText("Produce the old command output and labeled response.");
-          await session.waitForPane((pane) => pane.includes(oldLabels.at(-1)!) && turnSettled(pane), TIMEOUT);
+          await session.waitForReplyAndTurnEnd(oldLabels.at(-1)!, TIMEOUT);
           await session.waitForStableComposer(15_000);
           const seeded = await capture("seeded");
           check("seeded history", () => expectHistory(seeded, false));
@@ -2171,8 +2165,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
               expect(session!.paneStatus().dead).toBe(false);
               expect(pane).toContain(fullFooter);
               const text = readFileSync(eventsPath, "utf8");
-              // A concurrent append may end mid-record; only parse terminated lines.
-              const records = text.split("\n").slice(0, -1).map(line => JSON.parse(line));
+              // A concurrent append may end mid-record; parseCompleteJsonlLines skips it.
+              const records = parseCompleteJsonlLines<any>(text);
               const assistantIndex = records.findIndex(record =>
                 record.kind === "item" && record.type === "assistant" && record.data?.text === laterResponse
               );
@@ -2238,7 +2232,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             expect(responses).toEqual([oldResponse, laterResponse]);
           });
           check("recording replay", () => {
-            const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--json"], {
+            const replay = bunSpawnFxSync(["replay", tapePath, "--json"], {
               cwd: workspace, env: { ...env, FX_RECORD: undefined, FX_TRACE_LOG: undefined },
             });
             writeFileSync(join(root, "replay.json"), replay.stdout);
@@ -2343,7 +2337,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       gateways.push(gateway);
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -2428,7 +2422,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           "1. submit seed prompt",
           "2. submit effectful command prompt",
           "3. capture full scrollback",
-          "4. tmux resize-window 88x24",
+          "4. resize the window to 88x24",
           "5. capture full scrollback",
           "6. press Escape",
           "7. capture full scrollback",
@@ -2442,7 +2436,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       const active = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -2543,7 +2537,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         help: countOccurrences(scrollback, "Run /help for commands"),
         recording: countOccurrences(
           scrollback,
-          "! recording: visual terminal capture:",
+          "⚠ recording: visual terminal capture:",
         ),
         seed: countOccurrences(scrollback, seedMarker),
       });
@@ -2563,7 +2557,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       const replay = JSON.parse(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], { encoding: "utf8" }),
+        execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }),
       ) as { resize_count: number };
       expect(replay.resize_count).toBe(1);
       expect(active.paneStatus()).toEqual({ dead: false, status: null });
@@ -2723,7 +2717,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -2820,9 +2814,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(active.paneStatus()).toEqual({ dead: true, status: 0 });
       expectEmptyStderr(stderrPath);
 
-      const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--json"], {
+      const replay = bunSpawnFxSync(["replay", tapePath, "--json"], {
         cwd: workspace,
-        env: { ...process.env, HOME: home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
+        env: fxChildEnv({ HOME: home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0" }),
       });
       expect(replay.exitCode).toBe(0);
       expect(replay.stderr.toString()).toBe("");
@@ -2929,7 +2923,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       if (KEEP_LARGE_SKILL_ARTIFACTS) {
         console.log(`fx resize artifacts:\n${roots.join("\n")}`);
         console.log(
-          `Cleanup: rm -rf ${roots.map(quoteShellPath).join(" ")}`,
+          `Cleanup: rm -rf ${roots.map(shellQuote).join(" ")}`,
         );
       }
     },
@@ -3000,7 +2994,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3130,7 +3124,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3172,8 +3166,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("/help", 10_000);
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
-      expect(shrinkStage).toContain("Commands 40 · type to filter");
-      expect(shrinkStage).toContain("1–4");
+      expect(shrinkStage).toMatch(/^commands\s*$/m);
+      expect(shrinkStage).toContain("↓ 41 more");
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
       await session.resizeWindow(120, 34, 250);
@@ -3185,7 +3179,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         10_000,
       );
       semanticMarkerRows(growStage, [beforeMarker]);
-      expect(growStage).toContain("1–6");
+      expect(growStage).toContain("↓ 39 more");
       writeFileSync(join(root, "scrollback-after-grow.txt"), growStage);
 
       await session.sendKeys("C-u");
@@ -3262,7 +3256,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       tempDirs.push(root);
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3316,6 +3310,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     width: number;
     height: number;
     surfaceMarker: string;
+    edit?: string;
     editedInput: string;
     fakeModels?: boolean;
     openSurface(active: TmuxSession): Promise<void>;
@@ -3395,7 +3390,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       width: 120,
       height: 36,
       surfaceMarker: "AGENTS.md",
-      editedInput: "@AGx",
+      edit: " x",
+      editedInput: "@AG x",
       async openSurface(active) {
         await active.sendLiteral("@AG");
         await active.waitForText("AGENTS.md", TIMEOUT);
@@ -3442,7 +3438,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         const releasedGrid = await waitForSettledFooter(session);
         const releasedFooter = findFooter(releasedGrid)!;
 
-        await session.sendLiteral("x");
+        await session.sendLiteral(surfaceCase.edit ?? "x");
         await session.waitForPane(
           (pane) =>
             pane.split("\n").some((line) =>
@@ -3548,7 +3544,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3762,7 +3758,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const tapePath = join(root.root, "active-file-approval.fxtape");
       writeFileSync(stderrPath, "");
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: {
           HOME: root.home,
@@ -3903,7 +3899,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const stderrPath = join(root.root, "resize-gated-stderr.txt");
       writeFileSync(stderrPath, "");
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: {
           HOME: root.home,
@@ -3934,7 +3930,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(pane).toContain("❯ ! 1  Apply once · resize to review");
       expect(existsSync(target)).toBe(false);
 
-      execFileSync("tmux", [
+      session.run([
         "resize-window",
         "-t",
         session.name,
@@ -3989,7 +3985,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const tracePath = join(root.root, "resize-after-approval-trace.log");
       writeFileSync(stderrPath, "");
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: {
           HOME: root.home,
@@ -4149,11 +4145,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 40", 5_000);
+      await session.waitForText("Commands 44", 5_000);
       await session.resizeWindow(76, 24, 400);
 
       const grid = await session.capturePaneGrid();
-      expect(grid.join("\n")).toContain("Commands 40");
+      expect(grid.join("\n")).toContain("Commands 44");
       expect(findInlineHelpPicker(grid)).not.toBeNull();
 
       await session.sendKeys("Escape");
@@ -4171,15 +4167,15 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 40", 5_000);
+      await session.waitForText("Commands 44", 5_000);
 
       const captureScrollback = () =>
-        execSync(`tmux capture-pane -t ${session!.name} -p -S -`, {
+        session!.run(["capture-pane", "-t", session!.name, "-p", "-S", "-"], {
           encoding: "utf8",
           stdio: "pipe",
         });
       const expectHelpCatalog = (grid: string[]) => {
-        expect(grid.join("\n")).toContain("Commands 40");
+        expect(grid.join("\n")).toContain("Commands 44");
         expect(findInlineHelpPicker(grid)).not.toBeNull();
       };
 
@@ -4197,7 +4193,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const restored = captureScrollback();
       expect(restored.match(/𝒇x v\d+\.\d+\.\d+\b/g)).toHaveLength(1);
       expect(restored.match(/Run \/help for commands/g)).toHaveLength(1);
-      expect(restored).not.toContain("Commands 40");
+      expect(restored).not.toContain("Commands 44");
       expect(findFooter(await session.capturePaneGrid())).not.toBeNull();
     },
     TIMEOUT,
@@ -4219,7 +4215,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const firstMarker = "RESIZE_PREPAINT_TURN_A_COMPLETE";
       const secondMarker = "RESIZE_PREPAINT_TURN_B_COMPLETE";
       const launchCommand =
-        `printf ${quoteShellPath(`${preFxMarker}\n`)}; exec ${quoteShellPath(FX_BIN)}`;
+        `printf ${shellQuote(`${preFxMarker}\n`)}; exec ${shellQuote(FX_BIN)}`;
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       tempDirs.push(root);
@@ -4234,7 +4230,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       gateways.push(gateway);
 
       session = await createResizeSession({
-        cmd: `/bin/sh -c ${quoteShellPath(launchCommand)}`,
+        cmd: `/bin/sh -c ${shellQuote(launchCommand)}`,
         cwd: workspace,
         width: 80,
         height: 24,
@@ -4258,17 +4254,17 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.sendText(
         "first medium width turn with enough words to wrap the user card before resize",
       );
-      await session.waitForText(firstMarker, TIMEOUT);
+      await session.waitForReplyAndTurnEnd(firstMarker, TIMEOUT);
       await session.sendText(
         "second medium width turn with enough words to wrap the user card before resize",
       );
-      await session.waitForText(secondMarker, TIMEOUT);
+      await session.waitForReplyAndTurnEnd(secondMarker, TIMEOUT);
+      await session.waitForStableComposer(10_000);
       await waitForGatewayRequestCount(gateway, 2);
 
       const beforeResizeLine = readTraceLines(tracePath).length - 1;
       const beforeResizeFrame = readTapeFrames(tapePath).length;
-      const paneTty = execFileSync(
-        "tmux",
+      const paneTty = session.run(
         ["display-message", "-p", "-t", session.name, "#{pane_tty}"],
         { encoding: "utf8", stdio: "pipe" },
       ).trim();
@@ -4276,7 +4272,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       // can then answer the resize probe while reconciliation is still blocked.
       writeFileSync(paneTty, "\x1b[3A");
       await session.resizeWindow(120, 40, 0);
-      execFileSync("tmux", ["send-keys", "-t", session.name, "-l", "x"], {
+      session.run(["send-keys", "-t", session.name, "-l", "x"], {
         stdio: "pipe",
       });
 
@@ -4340,7 +4336,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(resizeFrameIndex).toBeGreaterThanOrEqual(0);
       expect(inputFrameIndex).toBeGreaterThanOrEqual(0);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", replayDir], {
+      execFxSync(["replay", tapePath, "--frames-dir", replayDir], {
         cwd: workspace,
         stdio: "pipe",
       });
@@ -4420,11 +4416,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.sendHexBytes(["1b", "5b", "32", "30", "30", "7e"]);
       const payload = "x".repeat(5_000_000);
       const buffer = `${session.name}-large-paste`;
-      execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+      session.run(["load-buffer", "-b", buffer, "-"], {
         input: payload,
         stdio: ["pipe", "pipe", "pipe"],
       });
-      execFileSync("tmux", [
+      session.run([
         "paste-buffer",
         ...tmuxRawPasteFlags(),
         "-d",
@@ -4500,11 +4496,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(Buffer.byteLength(rawPayload)).toBe(targetBytes);
 
       const buffer = `${session.name}-cpr-paste`;
-      execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+      session.run(["load-buffer", "-b", buffer, "-"], {
         input: rawPayload,
         stdio: ["pipe", "pipe", "pipe"],
       });
-      execFileSync("tmux", [
+      session.run([
         "paste-buffer",
         ...tmuxRawPasteFlags(),
         "-d",
@@ -4584,7 +4580,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           "  [ \"$attempt\" -ge 2000 ] && exit 124",
           "  sleep 0.005",
           "done",
-          "exec tmux send-keys -t \"$target\" -H \"$@\"",
+          `exec ${tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], session.server)}`,
         ].join("\n"),
         "inject-paste-start",
         "cursor_measure_requested protocol=private",
@@ -4704,52 +4700,88 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
-    "settled resize clears pre-fx scrollback in both startup modes",
+    "launch keeps the shell's rows on screen and out of scrollback, even with an old startup_scrollback setting",
     async () => {
-      for (const startupScrollback of [true, false]) {
-        const root = mkdtempSync(join(tmpdir(), "fx-resize-history-reset-"));
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const marker = `PRE_FX_MARKER_${startupScrollback ? "ON" : "OFF"}_6179`;
-        mkdirSync(join(home, ".fx"), { recursive: true });
-        mkdirSync(workspace, { recursive: true });
-        writeFileSync(
-          join(home, ".fx", "settings.json"),
-          JSON.stringify({ startup_scrollback: startupScrollback }),
-        );
-        tempDirs.push(root);
-        session = await createResizeSession({
-          cmd: `sh -c ${quoteShellPath(`printf '${marker}\\n'; exec ${quoteShellPath(FX_BIN)}`)}`,
-          cwd: workspace,
-          env: { HOME: home },
-          width: 120,
-          height: 40,
-        });
-        await session.waitForComposer(10_000);
-        expect(await session.captureFullScrollback()).toContain(marker);
+      const root = mkdtempSync(join(tmpdir(), "fx-launch-keeps-shell-rows-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const shellRows = ["SHELL_ROW_ONE_4410", "SHELL_ROW_TWO_4410", "SHELL_ROW_THREE_4410"];
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ startup_scrollback: true }));
+      writeFileSync(stderrPath, "");
+      tempDirs.push(root);
+      session = await createResizeSession({
+        cmd: `sh -c ${shellQuote(`printf '${shellRows.join("\\n")}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
+        cwd: workspace,
+        env: { HOME: home },
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await session.waitForComposer(10_000);
+      await session.waitForText("Run /help for commands", 10_000);
 
-        await session.sendText("/help");
-        await session.waitForText("Commands 40", 5_000);
-        await session.resizeWindow(84, 28, 500);
+      const grid = await session.capturePaneGrid();
+      expect(grid.slice(0, shellRows.length), grid.join("\n")).toEqual(shellRows);
+      const headerRow = grid.findIndex((row) => row.includes("Run /help for commands"));
+      expect(headerRow, grid.join("\n")).toBeGreaterThanOrEqual(shellRows.length);
 
-        const catalog = await session.capturePaneGrid();
-        expect(catalog.join("\n")).not.toContain(marker);
-        expect(findInlineHelpPicker(catalog)).not.toBeNull();
-
-        await session.sendKeys("Escape");
-        await session.waitForPane(
-          (pane) => hasEmptyComposer(pane) && !pane.includes("enter open"),
-          5_000,
-        );
-        const scrollback = await session.captureFullScrollback();
-        expect(scrollback).not.toContain(marker);
-        expect(scrollback).not.toContain("Commands 40");
-        const finalGrid = await session.capturePaneGrid();
-        expect(findFooter(finalGrid), finalGrid.join("\n")).not.toBeNull();
-
-        await session.kill();
-        session = null;
+      // Nothing moved into tmux's history, so the full capture begins with the
+      // shell's first row, the same as the screen.
+      const scrollback = (await session.captureFullScrollback()).split("\n");
+      expect(scrollback[0], scrollback.join("\n")).toBe(shellRows[0]);
+      for (const row of shellRows) {
+        expect(scrollback.filter((line) => line === row)).toHaveLength(1);
       }
+      expectEmptyStderr(stderrPath);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "settled resize clears pre-fx scrollback",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-resize-history-reset-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const marker = "PRE_FX_MARKER_6179";
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
+      tempDirs.push(root);
+      session = await createResizeSession({
+        cmd: `sh -c ${shellQuote(`printf '${marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
+        cwd: workspace,
+        env: { HOME: home },
+        width: 120,
+        height: 40,
+      });
+      await session.waitForComposer(10_000);
+      expect(await session.captureFullScrollback()).toContain(marker);
+
+      await session.sendText("/help");
+      await session.waitForText("Commands 44", 5_000);
+      await session.resizeWindow(84, 28, 500);
+
+      const catalog = await session.capturePaneGrid();
+      expect(catalog.join("\n")).not.toContain(marker);
+      expect(findInlineHelpPicker(catalog)).not.toBeNull();
+
+      await session.sendKeys("Escape");
+      await session.waitForPane(
+        (pane) => hasEmptyComposer(pane) && !pane.includes("enter open"),
+        5_000,
+      );
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain(marker);
+      expect(scrollback).not.toContain("Commands 44");
+      const finalGrid = await session.capturePaneGrid();
+      expect(findFooter(finalGrid), finalGrid.join("\n")).not.toBeNull();
+
+      await session.kill();
+      session = null;
     },
     TIMEOUT,
   );
@@ -4779,7 +4811,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -4917,6 +4949,97 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a right-aligned table cell cut at a run of spaces stays flush right after a resize",
+    async () => {
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "| Name | Value |\n" +
+            "|:-----|------:|\n" +
+            "| one | aaaa  bbbb cccc dddd |\n" +
+            "| two | short |\n\n" +
+            "TABLE_RIGHT_TAIL\n",
+        ),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          AI_GATEWAY_API_KEY: "fake-table-right-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 80,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the right-aligned table.");
+      await session.waitForText("TABLE_RIGHT_TAIL", TIMEOUT);
+
+      // At 18 columns the Value column holds 5 cells, and the cut of "aaaa
+      // bbbb ..." falls in its run of 2 spaces. The kept line ends at "aaaa",
+      // so it sits flush right like the cell's other lines.
+      await session.resizeWindow(18, 40);
+      await session.waitForPane(
+        (pane) => pane.split("\n").some((row) => row.startsWith("  │ one")) && pane.includes("dddd"),
+        TIMEOUT,
+      );
+      const rows = (await session.capturePaneGrid()).map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith("  │ one"));
+      expect(rows.slice(first, first + 4)).toEqual([
+        "  │ one  │  aaaa │",
+        "  │      │  bbbb │",
+        "  │      │  cccc │",
+        "  │      │  dddd │",
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a reply row that wraps where a code span or a link ends in a run of spaces starts at its next word",
+    async () => {
+      // At 40 columns a reply row holds 38: the span ends with "zetaxxx",
+      // and its last space, inside it, does not fit. The span's end sits
+      // between that space and the next.
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "`alpha beta gamma delta epsilon zetaxxx ` omega\n\n" +
+            "[alpha beta gamma delta epsilon zetaxxx ](https://example.com) linknext\n\n" +
+            "SPAN_SPACE_TAIL\n",
+        ),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          AI_GATEWAY_API_KEY: "fake-span-space-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 40,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the spans.");
+      await session.waitForText("SPAN_SPACE_TAIL", TIMEOUT);
+      const rows = (await session.capturePaneGrid()).map((row) => row.trimEnd());
+      const span = rows.indexOf("  alpha beta gamma delta epsilon zetaxxx");
+      expect(span).toBeGreaterThanOrEqual(0);
+      expect(rows[span + 1]).toBe("  omega");
+      const link = rows.indexOf("  alpha beta gamma delta epsilon zetaxxx", span + 1);
+      expect(link).toBeGreaterThan(span);
+      expect(rows[link + 1]).toBe("  linknext");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a custom theme flip recolors inline code and links in prose, table cells, and a hidden agent",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-custom-theme-flip-"));
@@ -4954,7 +5077,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,

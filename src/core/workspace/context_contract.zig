@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
@@ -75,6 +76,9 @@ pub const OmissionReason = enum {
     symlink,
     selection_cap,
     host_unreadable,
+    /// The caller's instruction filter left the file out. Last, so the backing
+    /// integers of the earlier reasons stay as they are.
+    hook_denied,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -87,6 +91,7 @@ pub const OmissionReason = enum {
             .symlink => "symlinked rule file",
             .selection_cap => "selection cap",
             .host_unreadable => "host cannot read instruction files",
+            .hook_denied => "a hook left it out",
         };
     }
 };
@@ -221,6 +226,21 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
+/// Why fx is about to load an instruction file, as hooks name it.
+pub const InstructionLoadReason = enum {
+    /// The profile, project, or launch-ancestor file, loaded when the context gathers.
+    session_start,
+    /// A folder file that a tool call's target or an attachment reaches.
+    nested_traversal,
+};
+
+/// Asks whether an instruction file may load. fx leaves the file out, and records a
+/// `hook_denied` omission, when `allow` returns false. `stamp` is the file's `sourceStamp`.
+pub const InstructionFilter = struct {
+    context: *anyopaque,
+    allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
+};
+
 /// The context of a session's instructions. It names no file a turn attaches,
 /// since those would change the instructions the provider cached: a turn's
 /// attachments reach the model as a note, through `LaterContextInput`
@@ -231,6 +251,8 @@ pub const InitialContextInput = struct {
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
 };
 
 pub const LaterContextInput = struct {
@@ -249,6 +271,8 @@ pub const LaterContextInput = struct {
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
 };
 
 /// Owns provider-produced context bytes and delivery-state additions. The
@@ -360,16 +384,30 @@ pub const HostWorkspaceContext = struct {
     home: []const u8,
 };
 
+/// How this turn's requests run, beside the model that the turn context already
+/// names. Names and switches only: a provider's name, never its binding,
+/// endpoint, or credential.
+pub const TurnSelectionNames = struct {
+    provider: []const u8,
+    effort: []const u8,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+};
+
 pub const TransientContextInput = struct {
     workspace_root: []const u8,
     host_workspace: ?HostWorkspaceContext = null,
     access_scope: ?workspace_access.AccessScope = null,
     interactive: bool,
     permission_mode: types.PermissionMode,
+    model: []const u8 = "",
     /// The agent's subagents as one runtime note, written by its subagent
     /// host (`Runtime.teamNote` in src/core/subagent/tool_host.zig); null
     /// when it has none.
     subagents: ?[]const u8 = null,
+    /// Provider, effort, and speed for the turn context's `model:` line. Null
+    /// when the host does not track them, and then only the model is written.
+    turn_selection: ?TurnSelectionNames = null,
 };
 
 pub const Provider = struct {
@@ -650,31 +688,31 @@ pub fn inventory() []const EntrypointInventory {
 }
 
 pub fn writeMinimumContractSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("required_fragments:\n");
     for (requiredFragments()) |fragment| {
-        try writer.print("- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
+        try fmt_rt.print(writer, "- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
     }
 }
 
 pub fn writeEntrypointInventorySnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("entrypoints:\n");
     for (inventory()) |item| {
-        try writer.print("- entrypoint: {s}\n", .{item.entrypoint.label()});
-        try writer.print("  assembly_path: {s}\n", .{item.assembly_path});
-        try writer.print("  static_context: {s}\n", .{item.static_context});
-        try writer.print("  transient_context: {s}\n", .{item.transient_context});
-        try writer.print("  tools: {s}\n", .{item.tools});
-        try writer.print("  permission: {s}\n", .{item.permission});
-        try writer.print("  session: {s}\n", .{item.session});
-        try writer.print("  drift_status: {s}\n", .{item.drift_status.label()});
-        try writer.print("  drift: {s}\n", .{item.drift});
+        try fmt_rt.print(writer, "- entrypoint: {s}\n", .{item.entrypoint.label()});
+        try fmt_rt.print(writer, "  assembly_path: {s}\n", .{item.assembly_path});
+        try fmt_rt.print(writer, "  static_context: {s}\n", .{item.static_context});
+        try fmt_rt.print(writer, "  transient_context: {s}\n", .{item.transient_context});
+        try fmt_rt.print(writer, "  tools: {s}\n", .{item.tools});
+        try fmt_rt.print(writer, "  permission: {s}\n", .{item.permission});
+        try fmt_rt.print(writer, "  session: {s}\n", .{item.session});
+        try fmt_rt.print(writer, "  drift_status: {s}\n", .{item.drift_status.label()});
+        try fmt_rt.print(writer, "  drift: {s}\n", .{item.drift});
     }
 }
 
 pub fn writeEntrypointLayoutSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll(
         \\model_visible_layout:
         \\- entrypoint: interactive

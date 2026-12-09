@@ -2,27 +2,40 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const credentials = @import("../auth/credentials.zig");
+const submission_state = @import("../session/submission_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const login_flow = @import("../auth/login_flow.zig");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
+const cli_flags = @import("../cli/cli_flags.zig");
 const chatgpt_oauth = @import("../auth/chatgpt_oauth.zig");
+const gemini_api_key = @import("../auth/gemini_api_key.zig");
+const google_oauth = @import("../auth/google_oauth.zig");
 const grok_oauth = @import("../auth/grok_oauth.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
+const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
 const token_pass = @import("../gateway/token_pass.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const types = @import("../shared/types.zig");
+const wait = @import("../wait/wait.zig");
 
 fn oauthAuthEnabled(comptime App: type) bool {
     return runtime_profile.allows(App, .native_auth) or
@@ -77,35 +90,354 @@ fn hostManagesAuth(app: anytype) bool {
     return false;
 }
 
+/// What the model list request at a team pick says.
 const TeamCatalogValidation = union(enum) {
-    rejected,
-    /// fx could not connect to load the team's catalog.
-    catalog_unreachable,
+    /// AI Gateway will not serve the team, for a lasting reason
+    /// (`team_readiness.State.refused`).
+    rejected: team_readiness.State,
     accepted: struct {
         model: ?[]u8 = null,
         has_token_pass_marks: bool = false,
+        /// AI Gateway did not answer: fx switches and warns. The HTTP
+        /// status, or 0 when there was no connection
+        /// (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
+        unanswered_status: ?u16 = null,
     },
 
     fn deinit(self: *TeamCatalogValidation, alloc: std.mem.Allocator) void {
         switch (self.*) {
             .accepted => |accepted| if (accepted.model) |owned| alloc.free(owned),
-            .rejected, .catalog_unreachable => {},
+            .rejected => {},
         }
         self.* = undefined;
     }
 };
 
-pub const PendingPromptCredentialReadiness = enum {
-    pending,
+/// Why the person cannot use `team`, and what to do next.
+/// The caller owns the returned text.
+fn teamRefusalText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allocator.Error![]u8 {
+    // The team's name and slug come from Vercel.
+    const prefix = "{f} ({f}) cannot use AI Gateway: ";
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    return switch (team.state) {
+        .refused => |refused| switch (refused.reason) {
+            .no_access => alloc.print(prefix ++ "this login has no access to the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
+            .login_not_accepted_here => alloc.print(prefix ++ "AI Gateway did not accept this login for the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
+            .no_models => alloc.print(prefix ++ "AI Gateway lists no models for the team. Choose another team.", .{ name, slug }),
+            .refused => alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). Choose another team.", .{ name, slug, refused.http_status }),
+        },
+        .usable, .unchecked, .busy, .needs_team_sign_in => alloc.print(prefix ++ "AI Gateway did not accept the team.", .{ name, slug }),
+    };
+}
+
+/// Why a provider switch stopped at the target's model list, and what to do
+/// next. `post_oauth` says a subscription sign-in just finished. The caller
+/// owns the returned text.
+fn providerCatalogFailureText(
+    alloc: std.mem.Allocator,
+    target: model_provider.ProviderId,
+    post_oauth: bool,
+    failure: model_catalog.Failure,
+    source: ?credentials.Source,
+) std.mem.Allocator.Error![]u8 {
+    const reason = try catalog_failure_text.reason(alloc, target, failure, .{ .surface = .tui, .source = source });
+    defer alloc.free(reason);
+    const lead = if (post_oauth and failure.category != .cancellation) "Subscription sign-in completed, but " else "";
+    return alloc.print("{s}{s} The current provider is unchanged.", .{ lead, reason });
+}
+
+test "a provider switch that stops at the model list says why, with the HTTP status" {
+    const alloc = std.testing.allocator;
+    const Case = struct { target: model_provider.ProviderId, post_oauth: bool, failure: model_catalog.Failure, source: ?credentials.Source = null, want: []const u8 };
+    const cases = [_]Case{
+        .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .gateway_unavailable, .http_status = @fromBackingInt(@intCast(503)) }, .want = "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) }, .want = "Grok subscription is busy (HTTP 429), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(401)) }, .want = "Vercel AI Gateway did not accept the sign-in for its model list (HTTP 401). Sign in again with /login, then switch again. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = true, .failure = .{ .category = .malformed_response, .http_status = @fromBackingInt(@intCast(200)) }, .want = "Subscription sign-in completed, but Codex subscription sent a model list fx could not read (HTTP 200). Try again in a moment. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .http_status, .http_status = @fromBackingInt(@intCast(404)) }, .want = "Vercel AI Gateway refused the model list request (HTTP 404). The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .gateway_unavailable }, .want = "Vercel AI Gateway did not answer, so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        // These two keep the texts fx already shows.
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .transport }, .want = "fx couldn't connect to AI Gateway to load the target provider catalog. Check your network connection or firewall. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .cancellation }, .want = "Provider switching was cancelled. The current provider is unchanged." },
+        .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .resource_exhausted }, .want = "fx ran out of memory while it loaded the Grok subscription model list. The current provider is unchanged." },
+        .{ .target = .google, .post_oauth = false, .failure = .{ .category = .runtime }, .want = "fx could not load the Google model list because of an internal error. The current provider is unchanged." },
+        // An API key is not fixed by /login, and a 403 is not fixed by a new sign-in.
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(401)) }, .source = .ai_gateway_api_key, .want = "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(403)) }, .source = .fx_login, .want = "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = true, .failure = .{ .category = .cancellation }, .want = "Provider switching was cancelled. The current provider is unchanged." },
+    };
+    for (cases) |case| {
+        const body = try providerCatalogFailureText(alloc, case.target, case.post_oauth, case.failure, case.source);
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(case.want, body);
+    }
+}
+
+/// The notice for a team picked from the list: kept when the login already
+/// uses it, else changed to. The caller owns the returned text.
+fn teamChoiceText(alloc: std.mem.Allocator, team: login_flow.Team, in_use: bool) std.mem.Allocator.Error![]u8 {
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (in_use) return alloc.print("Using Vercel team {f} ({f}).", .{ name, slug });
+    return alloc.print("Changed Vercel team to {f} ({f}).", .{ name, slug });
+}
+
+/// What the person does while a team sign-in waits for the browser.
+/// The caller owns the returned text.
+fn teamSignInStartText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allocator.Error![]u8 {
+    const saml = switch (team.state) {
+        .needs_team_sign_in => |needs| needs.saml,
+        .usable, .unchecked, .refused, .busy => false,
+    };
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (saml) {
+        return alloc.print("{f} ({f}) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
+    }
+    return alloc.print("{f} ({f}) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
+}
+
+/// Why a finished team sign-in kept the old login. `with_new_login` is the
+/// team as the new login sees it, or null when its list does not have the
+/// team. The caller owns the returned text.
+fn teamSignInKeptText(
+    alloc: std.mem.Allocator,
+    target: login_flow.Team,
+    with_new_login: ?login_flow.Team,
+) std.mem.Allocator.Error![]u8 {
+    const team = with_new_login orelse return alloc.print(
+        "The sign-in finished, but that Vercel account has no team {f} ({f}). Sign in with the account that belongs to the team. The current team is unchanged.",
+        .{ text_utils.terminalSafe(target.name), text_utils.terminalSafe(target.slug) },
+    );
+    switch (team.state) {
+        .needs_team_sign_in => |needs| return alloc.print(
+            "The sign-in finished, but Vercel still limits {f} ({f}) for this login. Ask a team owner to check your {s}access. The current team is unchanged.",
+            .{ text_utils.terminalSafe(team.name), text_utils.terminalSafe(team.slug), if (needs.saml) "SAML " else "" },
+        ),
+        .refused => {
+            const refusal = try teamRefusalText(alloc, team);
+            defer alloc.free(refusal);
+            return alloc.print("{s} The current team is unchanged.", .{refusal});
+        },
+        .usable, .unchecked, .busy => return alloc.print("The sign-in finished, but fx kept the current team.", .{}),
+    }
+}
+
+/// The teams the old login could use and the new one cannot, or null when
+/// there are none (`team_readiness.lostWithNewLogin`). The caller owns the
+/// returned text.
+fn teamsLostText(
+    alloc: std.mem.Allocator,
+    old_teams: []const login_flow.Team,
+    new_teams: []const login_flow.Team,
+) std.mem.Allocator.Error!?[]u8 {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    var lost: usize = 0;
+    for (old_teams) |old| {
+        const now = teamWithId(new_teams, old.id);
+        if (!team_readiness.lostWithNewLogin(old.state, if (now) |team| team.state else null)) continue;
+        const mark = if (now) |team| team_readiness.rowMark(team.state) else "not in the team list";
+        // The team's name and slug come from Vercel.
+        text.writer.print("{s}{f} ({f}): {s}", .{ if (lost == 0) "" else "; ", text_utils.terminalSafe(old.name), text_utils.terminalSafe(old.slug), mark }) catch return error.OutOfMemory;
+        lost += 1;
+    }
+    if (lost == 0) return null;
+    return try alloc.print("With the new login, fx cannot use {s} as before: {s}.", .{ if (lost == 1) "this team" else "these teams", text.written() });
+}
+
+fn teamWithId(teams: []const login_flow.Team, id: []const u8) ?login_flow.Team {
+    for (teams) |team| {
+        if (std.mem.eql(u8, team.id, id)) return team;
+    }
+    return null;
+}
+
+const login_refused_everywhere_text = "AI Gateway did not accept this fx login for any team (HTTP 401). Run /login to sign in again.";
+
+/// The notice for a team list where no team can serve and no sign-in can
+/// help, with one line for each team, or null when a team can serve or
+/// needs a sign-in. The caller owns the returned text.
+fn noUsableTeamText(alloc: std.mem.Allocator, teams: []const login_flow.Team) std.mem.Allocator.Error!?[]u8 {
+    // Every asked team refused the login itself: a new sign-in is the fix,
+    // also for the teams that need their own sign-in.
+    if (team_readiness.loginRefusedEverywhere(teams)) return try alloc.dupe(u8, login_refused_everywhere_text);
+    if (teams.len == 0) return null;
+    for (teams) |team| switch (team.state) {
+        .refused => {},
+        .usable, .unchecked, .busy, .needs_team_sign_in => return null,
+    };
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    text.writer.writeAll("None of your Vercel teams can use AI Gateway with this login.") catch return error.OutOfMemory;
+    for (teams) |team| {
+        const refused = team.state.refused;
+        text.writer.print("\n{f}: {s}", .{ text_utils.terminalSafe(team.name), team_readiness.rowMark(team.state) }) catch return error.OutOfMemory;
+        switch (refused.reason) {
+            .no_access, .refused => text.writer.print(" (HTTP {d})", .{refused.http_status}) catch return error.OutOfMemory,
+            // The mark already names the status, or there is none to name.
+            .login_not_accepted_here, .no_models => {},
+        }
+    }
+    return try text.toOwnedSlice();
+}
+
+fn testTeam(id: []const u8, slug: []const u8, name: []const u8, state: team_readiness.State) login_flow.Team {
+    return .{ .id = @constCast(id), .slug = @constCast(slug), .name = @constCast(name), .state = state };
+}
+
+const test_sso: team_readiness.State = .{ .needs_team_sign_in = .{ .saml = true } };
+
+test "a team sign-in says what to do in the browser, and that the current team stays until then" {
+    const alloc = std.testing.allocator;
+    const saml = try teamSignInStartText(alloc, testTeam("team_p", "internal-playground", "Internal Playground", test_sso));
+    defer alloc.free(saml);
+    try std.testing.expectEqualStrings("Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", saml);
+    const other = try teamSignInStartText(alloc, testTeam("team_m", "mfa", "MFA", .{ .needs_team_sign_in = .{ .saml = false } }));
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("MFA (mfa) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", other);
+}
+
+test "team notices draw escapes in a team's name and slug as text" {
+    const alloc = std.testing.allocator;
+    // Vercel sends both; each has ESC, BEL, a C1 CSI, or a BiDi override.
+    const name = "Labs\x1b]0;t\x07\u{009b}31m";
+    const slug = "labs\u{202e}x";
+    const shown_name = "Labs\\x1b]0;t\\x07\\u{009b}31m";
+    const shown_slug = "labs\\u{202e}x";
+    const refusals = [_]team_readiness.State{
+        .{ .refused = .{ .reason = .no_access, .http_status = 403 } },
+        .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
+        .{ .refused = .{ .reason = .no_models, .http_status = 0 } },
+        .{ .refused = .{ .reason = .refused, .http_status = 500 } },
+        .usable,
+    };
+    var texts: std.ArrayList([]u8) = .empty;
+    defer {
+        for (texts.items) |text| alloc.free(text);
+        texts.deinit(alloc);
+    }
+    for (refusals) |state| try texts.append(alloc, try teamRefusalText(alloc, testTeam("team_l", slug, name, state)));
+    try texts.append(alloc, try teamSignInStartText(alloc, testTeam("team_l", slug, name, test_sso)));
+    try texts.append(alloc, try teamSignInStartText(alloc, testTeam("team_l", slug, name, .{ .needs_team_sign_in = .{ .saml = false } })));
+    const target = testTeam("team_l", slug, name, test_sso);
+    try texts.append(alloc, try teamSignInKeptText(alloc, target, null));
+    try texts.append(alloc, try teamSignInKeptText(alloc, target, target));
+    try texts.append(alloc, try teamChoiceText(alloc, target, true));
+    try texts.append(alloc, try teamChoiceText(alloc, target, false));
+    // A team the old login could use and the new one cannot find.
+    try texts.append(alloc, (try teamsLostText(alloc, &.{testTeam("team_l", slug, name, .usable)}, &.{})).?);
+    for (texts.items) |text| {
+        try std.testing.expect(std.mem.find(u8, text, shown_name ++ " (" ++ shown_slug ++ ")") != null);
+        try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, text, "\u{009b}") == null);
+        try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+    }
+    // The list of teams that cannot use AI Gateway names each by its name.
+    const none = (try noUsableTeamText(alloc, &.{testTeam("team_l", slug, name, refusals[0])})).?;
+    defer alloc.free(none);
+    try std.testing.expect(std.mem.find(u8, none, "\n" ++ shown_name ++ ": no access (HTTP 403)") != null);
+    try std.testing.expect(std.mem.findScalar(u8, none, 0x1b) == null);
+}
+
+test "a team sign-in that kept the old login says why, and that the team is unchanged" {
+    const alloc = std.testing.allocator;
+    const target = testTeam("team_p", "internal-playground", "Internal Playground", test_sso);
+    const cases = [_]struct { now: ?login_flow.Team, want: []const u8 }{
+        .{ .now = target, .want = "The sign-in finished, but Vercel still limits Internal Playground (internal-playground) for this login. Ask a team owner to check your SAML access. The current team is unchanged." },
+        .{ .now = testTeam("team_p", "internal-playground", "Internal Playground", .{ .refused = .{ .reason = .no_access, .http_status = 403 } }), .want = "Internal Playground (internal-playground) cannot use AI Gateway: this login has no access to the team (HTTP 403). Choose another team, or ask a team owner for access. The current team is unchanged." },
+        .{ .now = null, .want = "The sign-in finished, but that Vercel account has no team Internal Playground (internal-playground). Sign in with the account that belongs to the team. The current team is unchanged." },
+    };
+    for (cases) |case| {
+        const body = try teamSignInKeptText(alloc, target, case.now);
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(case.want, body);
+    }
+}
+
+test "a team sign-in names each team the old login could use and the new one cannot" {
+    const alloc = std.testing.allocator;
+    const old = [_]login_flow.Team{
+        testTeam("team_labs", "vercel-labs", "Vercel Labs", .usable),
+        testTeam("team_fe", "field-team", "Field Team", .usable),
+        testTeam("team_me", "personal-team", "Personal Team", .usable),
+        testTeam("team_p", "internal-playground", "Internal Playground", test_sso),
+    };
+    // Dec 3: Vercel Labs became limited and Field Eng left the list.
+    const new = [_]login_flow.Team{
+        testTeam("team_labs", "vercel-labs", "Vercel Labs", test_sso),
+        testTeam("team_me", "personal-team", "Personal Team", .usable),
+        testTeam("team_p", "internal-playground", "Internal Playground", .usable),
+    };
+    const lost = (try teamsLostText(alloc, &old, &new)).?;
+    defer alloc.free(lost);
+    try std.testing.expectEqualStrings("With the new login, fx cannot use these teams as before: Vercel Labs (vercel-labs): needs SSO sign-in; Field Team (field-team): not in the team list.", lost);
+    try std.testing.expectEqual(@as(?[]u8, null), try teamsLostText(alloc, new[1..], new[1..]));
+}
+
+test "a loaded team list says when no team can serve and no sign-in can help" {
+    const alloc = std.testing.allocator;
+    const refused_401: team_readiness.State = .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } };
+    const login_refused = (try noUsableTeamText(alloc, &.{ testTeam("a", "a", "A", refused_401), testTeam("p", "p", "P", test_sso) })).?;
+    defer alloc.free(login_refused);
+    try std.testing.expectEqualStrings(login_refused_everywhere_text, login_refused);
+
+    const none = (try noUsableTeamText(alloc, &.{
+        testTeam("s", "saved", "Saved Team", .{ .refused = .{ .reason = .no_access, .http_status = 403 } }),
+        testTeam("n", "next", "Next Team", .{ .refused = .{ .reason = .no_models, .http_status = 200 } }),
+    })).?;
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("None of your Vercel teams can use AI Gateway with this login.\nSaved Team: no access (HTTP 403)\nNext Team: no models", none);
+
+    // A team that serves, may serve, or needs a sign-in means no notice.
+    for ([_]team_readiness.State{ .usable, .unchecked, .{ .busy = .{ .http_status = 503 } }, test_sso }) |state| {
+        try std.testing.expectEqual(@as(?[]u8, null), try noUsableTeamText(alloc, &.{ testTeam("s", "s", "S", .{ .refused = .{ .reason = .no_access, .http_status = 403 } }), testTeam("o", "o", "O", state) }));
+    }
+    try std.testing.expectEqual(@as(?[]u8, null), try noUsableTeamText(alloc, &.{}));
+}
+
+pub const PendingPromptCredentialReadiness = union(enum) {
+    /// Not ready yet: the prompt waits, and the activity row says for what.
+    pending: wait.Name,
     current,
     rejected,
 };
+
+/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds a credential from
+/// `source`. The worker gets that credential when the prompt is queued, and another agent's check can have chosen
+/// one for another provider since, so it must still serve the prompt's own `provider` (R4.8). A configured
+/// connection's credential does not say which connection it is for, so that check holds only on screen, and a
+/// tick off screen clears it.
+fn credentialCheckHolds(provider: model_provider.ProviderId, source: ?credentials.Source, view: submission_state.PromptView) bool {
+    if (provider == .configured) return view == .on_screen;
+    return model_provider.authorizesCredential(provider, source);
+}
+
+test "a waiting prompt's credential check holds only while the credential serves its provider" {
+    try std.testing.expect(credentialCheckHolds(.gateway, .fx_login, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .ai_gateway_api_key, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, null, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.codex, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.codex, .ai_gateway_api_key, .on_screen));
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    try std.testing.expect(credentialCheckHolds(connection, .configured, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .configured, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .host_managed, .off_screen));
+}
 
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         fn compactionOwnsCredentialFeedback(_: *const App, agent: *const AppAgent) bool {
             return if (comptime agents.hasAgentField(App, "submission")) agent.submission.compaction_pending else false;
+        }
+
+        /// `credentialCheckHolds` for `agent`'s waiting prompt and the credential `app.auth` holds now.
+        pub fn waitingPromptCredentialHolds(app: *App, agent: *AppAgent, view: submission_state.PromptView) bool {
+            return credentialCheckHolds(provider_runtime.providerOf(app, agent), app.auth.credentialSource(), view);
         }
 
         fn ensurePromptCredential(app: *App, agent: *AppAgent) !bool {
@@ -151,10 +483,13 @@ pub fn Runtime(comptime App: type) type {
         fn selectProviderCredential(app: *App, provider: model_provider.ProviderId) !auth_runtime.ProviderCredentialSelection {
             if (hostManagesAuth(app) or (provider != .configured and model_provider.authorizesCredential(provider, app.auth.credentialSource()))) return .unchanged;
             var preferred: ?credentials.Source = null;
-            if (provider == .gateway and !host_target.is_wasm) {
+            if ((provider == .gateway or provider == .google) and !host_target.is_wasm) {
                 var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
                 defer settings.deinit(app.alloc);
-                preferred = settings.credential_source;
+                preferred = if (model_provider.authorizesCredential(provider, settings.credential_source))
+                    settings.credential_source
+                else
+                    null;
             }
             return app.auth.selectForProvider(app.alloc, provider, preferred);
         }
@@ -183,24 +518,27 @@ pub fn Runtime(comptime App: type) type {
             switch (selection) {
                 .selected => app.model_cache.reset(),
                 .unchanged => {},
-                .missing => try app.writeDomainNotice(.{
-                    .topic = "auth",
-                    .tone = .warning,
-                    .body = switch (provider) {
-                        .gateway => credentials.missing_interactive_credential_message,
-                        .codex => credentials.missing_chatgpt_interactive_credential_message,
-                        .grok => credentials.missing_grok_interactive_credential_message,
-                        .configured => "Configured provider authentication is unavailable. Save a key with fx login and the provider's name, or set its environment variable.",
-                    },
-                }, true),
+                .missing => {
+                    var configured_body: ?[]u8 = null;
+                    defer if (configured_body) |body| app.alloc.free(body);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .warning,
+                        .body = switch (provider) {
+                            .gateway => credentials.missing_interactive_credential_message,
+                            .codex => credentials.missing_chatgpt_interactive_credential_message,
+                            .grok => credentials.missing_grok_interactive_credential_message,
+                            .google => "Google authentication is unavailable.",
+                            .configured => blk: {
+                                configured_body = try configuredMissingText(app, provider);
+                                break :blk configured_body.?;
+                            },
+                        },
+                    }, true);
+                },
                 .failed => |failure| {
-                    const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
-                    const message = if (auth_runtime.preparationError(classified)) |err|
-                        auth_runtime.preparationFailureNotice(err).?
-                    else
-                        "Authentication is unavailable. Run /provider to repair this source.";
                     debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
-                    const body = try app.alloc.print("{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
+                    const body = try credentialFailureText(app.alloc, failure);
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = body }, true);
                 },
@@ -208,14 +546,27 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// The notice for a custom connection whose credential is missing: its
+        /// auth is set in the mod it came from, or in settings.json. Caller owns the text.
+        fn configuredMissingText(app: *App, provider: model_provider.ProviderId) ![]u8 {
+            const where = try config_runtime.connectionAuthHome(app.alloc, provider_runtime.configuredDefinition(app, provider));
+            defer app.alloc.free(where);
+            return app.alloc.print("Configured provider authentication is unavailable. Check the connection's auth in {s}.", .{where});
+        }
+
         fn missingPromptCredential(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) !bool {
             if (provider != .gateway) {
                 if (compactionOwnsCredentialFeedback(app, agent)) return false;
+                var configured_body: ?[]u8 = null;
+                defer if (configured_body) |body| app.alloc.free(body);
+                if (provider == .configured) configured_body = try configuredMissingText(app, provider);
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .warning,
-                    .body = if (provider == .configured)
-                        "Configured provider authentication is unavailable. Save a key with fx login and the provider's name, or set its environment variable."
+                    .body = if (configured_body) |body|
+                        body
+                    else if (provider == .google)
+                        "Google authentication is unavailable."
                     else if (provider == .grok)
                         credentials.missing_grok_interactive_credential_message
                     else
@@ -276,17 +627,18 @@ pub fn Runtime(comptime App: type) type {
                 }, true);
                 return;
             }
-            const requested_provider = if (std.mem.trim(u8, target, " \t\r\n").len == 0)
-                null
-            else
-                provider_catalog.parse(std.mem.trim(u8, target, " \t\r\n")) orelse {
-                    try writeAuthNotice(app, .{
-                        .topic = "",
-                        .tone = .warning,
-                        .body = "usage: /logout [vercel|codex|grok]",
-                    });
-                    return;
-                };
+            const logout_args = parseLogoutCommandArgs(app.alloc, target) catch |err| {
+                try writeAuthNotice(app, .{
+                    .topic = "",
+                    .tone = .warning,
+                    .body = switch (err) {
+                        error.DisconnectNeedsGoogle => "/logout: --disconnect works only with google",
+                        else => "usage: /" ++ builtin_commands.logout_usage,
+                    },
+                });
+                return;
+            };
+            const requested_provider = logout_args.provider;
             try app.flushBeforeBlockingExternalWork();
             const selected_provider: model_provider.ProviderId = if (comptime provider_runtime.supported(App))
                 provider_runtime.providerOf(app, agent)
@@ -302,6 +654,14 @@ pub fn Runtime(comptime App: type) type {
                 .active_source = app.auth.credentialSource(),
                 .available_sources = provider_inventory,
             });
+            if (logout_args.disconnect and logout_provider != .google) {
+                try writeAuthNotice(app, .{
+                    .topic = "",
+                    .tone = .warning,
+                    .body = "/logout: --disconnect works only with google",
+                });
+                return;
+            }
             const hold_turn_start = logout_provider.eql(selected_provider) and logout_provider != .gateway;
             if (hold_turn_start and (agent.stream.active or !agent.worker.tryHoldTurnStart())) {
                 try writeAuthNotice(app, .{
@@ -312,9 +672,119 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             defer if (hold_turn_start) agent.worker.releaseTurnStartHold();
+            if (logout_provider == .google) return logoutGoogleWithOptions(app, agent, logout_args.disconnect);
             if (logout_provider == .grok) return logoutGrok(app, agent);
             if (logout_provider == .codex) return logoutCodex(app, agent);
             return logoutFxLogin(app);
+        }
+
+        fn logoutGoogle(app: *App, agent: *AppAgent) !void {
+            return logoutGoogleWithOptions(app, agent, false);
+        }
+
+        fn logoutGoogleWithOptions(app: *App, agent: *AppAgent, disconnect: bool) !void {
+            if (disconnect) {
+                const local = google_oauth.disconnectLocally(std.heap.c_allocator, null) catch {
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = "Could not durably remove saved Google session. The current source is unchanged.",
+                    });
+                    return;
+                };
+                var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .google = token } else null;
+                defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
+                var key_delete_failed = false;
+                const key_deleted = gemini_api_key.delete(app.alloc) catch blk: {
+                    key_delete_failed = true;
+                    break :blk false;
+                };
+                const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterGoogleLogout"))
+                    try app.auth.reconcileAfterGoogleLogout(app.alloc)
+                else
+                    false;
+                applyCredentialChange(app, changed);
+                if (key_deleted) {
+                    try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = "Signed out of Google." });
+                }
+                if (local.local_deleted) {
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .neutral,
+                        .body = "Signed out on this device. Disconnecting your Google Account...",
+                    });
+                } else if (!key_deleted and !key_delete_failed) {
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .neutral,
+                        .body = "No Google Account session found.",
+                    });
+                }
+                try reconcileSubscriptionLogout(app, agent, .google);
+                try startRemoteRevocation(app, &revocation, local.kept);
+                if (key_delete_failed) {
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = if (local.local_deleted or changed)
+                            "Could not durably remove saved Gemini API key."
+                        else
+                            "Could not durably remove saved Gemini API key. The current source is unchanged.",
+                    });
+                }
+                return;
+            }
+
+            const plan_deleted = google_oauth.signOutOnDevice(app.alloc, null) catch {
+                try writeAuthNotice(app, .{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = "Could not durably remove saved Google session. The current source is unchanged.",
+                });
+                return;
+            };
+            var key_delete_failed = false;
+            const key_deleted = gemini_api_key.delete(app.alloc) catch blk: {
+                key_delete_failed = true;
+                break :blk false;
+            };
+            const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterGoogleLogout"))
+                try app.auth.reconcileAfterGoogleLogout(app.alloc)
+            else
+                false;
+            applyCredentialChange(app, changed);
+            if (plan_deleted) {
+                try writeAuthNotice(app, .{
+                    .topic = "auth",
+                    .tone = .neutral,
+                    .body = "Signed out of Google AI Ultra plan on this device.",
+                });
+            }
+            if (key_deleted) {
+                try writeAuthNotice(app, .{
+                    .topic = "auth",
+                    .tone = .neutral,
+                    .body = "Signed out of Google.",
+                });
+            }
+            if (!plan_deleted and !key_deleted and !key_delete_failed) {
+                try writeAuthNotice(app, .{
+                    .topic = "auth",
+                    .tone = .neutral,
+                    .body = "No Google API key found.",
+                });
+            }
+            try reconcileSubscriptionLogout(app, agent, .google);
+            if (key_delete_failed) {
+                try writeAuthNotice(app, .{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = if (plan_deleted or changed)
+                        "Could not durably remove saved Gemini API key."
+                    else
+                        "Could not durably remove saved Gemini API key. The current source is unchanged.",
+                });
+            }
         }
 
         /// Signs out of Codex locally, then revokes its refresh token at
@@ -329,7 +799,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .codex = token } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             const outcome = local.result;
             const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterChatGptLogout"))
                 try app.auth.reconcileAfterChatGptLogout(app.alloc)
@@ -360,7 +830,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .grok = token } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             const outcome = local.result;
             const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterGrokLogout"))
                 try app.auth.reconcileAfterGrokLogout(app.alloc)
@@ -393,7 +863,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.session) |session| .{ .fx_login = session } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             try applyLogoutResult(app, local.result);
             try startRemoteRevocation(app, &revocation, local.kept);
         }
@@ -402,29 +872,57 @@ pub fn Runtime(comptime App: type) type {
         /// issuer can take seconds, so it runs off the input loop, and a
         /// failure is reported when `collectRemoteRevocationFacts` sees it.
         /// Takes `pending`, leaving null so the caller's release skips it.
-        /// `kept` says whether its tokens are kept to revoke later.
-        fn startRemoteRevocation(app: *App, pending: *?auth_runtime.RemoteRevocation, kept: bool) !void {
-            const revocation = pending.* orelse return;
+        /// `kept` is this fx's lease on its tokens, kept to revoke later, or
+        /// null when they are not kept.
+        fn startRemoteRevocation(app: *App, pending: *?auth_runtime.RemoteRevocation, kept: ?pending_revocation.Lease) !void {
+            var revocation = pending.* orelse return;
             pending.* = null;
+            if (comptime !@hasDecl(@TypeOf(app.auth), "beginRemoteRevocation")) {
+                revocation.abandon(kept);
+                return;
+            }
             const source = revocation.source();
             if (!app.auth.beginRemoteRevocation(revocation, kept)) {
-                try writeRemoteRevocationWarning(app, source, kept);
+                try writeRemoteRevocationWarning(app, source, kept != null);
             }
         }
 
         /// Frees a revocation that /logout prepared but could not start
-        /// because a later step failed.
-        fn releaseRemoteRevocation(revocation: auth_runtime.RemoteRevocation) void {
+        /// because a later step failed, and gives back `kept`, this fx's
+        /// lease on its kept tokens, so a retry sends them while the TUI
+        /// stays open.
+        fn releaseRemoteRevocation(revocation: auth_runtime.RemoteRevocation, kept: ?pending_revocation.Lease) void {
             debug_trace.logf("auth", "remote revocation dropped reason=logout_error source={t}", .{revocation.source()});
             var owned = revocation;
-            owned.deinit();
+            owned.abandon(kept);
         }
 
-        /// Reports a remote revocation that finished with a failure.
+        /// Reports a remote revocation that finished with a failure, or confirms
+        /// Google Account disconnection. Also warns once about kept sign-outs
+        /// that the start retry found dropped before fx could revoke them.
         pub fn collectRemoteRevocationFacts(app: *App) !void {
             while (app.auth.takeRemoteRevocation()) |outcome| {
-                if (outcome.failed) try writeRemoteRevocationWarning(app, outcome.source, outcome.retry_kept);
+                // A cancelled sign-in's revocation; the trace has it.
+                if (outcome.quiet) continue;
+                if (outcome.failed) {
+                    try writeRemoteRevocationWarning(app, outcome.source, outcome.retry_kept);
+                } else if (outcome.source == .google_subscription) {
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .neutral,
+                        .body = "Disconnected your Google Account.",
+                    });
+                }
             }
+            const dropped = app.auth.takeKeptSignOutsDropped();
+            if (dropped != 0) try writeDroppedKeptSignOutsWarning(app, dropped);
+        }
+
+        fn writeDroppedKeptSignOutsWarning(app: *App, dropped: u32) !void {
+            const notice: pending_revocation.DroppedNotice = .{ .count = dropped };
+            const body = try app.alloc.print("{f}", .{notice});
+            defer app.alloc.free(body);
+            try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = body });
         }
 
         /// `retry_kept` says whether the tokens are kept, so fx revokes them
@@ -432,6 +930,8 @@ pub fn Runtime(comptime App: type) type {
         fn writeRemoteRevocationWarning(app: *App, source: credentials.Source, retry_kept: bool) !void {
             const grok = "The local Grok session was removed, but remote revocation could not be confirmed.";
             const codex = "The local Codex session was removed, but remote revocation could not be confirmed.";
+            const google_base = "The local Google session was removed, but remote revocation could not be confirmed.";
+            const google_connections = " You can also remove fx at " ++ google_oauth.connections_url ++ ".";
             const retry_later = " " ++ pending_revocation.retry_later ++ ".";
             try writeAuthNotice(app, .{
                 .topic = "auth",
@@ -439,6 +939,10 @@ pub fn Runtime(comptime App: type) type {
                 .body = switch (source) {
                     .grok_subscription => if (retry_kept) grok ++ retry_later else grok,
                     .chatgpt_subscription => if (retry_kept) codex ++ retry_later else codex,
+                    .google_subscription => if (retry_kept)
+                        google_base ++ retry_later ++ google_connections
+                    else
+                        google_base ++ google_connections,
                     else => if (retry_kept) login_flow.remote_revocation_retry_warning else login_flow.remote_revocation_warning,
                 },
             });
@@ -454,7 +958,7 @@ pub fn Runtime(comptime App: type) type {
                 .available_sources = app.auth.pickerView().available_sources,
             });
             if (candidates[0]) |target| {
-                try startProviderSwitch(app, agent, target, false, .manual, candidates[1]);
+                try startProviderSwitch(app, agent, target, false, .manual, candidates[1], null);
                 return;
             }
             try app.writeDomainNotice(.{
@@ -510,7 +1014,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn reject_provider_picker_if_busy(app: *App, agent: *AppAgent) !bool {
             // A request waiting for the sign-in fx opened has nothing in
             // flight; it reads the new credential when it continues.
-            const turn_busy = agent.stream.active and !requestWaitsForSignIn(app);
+            const turn_busy = agent.stream.active and !requestWaitsForSignIn(app, agent);
             if (!auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) return false;
             try app.writeDomainNotice(.{
                 .topic = "provider",
@@ -657,7 +1161,7 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("auth", "provider picker publication dropped destination={t} reason=work_in_progress", .{action.destination});
                         if (comptime @hasField(App, "input_runtime")) {
                             if (app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null) {
-                                app.input_runtime.picker.dismissInlinePicker(.provider);
+                                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                             }
                         }
                         return;
@@ -682,7 +1186,7 @@ pub fn Runtime(comptime App: type) type {
                         if (action.destination != .auth_picker and
                             app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null)
                         {
-                            app.input_runtime.picker.dismissInlinePicker(.provider);
+                            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                         }
                     }
                     try writeAuthNotice(app, .{
@@ -747,6 +1251,19 @@ pub fn Runtime(comptime App: type) type {
                     .login => try beginSignIn(app, agent, true),
                     .chatgpt_login => try beginChatGptSignIn(app, agent),
                     .grok_login => try beginGrokSignIn(app, agent),
+                    .google_login => try beginGoogleSignIn(app, agent),
+                    .gemini_api_key => {
+                        if (comptime !runtime_profile.allows(App, .native_auth)) {
+                            try app.writeDomainNotice(.{
+                                .topic = "auth",
+                                .tone = .warning,
+                                .body = "API key setup is unavailable in this WASM session.",
+                            }, true);
+                            return;
+                        }
+                        prepareApiKeyInputBoundary(app);
+                        app.auth.openGoogleApiKeyPickerFromRoot(app.alloc);
+                    },
                     .setup => {
                         if (comptime !runtime_profile.allows(App, .native_auth)) {
                             try app.writeDomainNotice(.{
@@ -764,7 +1281,7 @@ pub fn Runtime(comptime App: type) type {
                     .switch_provider => app.auth.openProviderPicker(app.alloc, provider_runtime.providerOf(app, agent)),
                     .automatic => try applyAutomaticCredential(app, agent),
                 },
-                .team => |index| _ = try applyTeamChoice(app, agent, index),
+                .team => |index| _ = try chooseTeam(app, agent, index),
             }
         }
 
@@ -775,14 +1292,47 @@ pub fn Runtime(comptime App: type) type {
                 } else if (app.auth.signInCodeEntryActive()) {
                     switch (byte) {
                         3, 4 => cancelAndPopPickerStage(app, agent),
-                        '\r', '\n' => _ = try app.auth.submitSignInCode(app.alloc),
+                        // Only Enter (0x0d) submits; Ctrl+J (0x0a) is
+                        // a control byte the entry drops.
+                        '\r' => {
+                            _ = app.auth.submitSignInCode(app.alloc) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.InvalidGoogleCallbackUrl => {
+                                    try writeAuthNotice(app, .{
+                                        .topic = "auth",
+                                        .tone = .warning,
+                                        .body = "Paste the full callback URL from your browser (http://127.0.0.1:.../oauth2callback?...).",
+                                    });
+                                    app.shell.render_requests.request(.footer);
+                                    return true;
+                                },
+                                error.GoogleOAuthStateMismatch => {
+                                    try writeAuthNotice(app, .{
+                                        .topic = "auth",
+                                        .tone = .warning,
+                                        .body = "That callback URL is for a different sign-in attempt. Paste the current callback URL or finish in the browser.",
+                                    });
+                                    app.shell.render_requests.request(.footer);
+                                    return true;
+                                },
+                                else => {
+                                    try writeAuthNotice(app, .{
+                                        .topic = "auth",
+                                        .tone = .warning,
+                                        .body = "That sign-in code could not be used. Try pasting it again.",
+                                    });
+                                    app.shell.render_requests.request(.footer);
+                                    return true;
+                                },
+                            };
+                        },
                         8, 127 => _ = app.auth.deleteSignInCodeByte(),
                         else => _ = try app.auth.appendSignInCodeByte(app.alloc, byte),
                     }
                 } else {
                     switch (byte) {
                         3, 4 => cancelAndPopPickerStage(app, agent),
-                        '\r', '\n' => try openSignInBrowser(app),
+                        '\r' => try openSignInBrowser(app),
                         else => {},
                     }
                 }
@@ -802,7 +1352,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.auth.apiKeyEntryActive()) return false;
             switch (byte) {
                 3, 4 => cancelAndPopPickerStage(app, agent),
-                '\r', '\n' => try submitApiKeyEntry(app),
+                '\r' => try submitApiKeyEntry(app),
                 8, 127 => _ = app.auth.deleteApiKeyByte(),
                 else => _ = try app.auth.appendApiKeyByte(app.alloc, byte),
             }
@@ -810,19 +1360,23 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Whether the sign-in or key picker takes `action` as its key. A
+        /// paste marker is never its key: the paste is captured whole for the
+        /// picker's entry (`pasteCaptureTarget`), so no pasted byte acts as a
+        /// key, and a lone end marker is no key at all.
         pub fn routeAuthPickerEscapeAction(app: *App, action: anytype) bool {
             if (!app.auth.signInEntryActive() and !app.auth.apiKeyEntryActive()) return false;
             return switch (action) {
-                .escape, .remapped_byte => false,
-                .paste_start => blk: {
-                    if (app.auth.signInCodeEntryActive()) break :blk false;
-                    if (!app.auth.toggleSignInCodeEntry()) break :blk true;
-                    app.shell.render_requests.request(.footer);
-                    break :blk false;
-                },
-                .paste_end => !app.auth.signInCodeEntryActive(),
+                .escape, .remapped_byte, .paste_start, .paste_end => false,
                 else => true,
             };
+        }
+
+        /// Opens the code entry of a sign-in that takes a code, so a paste
+        /// that starts now fills it.
+        pub fn openCodeEntryForPaste(app: *App) void {
+            if (!app.auth.signInEntryActive() or app.auth.signInCodeEntryActive()) return;
+            if (app.auth.toggleSignInCodeEntry()) app.shell.render_requests.request(.footer);
         }
 
         fn cancelAndPopPickerStage(app: *App, agent: *AppAgent) void {
@@ -842,16 +1396,36 @@ pub fn Runtime(comptime App: type) type {
                 .none => {},
                 .cancelled => {
                     cancelPromptRetryAfterAuth(app, agent);
+                    if (takeTeamSignIn(app)) |taken| {
+                        var request = taken;
+                        defer request.deinit(app.alloc);
+                        sign_in_trace.record(.team_sso, false, "outcome=cancelled", .{});
+                    }
+                    if (app.auth.signInEntryActive()) {
+                        _ = app.auth.popPickerStage(app.alloc);
+                        if (sign_in_source == .google_subscription) {
+                            try writeAuthNotice(app, .{
+                                .topic = "auth",
+                                .tone = .neutral,
+                                .body = "Sign-in was canceled.",
+                            });
+                        }
+                    }
                     app.shell.render_requests.request(.footer);
                 },
                 .failed => |err| {
                     cancelPromptRetryAfterAuth(app, agent);
                     debug_trace.logf("auth", "login failed source={t} err={s}", .{ sign_in_source, @errorName(err) });
+                    if (takeTeamSignIn(app)) |taken| {
+                        var request = taken;
+                        defer request.deinit(app.alloc);
+                        sign_in_trace.record(.team_sso, true, "outcome=failed err={s}", .{@errorName(err)});
+                    }
                     _ = app.auth.popPickerStage(app.alloc);
                     // A request waits for this sign-in, and its saved login
                     // may still work: it tries that login once now, and the
                     // notice says how to try again.
-                    if (requestWaitsForSignIn(app)) if (expiredWhileWaitingNotice(sign_in_source, err)) |body| {
+                    if (requestWaitsForSignIn(app, agent)) if (expiredWhileWaitingNotice(sign_in_source, err)) |body| {
                         debug_trace.logf("auth", "sign-in code expired; the waiting request tries its saved login source={t}", .{sign_in_source});
                         try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = body });
                         if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoverySignInClosed")) {
@@ -866,6 +1440,12 @@ pub fn Runtime(comptime App: type) type {
                     defer owned.deinit(app.alloc);
                     switch (owned) {
                         .vercel => |*selection| {
+                            if (takeTeamSignIn(app)) |taken| {
+                                var request = taken;
+                                defer request.deinit(app.alloc);
+                                try finishTeamSignIn(app, agent, &request, selection);
+                                return;
+                            }
                             if (selection.teams.items.len == 0) {
                                 _ = app.auth.popPickerStage(app.alloc);
                                 try writeAuthNotice(app, .{
@@ -892,8 +1472,79 @@ pub fn Runtime(comptime App: type) type {
                             try finishSubscriptionSignIn(app, agent, .grok);
                             return;
                         },
+                        .google => |account| {
+                            var safe_email = try text_utils.encodeTerminalSafe(app.alloc, account.email, 256);
+                            defer safe_email.deinit(app.alloc);
+                            try finishGoogleSignIn(app, agent, safe_email.bytes);
+                            return;
+                        },
                     }
                 },
+            }
+        }
+
+        fn takeTeamSignIn(app: *App) ?auth_runtime.TeamSignInRequest {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "takeTeamSignIn")) return null;
+            return app.auth.takeTeamSignIn();
+        }
+
+        fn finishGoogleSignIn(
+            app: *App,
+            agent: *AppAgent,
+            safe_email: []const u8,
+        ) !void {
+            try app.auth.refreshSourceInventory(app.alloc);
+            const connected_body = if (safe_email.len > 0)
+                try app.alloc.print("Google AI Ultra plan connected ({s}).", .{safe_email})
+            else
+                try app.alloc.dupe(u8, "Google AI Ultra plan connected.");
+            defer app.alloc.free(connected_body);
+
+            switch (auth_transition.signInCompletion(
+                .google,
+                (comptime provider_runtime.supported(App)) and !renewsWaitingRequest(app, agent, .google),
+            )) {
+                .vercel => unreachable,
+                .switch_provider => |target| {
+                    app.auth.closePicker(app.alloc);
+                    clearStickyGeminiApiKeyPreference(app);
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .neutral,
+                        .body = connected_body,
+                        .detail = "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services",
+                    });
+                    try switchProvider(app, agent, target, false, .post_oauth);
+                },
+                .activate_source => |source| {
+                    if (!try selectCredentialSource(app, source)) {
+                        cancelPromptRetryAfterAuth(app, agent);
+                        _ = app.auth.popPickerStage(app.alloc);
+                        try writeAuthNotice(app, .{
+                            .topic = "auth",
+                            .tone = .@"error",
+                            .body = "Signed in, but the Google AI Ultra plan credential could not be loaded.",
+                        });
+                        return;
+                    }
+                    clearStickyGeminiApiKeyPreference(app);
+                    app.auth.closePicker(app.alloc);
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .neutral,
+                        .body = connected_body,
+                    });
+                    try resumePromptAfterAuth(app, agent);
+                },
+            }
+        }
+
+        fn clearStickyGeminiApiKeyPreference(app: *App) void {
+            if (comptime !@hasField(App, "workspace_root")) return;
+            var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch return;
+            defer settings.deinit(app.alloc);
+            if (settings.credential_source == .gemini_api_key or settings.credential_source == .google_subscription) {
+                forgetCredentialSource(app);
             }
         }
 
@@ -979,7 +1630,7 @@ pub fn Runtime(comptime App: type) type {
                     rememberCredentialSource(app, .stored_key);
                     const body = try app.alloc.print(
                         "Saved the API key to {s} and made it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1012,7 +1663,7 @@ pub fn Runtime(comptime App: type) type {
                 .store_failed => {
                     const body = try app.alloc.print(
                         "Could not save the API key to {s}. Nothing was stored.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1024,7 +1675,48 @@ pub fn Runtime(comptime App: type) type {
                 .reload_failed => {
                     const body = try app.alloc.print(
                         "Saved the API key to {s}, but could not make it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
+                    );
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .warning,
+                        .body = body,
+                    }, true);
+                },
+                .gemini_saved => |changed| {
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .neutral,
+                        .body = "Gemini API key saved.",
+                    }, true);
+                    rememberCredentialSource(app, .gemini_api_key);
+                    if (comptime provider_runtime.supported(App)) {
+                        if (provider_runtime.providerOf(app, agent) != .google) {
+                            try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
+                        } else {
+                            applyCredentialChange(app, changed);
+                        }
+                    } else {
+                        applyCredentialChange(app, changed);
+                    }
+                },
+                .gemini_store_failed => {
+                    const body = try app.alloc.print(
+                        "Could not save the Gemini API key to {s}. Nothing was stored.",
+                        .{gemini_api_key.backendLabel()},
+                    );
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = body,
+                    }, true);
+                },
+                .gemini_reload_failed => {
+                    const body = try app.alloc.print(
+                        "Saved the Gemini API key to {s}, but could not make it active.",
+                        .{gemini_api_key.backendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1087,6 +1779,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             rememberCredentialSource(app, source);
+            if (source == .google_subscription) clearStickyGeminiApiKeyPreference(app);
             try app.writeDomainNotice(.{
                 .topic = "auth",
                 .tone = .neutral,
@@ -1100,9 +1793,9 @@ pub fn Runtime(comptime App: type) type {
         /// leaves the source active for this run rather than refusing a working
         /// credential the user already selected.
         fn rememberCredentialSource(app: *App, source: credentials.Source) void {
-            // ChatGPT is selected by model route, not as a global Gateway
-            // credential preference. Its saved session coexists independently.
-            if (source == .chatgpt_subscription or source == .grok_subscription) return;
+            // Subscriptions are selected by model route, not as a global Gateway
+            // credential preference. Their saved sessions coexist independently.
+            if (source == .chatgpt_subscription or source == .grok_subscription or source == .google_subscription) return;
             if (comptime @hasDecl(App, "persistCredentialSourcePreference")) {
                 app.persistCredentialSourcePreference(source);
                 return;
@@ -1191,10 +1884,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginCodexSignInForProviderSwitch(app: *App) !void {
+        fn beginCodexSignInForProviderSwitch(app: *App, agent: *AppAgent) !void {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openChatGptSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Codex login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .chatgpt_subscription, err);
                 return;
@@ -1204,12 +1898,81 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginGrokSignInForProviderSwitch(app: *App) !void {
+        fn beginGrokSignInForProviderSwitch(app: *App, agent: *AppAgent) !void {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGrokSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Grok login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .grok_subscription, err);
+                return;
+            }) {
+                app.shell.render_requests.request(.footer);
+                if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+            }
+        }
+
+        fn beginGoogleSignIn(app: *App, agent: *AppAgent) !void {
+            if (comptime provider_runtime.supported(App)) {
+                if (!renewsWaitingRequest(app, agent, .google)) {
+                    const decision = decideProviderSwitch(.{
+                        .current = provider_runtime.providerOf(app, agent),
+                        .target = .google,
+                        .target_credential_ready = false,
+                        .intent = .post_oauth,
+                        .stream_active = agent.stream.active,
+                        .queued_prompts = agent.worker.queuedPromptCount(),
+                    });
+                    if (decision == .busy) {
+                        try app.writeDomainNotice(.{
+                            .topic = "auth",
+                            .tone = .warning,
+                            .body = "Google sign-in is unavailable until active and queued work finishes.",
+                        }, true);
+                        return;
+                    }
+                }
+            }
+            try app.flushBeforeBlockingExternalWork();
+            const started = app.auth.openGoogleSignInPickerFromRoot(app.alloc);
+            if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
+                debug_trace.logf("auth", "Google login failed err={s}", .{@errorName(err)});
+                try writeLoginError(app, .google_subscription, err);
+                return;
+            }) {
+                app.shell.render_requests.request(.footer);
+                if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+            }
+        }
+
+        pub fn beginGoogleSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
+            if (comptime provider_runtime.supported(App)) {
+                if (!renewsWaitingRequest(app, agent, .google)) {
+                    const decision = decideProviderSwitch(.{
+                        .current = provider_runtime.providerOf(app, agent),
+                        .target = .google,
+                        .target_credential_ready = false,
+                        .intent = .post_oauth,
+                        .stream_active = agent.stream.active,
+                        .queued_prompts = agent.worker.queuedPromptCount(),
+                    });
+                    if (decision == .busy) {
+                        try app.writeDomainNotice(.{
+                            .topic = "auth",
+                            .tone = .warning,
+                            .body = "Google sign-in is unavailable until active and queued work finishes.",
+                        }, true);
+                        return;
+                    }
+                }
+            }
+            try app.flushBeforeBlockingExternalWork();
+            const started = app.auth.openGoogleSignInPickerForProviderSwitch(app.alloc);
+            if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
+                debug_trace.logf("auth", "Google login failed err={s}", .{@errorName(err)});
+                try writeLoginError(app, .google_subscription, err);
                 return;
             }) {
                 app.shell.render_requests.request(.footer);
@@ -1224,7 +1987,18 @@ pub fn Runtime(comptime App: type) type {
             allow_login: bool,
             intent: ProviderSwitchIntent,
         ) !void {
-            try startProviderSwitch(app, agent, target, allow_login, intent, null);
+            try startProviderSwitch(app, agent, target, allow_login, intent, null, null);
+        }
+
+        fn switchProviderWithPreferredSource(
+            app: *App,
+            agent: *AppAgent,
+            target: model_provider.ProviderId,
+            allow_login: bool,
+            intent: ProviderSwitchIntent,
+            preferred_source: credentials.Source,
+        ) !void {
+            try startProviderSwitch(app, agent, target, allow_login, intent, null, preferred_source);
         }
 
         fn startProviderSwitch(
@@ -1234,6 +2008,7 @@ pub fn Runtime(comptime App: type) type {
             allow_login: bool,
             intent: ProviderSwitchIntent,
             fallback: ?model_provider.ProviderId,
+            explicit_preferred_source: ?credentials.Source,
         ) !void {
             if (comptime !provider_runtime.supported(App) or
                 !@hasDecl(App, "providerCatalog") or
@@ -1257,7 +2032,8 @@ pub fn Runtime(comptime App: type) type {
             })) {
                 .prepare => {},
                 .no_change => {
-                    const body = try app.alloc.print("Already using {s}.", .{provider_catalog.label(target)});
+                    const label = if (target == .configured) target.label() else provider_catalog.label(target);
+                    const body = try app.alloc.print("Already using {s}.", .{label});
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
                         .topic = "provider",
@@ -1285,6 +2061,12 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer settings.deinit(app.alloc);
+            if (comptime @hasField(App, "provider_selection")) {
+                if (target == .configured) {
+                    try switchToConfiguredProvider(app, agent, target, &settings);
+                    return;
+                }
+            }
             const catalog_provider = app.providerCatalog(target) orelse {
                 try app.writeDomainNotice(.{
                     .topic = "provider",
@@ -1297,10 +2079,177 @@ pub fn Runtime(comptime App: type) type {
                 .intent = .{ .provider = .{ .target = target, .allow_login = allow_login, .origin = intent, .fallback = fallback } },
                 .catalog_provider = catalog_provider,
                 .models_path = app.model_cache.models_path,
-                .preferred_source = if (target == .gateway) settings.credential_source else null,
+                .preferred_source = if (explicit_preferred_source) |source|
+                    source
+                else if (target == .google and intent == .post_oauth)
+                    .google_subscription
+                else if ((target == .gateway or target == .google) and model_provider.authorizesCredential(target, settings.credential_source))
+                    settings.credential_source
+                else
+                    null,
                 .primary_model = if (intent == .post_oauth and provider_runtime.providerOf(app, agent).eql(target)) provider_runtime.modelOf(app, agent) else null,
-                .preferred_model = if (intent == .post_oauth) settings.models.get(target) else io_mod.getenv("FX_MODEL") orelse settings.models.get(target),
+                .preferred_model = if (intent == .post_oauth) settings.models.get(target) else config_runtime.modelEnvOverride() orelse settings.models.get(target),
             });
+        }
+
+        /// Saves a finished switch and says what happened: the switch itself, or
+        /// that it holds for this run only because the selection was not saved.
+        fn persistAndAnnounceSwitch(app: *App, agent: *AppAgent, target: model_provider.ProviderId, body: []const u8) !void {
+            if (comptime @hasDecl(App, "persistRuntimePreferences")) {
+                var persistence = app.persistRuntimePreferences(agent, .{
+                    .provider = target,
+                    .model = provider_runtime.modelOf(app, agent),
+                });
+                defer persistence.deinit(app.alloc);
+                if (persistence.settings_error != null or persistence.session_error != null) {
+                    debug_trace.logf(
+                        "provider",
+                        "runtime switch persistence failed settings={s} session={s}",
+                        .{
+                            if (persistence.settings_error) |err| @errorName(err) else "none",
+                            if (persistence.session_error) |err| @errorName(err) else "none",
+                        },
+                    );
+                    try app.writeDomainNotice(.{
+                        .topic = "provider",
+                        .tone = .warning,
+                        .body = "Provider switched for this run, but the selection could not be saved.",
+                    }, true);
+                } else {
+                    try app.writeDomainNotice(.{
+                        .topic = "provider",
+                        .tone = .neutral,
+                        .body = body,
+                    }, true);
+                }
+            } else {
+                var persistence = config_runtime.attemptUserPreferences(app.alloc, .{
+                    .provider = target,
+                    .model_preference = .{
+                        .provider = target,
+                        .model = provider_runtime.modelOf(app, agent),
+                    },
+                });
+                defer persistence.deinit(app.alloc);
+                switch (persistence) {
+                    .outcome => try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = body }, true),
+                    .failure => |failure| {
+                        debug_trace.logf("provider", "runtime switch persistence failed err={s}", .{@errorName(failure.err)});
+                        try app.writeDomainNotice(.{
+                            .topic = "provider",
+                            .tone = .warning,
+                            .body = "Provider switched for this run, but the selection could not be saved.",
+                        }, true);
+                    },
+                }
+            }
+        }
+
+        /// A configured connection switches on the input path, as a resumed
+        /// session restores its credential: the credential is an environment read
+        /// or an empty token, and a command helper runs only at request time.
+        fn switchToConfiguredProvider(
+            app: *App,
+            agent: *AppAgent,
+            target: model_provider.ProviderId,
+            settings: *config_runtime.Settings,
+        ) !void {
+            const definition = app.provider_selection.definitions.get(target.label()) orelse {
+                const body = try app.alloc.print(
+                    "Configured provider {s} is no longer defined. The current provider is unchanged.",
+                    .{target.label()},
+                );
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
+                return;
+            };
+            const model = settings.models.get(target) orelse configured_provider.firstDeclaredModel(definition) orelse {
+                const body = try app.alloc.print(
+                    "{s} declares no models; save one under \"models\" in {s}, or add models to the connection.",
+                    .{ definition.id, profile_paths.displayText("~/.fx/settings.json") },
+                );
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "provider", .tone = .warning, .body = body }, true);
+                return;
+            };
+
+            const previous = provider_runtime.providerOf(app, agent);
+            const selection = selectProviderCredential(app, target) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                debug_trace.logf("auth", "configured switch credential load failed err={s}", .{@errorName(err)});
+                try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = "Could not load authentication settings. The current provider is unchanged.",
+                }, true);
+                return;
+            };
+            switch (selection) {
+                .selected, .unchanged => {},
+                .missing => {
+                    const where = try config_runtime.connectionAuthHome(app.alloc, definition);
+                    defer app.alloc.free(where);
+                    const body = try app.alloc.print(
+                        "Configured provider authentication is unavailable. Check the connection's auth in {s}. The current provider is unchanged.",
+                        .{where},
+                    );
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = body }, true);
+                    return;
+                },
+                .failed => |failure| {
+                    debug_trace.logf("auth", "configured switch credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
+                    // A connection edited or removed after fx loaded the settings is named as such,
+                    // in this switch's words, not a resumed session's.
+                    const reason = if (config_runtime.switchConnectionNotice(failure.err)) |notice|
+                        try app.alloc.print("{s}: {s}", .{ target.label(), notice })
+                    else
+                        try credentialFailureText(app.alloc, failure);
+                    defer app.alloc.free(reason);
+                    const body = try app.alloc.print("{s} The current provider is unchanged.", .{reason});
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = body }, true);
+                    return;
+                },
+            }
+
+            if (!previous.same_authority(target)) app.auth.cancelPromptCredentialRefresh();
+            try adoptProviderSwitch(app, agent, target, model);
+            app.model_cache.resetForProviderChange();
+
+            const body = try app.alloc.print(
+                "Switched to {f} with {f}.",
+                .{ text_utils.terminalSafe(target.label()), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) },
+            );
+            defer app.alloc.free(body);
+            try persistAndAnnounceSwitch(app, agent, target, body);
+            try resumePromptAfterPreparation(app, agent);
+        }
+
+        /// A prompt held for sign-in continues once a switch or sign-in applied.
+        fn resumePromptAfterPreparation(app: *App, agent: *AppAgent) !void {
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.pending) |pending| {
+                    if (pending.phase == .awaiting_auth) requestPromptRetryAfterAuth(app, agent);
+                }
+            }
+            try resumePromptAfterAuth(app, agent);
+        }
+
+        /// The notice for a credential that did not load, shared by a resumed
+        /// session and a configured switch. The caller frees the text.
+        fn credentialFailureText(alloc: std.mem.Allocator, failure: credentials.LoadFailure) ![]u8 {
+            const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
+            if (classified.source == .google_subscription and classified.damaged_google_session) {
+                return alloc.dupe(u8, credentials.google_session_damaged_message);
+            }
+            const message = if (failure.err == error.ConfiguredProviderChanged or failure.err == error.ConfiguredProviderRemoved)
+                auth_runtime.preparationFailureNotice(failure.err).?
+            else if (auth_runtime.preparationError(classified)) |err|
+                auth_runtime.preparationFailureNotice(err).?
+            else
+                "Authentication is unavailable. Run /provider to repair this source.";
+            return alloc.print("{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
         }
 
         fn pendingPromptBlocksPreparation(_: *const App, agent: *const AppAgent) bool {
@@ -1373,17 +2322,12 @@ pub fn Runtime(comptime App: type) type {
                 .team => try finishTeamPreparation(app, agent, task),
             };
             if (applied) {
-                if (comptime agents.hasAgentField(App, "submission")) {
-                    if (agent.submission.pending) |pending| {
-                        if (pending.phase == .awaiting_auth) requestPromptRetryAfterAuth(app, agent);
-                    }
-                }
-                try resumePromptAfterAuth(app, agent);
+                try resumePromptAfterPreparation(app, agent);
                 return;
             }
             if (task.input.intent == .provider) {
                 if (task.input.intent.provider.fallback) |target| {
-                    try startProviderSwitch(app, agent, target, false, .manual, null);
+                    try startProviderSwitch(app, agent, target, false, .manual, null, null);
                     if (app.auth.providerPreparationPending()) return;
                 }
             }
@@ -1397,8 +2341,26 @@ pub fn Runtime(comptime App: type) type {
                     pending.phase = .awaiting_auth;
                     agent.submission.retry_after_auth = app.auth.signInEntryActive();
                     debug_trace.logf("provider", "pending prompt retained after preparation failure", .{});
+                    sign_in_trace.recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
                 }
             }
+        }
+
+        /// Where a finished provider switch lands: the agent on screen's own
+        /// selection, or a subagent's, so a switch a view started for a
+        /// subagent never moves the provider or model on screen
+        /// (`src/core/app/provider_runtime.zig` `replaceSelectionFor`).
+        fn adoptProviderSwitch(
+            app: *App,
+            agent: *AppAgent,
+            target: model_provider.ProviderId,
+            model: []const u8,
+        ) !void {
+            if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
+                if (agent.role == .subagent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
+            }
+            var owned = try app.alloc.dupe(u8, model);
+            app.provider_selection.adoptOwned(target, &owned);
         }
 
         fn finishProviderSwitch(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
@@ -1416,19 +2378,22 @@ pub fn Runtime(comptime App: type) type {
                         .body = body,
                     }, true);
                 } else {
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .@"error",
-                        .body = providerFailureMessage(intent, "Could not load the target provider catalog. The current provider is unchanged.", "Subscription sign-in completed, but its model catalog could not be loaded. The current provider is unchanged."),
-                    }, true);
+                    const failure: model_catalog.Failure = .{ .category = if (err == error.OutOfMemory) .resource_exhausted else .runtime };
+                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure, null);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                 }
                 return false;
             }
             if (task.credential == null and !hostManagesAuth(app)) {
                 if (request.allow_login) {
                     switch (target) {
-                        .codex => try beginCodexSignInForProviderSwitch(app),
-                        .grok => try beginGrokSignInForProviderSwitch(app),
+                        .codex => try beginCodexSignInForProviderSwitch(app, agent),
+                        .grok => try beginGrokSignInForProviderSwitch(app, agent),
+                        .google => {
+                            prepareApiKeyInputBoundary(app);
+                            app.auth.openGoogleApiKeyPicker(app.alloc);
+                        },
                         .gateway, .configured => {},
                     }
                 }
@@ -1436,7 +2401,16 @@ pub fn Runtime(comptime App: type) type {
                     try app.writeDomainNotice(.{
                         .topic = "provider",
                         .tone = .warning,
-                        .body = if (intent == .post_oauth) "Subscription sign-in completed, but its saved credential is unavailable. The current provider is unchanged." else if (target == .codex) "Run fx login codex, then try switching again." else if (target == .grok) "Run fx login grok, then try switching again." else credentials.missing_interactive_credential_message,
+                        .body = if (intent == .post_oauth)
+                            "Subscription sign-in completed, but its saved credential is unavailable. The current provider is unchanged."
+                        else if (target == .codex)
+                            "Run fx login codex, then try switching again."
+                        else if (target == .grok)
+                            "Run fx login grok, then try switching again."
+                        else if (target == .google)
+                            "Google authentication is unavailable."
+                        else
+                            credentials.missing_interactive_credential_message,
                     }, true);
                 }
                 return false;
@@ -1446,22 +2420,11 @@ pub fn Runtime(comptime App: type) type {
             var catalog = switch (fetched) {
                 .catalog => |catalog| catalog,
                 .failure => |failure| {
-                    debug_trace.logf("provider", "catalog rejected provider={t} category={t}", .{ target, failure.category });
-                    // A connection fx could not make is named as one.
-                    const unreachable_body = if (failure.category == .transport)
-                        try app.alloc.print("{s}fx couldn't connect to {s} to load {s}. Check your network connection or firewall. The current provider is unchanged.", .{
-                            if (intent == .post_oauth) "Subscription sign-in completed, but " else "",
-                            model_catalog.serviceName(target),
-                            if (intent == .post_oauth) "its model catalog" else "the target provider catalog",
-                        })
-                    else
-                        null;
-                    defer if (unreachable_body) |body| app.alloc.free(body);
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .@"error",
-                        .body = unreachable_body orelse if (failure.category == .cancellation) "Provider switching was cancelled. The current provider is unchanged." else providerFailureMessage(intent, "The target provider catalog could not be validated. The current provider is unchanged.", "Subscription sign-in completed, but its model catalog could not be validated. The current provider is unchanged."),
-                    }, true);
+                    debug_trace.logf("provider", "catalog rejected provider={t} category={t} http_status={d}", .{ target, failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+                    const source: ?credentials.Source = if (hostManagesAuth(app)) .host_managed else if (task.credential) |credential| credential.source else null;
+                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure, source);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                     return false;
                 },
             };
@@ -1478,10 +2441,10 @@ pub fn Runtime(comptime App: type) type {
             task.credential = null;
             defer if (credential) |*value| value.deinit(app.alloc);
             const access: credentials.CatalogAccess = if (hostManagesAuth(app)) .host_managed else credentials.catalogAccessForCredentialAndAccount(credential.?.source, credential.?.token, credential.?.gatewayTeam(), credential.?.accountId());
-            var owned_model = try app.alloc.dupe(u8, selected_model);
+            const owned_model = try app.alloc.dupe(u8, selected_model);
             defer app.alloc.free(owned_model);
 
-            const turn_busy = agent.stream.active and !requestWaitsForSignIn(app);
+            const turn_busy = agent.stream.active and !requestWaitsForSignIn(app, agent);
             if (auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) {
                 try app.writeDomainNotice(.{
                     .topic = "provider",
@@ -1495,63 +2458,16 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             }
 
-            app.model_cache.adoptOwnedCatalog(access, &catalog);
-            app.provider_selection.adoptOwned(target, &owned_model);
+            app.model_cache.adoptOwnedCatalog(access, &catalog, task.input.catalog_provider.shows_display_names, task.input.catalog_provider.provider_id);
+            try adoptProviderSwitch(app, agent, target, owned_model);
             if (credential) |*value| _ = app.auth.adoptCredential(app.alloc, value);
 
             const body = try app.alloc.print(
-                "Switched to {s} with {s}.",
-                .{ provider_catalog.label(target), provider_runtime.modelOf(app, agent) },
+                "Switched to {s} with {f}.",
+                .{ provider_catalog.label(target), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) },
             );
             defer app.alloc.free(body);
-            if (comptime @hasDecl(App, "persistRuntimePreferences")) {
-                var persistence = app.persistRuntimePreferences(agent, .{
-                    .provider = target,
-                    .model = provider_runtime.modelOf(app, agent),
-                });
-                defer persistence.deinit(app.alloc);
-                if (persistence.settings_error != null or persistence.session_error != null) {
-                    debug_trace.logf(
-                        "provider",
-                        "runtime switch persistence failed settings={s} session={s}",
-                        .{
-                            if (persistence.settings_error) |err| @errorName(err) else "none",
-                            if (persistence.session_error) |err| @errorName(err) else "none",
-                        },
-                    );
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .warning,
-                        .body = "Provider switched for this run, but the selection could not be saved.",
-                    }, true);
-                } else {
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .neutral,
-                        .body = body,
-                    }, true);
-                }
-            } else {
-                var persistence = config_runtime.attemptUserPreferences(app.alloc, .{
-                    .provider = target,
-                    .model_preference = .{
-                        .provider = target,
-                        .model = provider_runtime.modelOf(app, agent),
-                    },
-                });
-                defer persistence.deinit(app.alloc);
-                switch (persistence) {
-                    .outcome => try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = body }, true),
-                    .failure => |failure| {
-                        debug_trace.logf("provider", "runtime switch persistence failed err={s}", .{@errorName(failure.err)});
-                        try app.writeDomainNotice(.{
-                            .topic = "provider",
-                            .tone = .warning,
-                            .body = "Provider switched for this run, but the selection could not be saved.",
-                        }, true);
-                    },
-                }
-            }
+            try persistAndAnnounceSwitch(app, agent, target, body);
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -1592,7 +2508,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @import("builtin").single_threaded or !@hasDecl(@TypeOf(app.auth), "beginTeamList")) {
                 return try finishTeamsForProviderPicker(app, login_flow.loadTeamSelection(app.alloc, app.auth.oauthTransport()));
             }
-            try app.auth.beginTeamList(app.alloc, .provider_picker);
+            try app.auth.beginTeamList(app.alloc, .provider_picker, teamCheckFor(app));
             return null;
         }
 
@@ -1631,8 +2547,24 @@ pub fn Runtime(comptime App: type) type {
                 }, true);
                 return .unavailable;
             }
+            try writeNoUsableTeamNotice(app, selection.teams.items);
             app.auth.adoptTeamSelection(app.alloc, &selection);
             return .ready;
+        }
+
+        /// Says when no team of a list that just loaded can serve and no
+        /// sign-in can help; the list still opens with each row's mark.
+        fn writeNoUsableTeamNotice(app: *App, teams: []const login_flow.Team) !void {
+            const body = (try noUsableTeamText(app.alloc, teams)) orelse return;
+            defer app.alloc.free(body);
+            try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = body }, true);
+        }
+
+        /// The AI Gateway request that checks each team when the list loads.
+        fn teamCheckFor(app: *App) ?auth_runtime.GatewayTeamCheck {
+            if (comptime !@hasDecl(App, "providerCatalog") or !@hasField(App, "model_cache")) return null;
+            const provider = app.providerCatalog(.gateway) orelse return null;
+            return .{ .catalog_provider = provider, .models_path = app.model_cache.models_path };
         }
 
         fn beginTeamPicker(app: *App) !void {
@@ -1642,7 +2574,7 @@ pub fn Runtime(comptime App: type) type {
             }
             // Listing teams can renew the session, and both talk to the
             // network; `collectTeamListFacts` opens the picker.
-            try app.auth.beginTeamList(app.alloc, .change_team);
+            try app.auth.beginTeamList(app.alloc, .change_team, teamCheckFor(app));
             app.shell.render_requests.request(.footer);
         }
 
@@ -1657,6 +2589,9 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("auth", "team list dropped reason=picker_closed", .{});
                 var dropped = loaded;
                 if (dropped) |*selection| selection.deinit(app.alloc) else |_| {}
+                // `teamListLoading` is true for any team list, so an open `/provider`
+                // may still show its loading line; redraw it now that the list is gone.
+                if (provider_picker_runtime.Runtime(App).hasQuery(app)) app.shell.render_requests.request(.footer);
                 return;
             }
             try finishTeamPicker(app, loaded);
@@ -1677,8 +2612,117 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer selection.deinit(app.alloc);
+            try writeNoUsableTeamNotice(app, selection.teams.items);
             app.auth.openTeamPicker(app.alloc, &selection);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// What picking row `index` of the loaded team list does, or null
+        /// when there is no such row (`team_readiness.pickPlan`).
+        pub fn teamPickPlan(app: *App, index: usize) ?team_readiness.PickPlan {
+            const selection = app.auth.loadedTeamSelection() orelse return null;
+            if (index >= selection.teams.items.len) return null;
+            return team_readiness.pickPlan(selection.teams.items[index].state);
+        }
+
+        pub const TeamPickOutcome = enum {
+            /// fx uses the team now.
+            switched,
+            /// fx did not switch, and said why, or the switch finishes later.
+            not_switched,
+            /// fx said why it cannot use the team; the list stays open.
+            refusal_shown,
+            /// fx started the team's own sign-in (`beginTeamSignIn`).
+            sign_in_started,
+        };
+
+        /// Carries out a pick of row `index` of the loaded team list. A team
+        /// fx knows it cannot use is never sent to, and a team that needs
+        /// its own sign-in starts it (`tests/tla/team_readiness/TeamPick.tla`
+        /// RefusedNeverCommitted, SsoPickStartsSignIn).
+        pub fn chooseTeam(app: *App, agent: *AppAgent, index: usize) !TeamPickOutcome {
+            const plan = teamPickPlan(app, index) orelse return .not_switched;
+            switch (plan) {
+                .switch_now, .switch_with_warning, .check_first => {
+                    return if (try applyTeamChoice(app, agent, index)) .switched else .not_switched;
+                },
+                .show_refusal => {
+                    const team = app.auth.loadedTeamSelection().?.teams.items[index];
+                    const refusal = try teamRefusalText(app.alloc, team);
+                    defer app.alloc.free(refusal);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = refusal }, true);
+                    return .refusal_shown;
+                },
+                .sign_in_to_team => {
+                    try beginTeamSignIn(app, agent, index);
+                    return .sign_in_started;
+                },
+            }
+        }
+
+        /// Starts Vercel's sign-in for row `index`, a team the fx login must
+        /// sign in to first, such as one with SAML single sign-on. The old
+        /// login stays until the new one can use the team.
+        fn beginTeamSignIn(app: *App, agent: *AppAgent, index: usize) !void {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "openTeamSignIn")) return;
+            if (pendingPromptBlocksPreparation(app, agent)) {
+                try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = provider_busy_message }, true);
+                return;
+            }
+            try app.flushBeforeBlockingExternalWork();
+            const selection = app.auth.loadedTeamSelection() orelse return;
+            if (index >= selection.teams.items.len) return;
+            const team = selection.teams.items[index];
+            // Built now: starting the sign-in frees the loaded list.
+            const notice = try teamSignInStartText(app.alloc, team);
+            defer app.alloc.free(notice);
+            var request = try auth_runtime.TeamSignInRequest.init(app.alloc, team, selection.teams.items);
+            const started = app.auth.openTeamSignIn(app.alloc, &request, teamCheckFor(app)) catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
+                debug_trace.logf("auth", "team sign-in failed to start err={s}", .{@errorName(err)});
+                try writeLoginError(app, .fx_login, err);
+                return;
+            };
+            if (!started) return;
+            app.shell.render_requests.request(.footer);
+            try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = notice });
+            if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+        }
+
+        /// Finishes a team sign-in whose new login `selection` holds: selects
+        /// the team when the worker saved the new login, else says why the
+        /// old login stays (`tests/tla/team_readiness/TeamPick.tla` SsoSuccessSelectsTeam,
+        /// OldLoginKeptOnFailedSso, SwapLossTold).
+        fn finishTeamSignIn(
+            app: *App,
+            agent: *AppAgent,
+            request: *const auth_runtime.TeamSignInRequest,
+            selection: *login_flow.TeamSelection,
+        ) !void {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "adoptTeamSelection")) return;
+            const new_teams = selection.teams.items;
+            const target_index: ?usize = for (new_teams, 0..) |team, index| {
+                if (std.mem.eql(u8, team.id, request.target.id)) break index;
+            } else null;
+            const target_now = if (target_index) |index| new_teams[index] else null;
+            const plan = team_readiness.afterTeamSignIn(if (target_now) |team| team.state else null);
+            _ = app.auth.popPickerStage(app.alloc);
+            if (!team_readiness.savesNewLogin(plan) or selection.session == null) {
+                cancelPromptRetryAfterAuth(app, agent);
+                const body = try teamSignInKeptText(app.alloc, request.target, target_now);
+                defer app.alloc.free(body);
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .@"error", .body = body });
+                return;
+            }
+            try app.auth.refreshSourceInventory(app.alloc);
+            if (try teamsLostText(app.alloc, request.old_teams.items, new_teams)) |lost| {
+                defer app.alloc.free(lost);
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = lost });
+            }
+            // A saved login means `afterTeamSignIn` found the team.
+            app.auth.adoptTeamSelection(app.alloc, selection);
+            sign_in_trace.record(.team_sso, false, "outcome=selected", .{});
+            _ = try applyTeamChoice(app, agent, target_index.?);
         }
 
         pub fn applyTeamChoice(app: *App, agent: *AppAgent, index: usize) !bool {
@@ -1699,7 +2743,10 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
-                    .body = "The selected Vercel team could not be validated. The current team is unchanged.",
+                    .body = if (err == error.NoSession)
+                        "The fx login for this team list is no longer available. Run /login to sign in again. The current team is unchanged."
+                    else
+                        "That Vercel team is no longer in the team list. Open the team list again and choose a team. The current team is unchanged.",
                 }, true);
                 return false;
             };
@@ -1714,7 +2761,7 @@ pub fn Runtime(comptime App: type) type {
                 defer settings.deinit(app.alloc);
                 try beginPreparation(app, .{
                     .intent = .{ .team = .{ .index = index, .activate_gateway = provider_runtime.providerOf(app, agent) != .gateway } },
-                    .preferred_model = io_mod.getenv("FX_MODEL") orelse settings.models.get(.gateway),
+                    .preferred_model = config_runtime.modelEnvOverride() orelse settings.models.get(.gateway),
                     .catalog_provider = catalog_provider,
                     .credits_provider = if (comptime @hasDecl(App, "providerCredits"))
                         app.providerCredits(.gateway)
@@ -1748,7 +2795,8 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_changed", .{});
                 return false;
             }
-            var validation: TeamCatalogValidation = if (task.catalog) |catalog| try validateTeamCatalog(app, catalog) else .rejected;
+            // No catalog means the request never ended with an answer.
+            var validation: TeamCatalogValidation = if (task.catalog) |catalog| try validateTeamCatalog(app, catalog) else .{ .accepted = .{ .unanswered_status = 0 } };
             defer validation.deinit(app.alloc);
             return finishTeamChoice(app, agent, request.index, validation, task, request.activate_gateway);
         }
@@ -1765,24 +2813,38 @@ pub fn Runtime(comptime App: type) type {
             if (index >= selection.teams.items.len) return false;
             const team = selection.teams.items[index];
             // Read before the choice reloads the credential.
-            const body = if (teamInUse(app, team))
-                try app.alloc.print("Using Vercel team {s} ({s}).", .{ team.name, team.slug })
-            else
-                try app.alloc.print("Changed Vercel team to {s} ({s}).", .{ team.name, team.slug });
+            const body = try teamChoiceText(app.alloc, team, teamInUse(app, team));
             defer app.alloc.free(body);
-            if (validation == .rejected or validation == .catalog_unreachable) {
+            // `closePicker` frees the team list, so each text below is built
+            // from `team` before the picker closes.
+            if (validation == .rejected) {
                 cancelPromptRetryAfterAuth(app, agent);
+                // The row now shows why, and is no longer the default.
+                selection.teams.items[index].state = validation.rejected;
+                login_flow.traceTeamCheck(index, selection.teams.items[index], 1);
+                const refusal = try teamRefusalText(app.alloc, selection.teams.items[index]);
+                defer app.alloc.free(refusal);
                 app.auth.closePicker(app.alloc);
-                try app.writeDomainNotice(.{
-                    .topic = "auth",
-                    .tone = .@"error",
-                    .body = if (validation == .catalog_unreachable)
-                        "fx couldn't connect to AI Gateway to validate the selected Vercel team. Check your network connection or firewall. The current team is unchanged."
-                    else
-                        "The selected Vercel team could not be validated for AI Gateway. The current team is unchanged.",
-                }, true);
+                try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = refusal }, true);
                 return false;
             }
+            // A switch to AI Gateway needs its model list, so without an
+            // answer fx keeps the team and the provider. Checked before the
+            // team is saved, so the saved team and the notice agree.
+            if (activate_gateway) if (validation.accepted.unanswered_status) |status| {
+                cancelPromptRetryAfterAuth(app, agent);
+                debug_trace.logf("auth", "team choice kept reason=provider_switch_unanswered http_status={d}", .{status});
+                const refusal = try login_flow.teamUnansweredSwitchText(app.alloc, team.name, status);
+                defer app.alloc.free(refusal);
+                app.auth.closePicker(app.alloc);
+                try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = refusal }, true);
+                return false;
+            };
+            const unanswered_warning = if (validation.accepted.unanswered_status) |status|
+                try login_flow.teamUnansweredText(app.alloc, team.name, status)
+            else
+                null;
+            defer if (unanswered_warning) |text| app.alloc.free(text);
 
             var selected_team = selection.select(app.alloc, index) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
@@ -1819,7 +2881,8 @@ pub fn Runtime(comptime App: type) type {
                         rememberCredentialSource(app, .fx_login);
                         app.auth.closePicker(app.alloc);
                         try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body, .detail = detail orelse "" }, true);
-                        try token_pass_check.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+                        if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
+                        try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
                         return true;
                     }
                 }
@@ -1872,7 +2935,8 @@ pub fn Runtime(comptime App: type) type {
                 .body = body,
                 .detail = detail orelse "",
             }, true);
-            try token_pass_check.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+            if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
+            try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
             try resumePromptAfterAuth(app, agent);
             return true;
         }
@@ -1905,8 +2969,8 @@ pub fn Runtime(comptime App: type) type {
                 return .{ .accepted = .{} };
             }
             const access = credentials.catalogAccessAt(candidate, io_mod.milliTimestamp());
-            if (access.authorizationCredential() == null) return .rejected;
-            const provider = app.providerCatalog(.gateway) orelse return .rejected;
+            if (access.authorizationCredential() == null) return .{ .accepted = .{ .unanswered_status = 0 } };
+            const provider = app.providerCatalog(.gateway) orelse return .{ .accepted = .{ .unanswered_status = 0 } };
             var cancelled = std.atomic.Value(bool).init(false);
             const fetched = provider.fetch(app.alloc, .{
                 .access = access,
@@ -1916,7 +2980,7 @@ pub fn Runtime(comptime App: type) type {
             }) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 debug_trace.logf("auth", "team catalog validation failed err={s}", .{@errorName(err)});
-                return .rejected;
+                return .{ .accepted = .{ .unanswered_status = 0 } };
             };
             defer if (fetched == .catalog) {
                 var owned = fetched.catalog;
@@ -1928,12 +2992,22 @@ pub fn Runtime(comptime App: type) type {
         fn validateTeamCatalog(app: *App, fetched: model_catalog.ProviderResult) std.mem.Allocator.Error!TeamCatalogValidation {
             return switch (fetched) {
                 .failure => |failure| result: {
-                    debug_trace.logf("auth", "team catalog rejected category={t}", .{failure.category});
-                    break :result if (failure.category == .transport) .catalog_unreachable else .rejected;
+                    debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+                    // The pick's request is the team's last try: a passing
+                    // failure switches with a warning, a lasting one refuses.
+                    const last_try = team_readiness.max_tries_per_team - 1;
+                    break :result switch (team_readiness.afterAnswer(last_try, auth_runtime.answerOfCatalogFailure(failure))) {
+                        .settled => |state| switch (state) {
+                            .refused => .{ .rejected = state },
+                            .busy => |busy| .{ .accepted = .{ .unanswered_status = busy.http_status } },
+                            .usable, .unchecked, .needs_team_sign_in => .{ .accepted = .{ .unanswered_status = 0 } },
+                        },
+                        .retry_after_ms => .{ .accepted = .{ .unanswered_status = 0 } },
+                    };
                 },
                 .catalog => |catalog_value| result: {
                     const catalog = catalog_value;
-                    if (catalog.items.len == 0) break :result .rejected;
+                    if (catalog.items.len == 0) break :result .{ .rejected = .{ .refused = .{ .reason = .no_models, .http_status = 200 } } };
                     var has_token_pass_marks = false;
                     for (catalog.items) |entry| {
                         if (entry.token_pass) {
@@ -2084,14 +3158,23 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        /// What a prompt waits for while a switch the person started
+        /// prepares its sign-in: a provider switch or a team switch, read
+        /// from the preparation's own intent. Null with none.
+        fn preparationWait(app: *App) ?wait.Name {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationKind")) return null;
+            return switch (app.auth.providerPreparationKind() orelse return null) {
+                .provider => .switching_provider,
+                .team => .switching_team,
+            };
+        }
+
         pub fn collectPendingPromptCredential(
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
-            if (startupCredentialPending(app)) return .pending;
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .pending;
-            }
+            if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -2106,12 +3189,12 @@ pub fn Runtime(comptime App: type) type {
             switch (refresh) {
                 .idle => {
                     return switch (app.auth.beginPromptCredentialRefresh()) {
-                        .started, .pending => .pending,
+                        .started, .pending => .{ .pending = .refreshing_sign_in },
                         .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
                         .failed => return refreshTaskUnavailable(app, agent),
                     };
                 },
-                .pending => return .pending,
+                .pending => return .{ .pending = .refreshing_sign_in },
                 .failed => |failure| {
                     _ = try recoverCredentialFailure(app, agent, failure.source, failure.err);
                     return .rejected;
@@ -2121,7 +3204,7 @@ pub fn Runtime(comptime App: type) type {
                     defer owned.deinit(app.alloc);
                     const change = app.auth.adoptPreparedCredential(app.alloc, &owned);
                     applyCredentialRefreshChange(app, change);
-                    return if (app.auth.gatewayCredential() != null) .current else .pending;
+                    return if (app.auth.gatewayCredential() != null) .current else .{ .pending = .refreshing_sign_in };
                 },
             }
         }
@@ -2130,10 +3213,8 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
-            if (startupCredentialPending(app)) return .pending;
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .pending;
-            }
+            if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -2153,7 +3234,7 @@ pub fn Runtime(comptime App: type) type {
             }
             app.auth.cancelPromptCredentialRefresh();
             return switch (app.auth.beginPromptCredentialRefresh()) {
-                .started, .pending => .pending,
+                .started, .pending => .{ .pending = .refreshing_sign_in },
                 .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
                 .failed => refreshTaskUnavailable(app, agent),
             };
@@ -2196,9 +3277,11 @@ pub fn Runtime(comptime App: type) type {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
+                .google_subscription => try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token,
                 .ai_gateway_api_key,
                 .stored_key,
+                .gemini_api_key,
                 .host_managed,
                 .configured,
                 => {},
@@ -2222,7 +3305,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state") and
                 @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue"))
             {
-                if (app.shell.worker_status_state().waitsForSignIn()) {
+                if (requestWaitsForSignIn(app, agent)) {
                     debug_trace.logf("auth", "signed in; continuing the waiting request", .{});
                     agent.worker.requestRecoveryContinue();
                 }
@@ -2232,7 +3315,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn requestWaitsForSignIn(app: *App) bool {
+        /// Whether `agent`'s own wait is for a sign-in. A view signs in for the
+        /// subagent that waits, which may be hidden, so this reads that
+        /// agent's row and never the screen's.
+        fn requestWaitsForSignIn(app: *App, agent: *AppAgent) bool {
+            if (comptime @hasDecl(App, "agentWaitsForSignIn")) return app.agentWaitsForSignIn(agent);
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForSignIn();
         }
@@ -2243,7 +3330,7 @@ pub fn Runtime(comptime App: type) type {
         /// block it.
         fn renewsWaitingRequest(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
-            return requestWaitsForSignIn(app) and provider_runtime.providerOf(app, agent).eql(provider);
+            return requestWaitsForSignIn(app, agent) and provider_runtime.providerOf(app, agent).eql(provider);
         }
 
         /// A request waits for the user to sign in again: opens the sign-in
@@ -2256,7 +3343,8 @@ pub fn Runtime(comptime App: type) type {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
-                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .host_managed, .configured => {},
+                .google_subscription => try beginGoogleSignIn(app, agent),
+                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
             }
         }
 
@@ -2288,6 +3376,16 @@ pub fn Runtime(comptime App: type) type {
             return recoverCredentialFailure(app, agent, source, err);
         }
 
+        /// The screen `agent`'s notices show on: main's, or another agent's
+        /// own view, named by its `screen_id`, which a later agent never
+        /// reuses even when it takes a closed agent's memory.
+        fn noticeScreen(app: *App, agent: *AppAgent) auth_runtime.NoticeScreen {
+            if (comptime !@hasField(App, "main_agent")) return auth_runtime.main_notice_screen;
+            if (agent == &app.main_agent) return auth_runtime.main_notice_screen;
+            if (comptime !agents.hasAgentField(App, "screen_id")) return @intFromPtr(agent);
+            return agent.screen_id;
+        }
+
         fn recoverCredentialFailure(app: *App, agent: *AppAgent, source: credentials.Source, err: anyerror) !bool {
             debug_trace.logf("auth", "prompt credential refresh failed source={t} err={s}", .{ source, @errorName(err) });
             if (config_runtime.sessionConnectionNotice(err)) |notice| {
@@ -2308,9 +3406,17 @@ pub fn Runtime(comptime App: type) type {
             const notify = !compactionOwnsCredentialFeedback(app, agent);
             const should_notify = if (app.auth.credentialSource() == source and
                 comptime @hasDecl(@TypeOf(app.auth), "recordCredentialFailure"))
-                app.auth.recordCredentialFailure(failure, .{ .notify = notify })
+                app.auth.recordCredentialFailure(failure, .{ .notify = notify, .screen = noticeScreen(app, agent) })
             else
                 notify;
+            sign_in_trace.record(.prompt, true, "outcome=credential_failed screen={s} source={t} reason={t} retryable={} err={s} notice={s}", .{
+                sign_in_trace.screenName(agent),
+                failure.source,
+                failure.reason,
+                failure.retryable(),
+                @errorName(err),
+                if (should_notify) "shown" else "not_shown",
+            });
             if (!should_notify) return false;
             const recovery = try credentialRecoveryText(app.alloc, failure);
             defer app.alloc.free(recovery);
@@ -2327,6 +3433,9 @@ pub fn Runtime(comptime App: type) type {
             alloc: std.mem.Allocator,
             failure: auth_runtime.CredentialFailure,
         ) ![]u8 {
+            if (failure.source == .google_subscription and failure.damaged_google_session) {
+                return alloc.dupe(u8, credentials.google_session_damaged_message);
+            }
             const source_label = credentials.sourceLabel(failure.source);
             return switch (failure.reason) {
                 .invalid_credential => alloc.print(
@@ -2375,6 +3484,10 @@ pub fn Runtime(comptime App: type) type {
                     error.GrokLoginTimedOut, error.LoginTimedOut => "Grok sign-in expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press Enter to retry with your current login, or run /login to sign in again.",
                     else => null,
                 },
+                .google_subscription => switch (err) {
+                    error.LoginTimedOut => "Google sign-in timed out. Your current login is unchanged. Press Enter to retry with your current login, or run /login to sign in again.",
+                    else => null,
+                },
                 else => switch (err) {
                     error.ExpiredToken, error.LoginTimedOut => "The Vercel sign-in code expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press Enter to retry with your current login, or run /login to sign in again.",
                     else => null,
@@ -2385,6 +3498,22 @@ pub fn Runtime(comptime App: type) type {
         fn writeLoginError(app: *App, source: credentials.Source, err: anyerror) !void {
             const failure = auth_runtime.classifyCredentialFailure(source, err);
             if (failure.reason == .invalid_storage or failure.reason == .persistence_uncertain) {
+                if (source == .google_subscription and err == error.GoogleClientNotConfigured) {
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = "This build has no Google client secret, so it cannot sign in with Google. Use Gemini API key.",
+                    });
+                    return;
+                }
+                if (failure.source == .google_subscription and failure.damaged_google_session) {
+                    try writeAuthNotice(app, .{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = credentials.google_session_damaged_message,
+                    });
+                    return;
+                }
                 const notice = auth_runtime.preparationFailureNotice(auth_runtime.preparationError(failure).?).?;
                 const body = try app.alloc.print("{s}: {s}", .{ credentials.sourceLabel(source), notice });
                 defer app.alloc.free(body);
@@ -2403,9 +3532,19 @@ pub fn Runtime(comptime App: type) type {
                     error.GrokLoginTimedOut, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Grok sign-in expired. The current credential is unchanged; run /login to try again." },
                     else => .{ .topic = "auth", .tone = .@"error", .body = "Grok sign-in failed. The current credential is unchanged." },
                 }
+            else if (source == .google_subscription)
+                switch (err) {
+                    error.GoogleClientNotConfigured => .{ .topic = "auth", .tone = .@"error", .body = "This build has no Google client secret, so it cannot sign in with Google. Use Gemini API key." },
+                    error.GoogleScopeMissing => .{ .topic = "auth", .tone = .@"error", .body = "Google did not grant permission to run Gemini models on your Google AI Ultra plan." },
+                    error.GoogleOAuthStateMismatch => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in could not be verified. The current credential is unchanged." },
+                    error.GoogleAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in was denied. The current credential is unchanged." },
+                    error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Google sign-in timed out. The current credential is unchanged; run /login to try again." },
+                    else => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in failed. The current credential is unchanged." },
+                }
             else switch (err) {
                 error.ClientIdMissing => .{ .topic = "auth", .tone = .@"error", .body = "fx login is not configured yet. The current credential is unchanged." },
                 error.AccessDenied => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in was denied. The current credential is unchanged." },
+                error.TeamRequestFailed => .{ .topic = "auth", .tone = .@"error", .body = "Your Vercel teams could not be loaded. The current credential is unchanged." },
                 error.ExpiredToken, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "The Vercel sign-in code expired. The current credential is unchanged; run /login to try again." },
                 else => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in failed. The current credential is unchanged." },
             };
@@ -2451,6 +3590,30 @@ test "provider preparation waits for prompt adoption and protects admitted promp
     app.agent().submission.pending.?.phase = .awaiting_auth;
     try std.testing.expect(!Runtime(FakeApp).pendingPromptBlocksPreparation(&app, (&app).agent()));
     try std.testing.expect(!Runtime(FakeApp).pendingPromptNeedsAdoption(&app, (&app).agent()));
+}
+
+test "a prompt held after a failed preparation says in /trace that it waits for a sign-in" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 7, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+
+    Runtime(TestApp).holdPromptAfterPreparationFailure(&app, (&app).agent());
+
+    try std.testing.expectEqual(.awaiting_auth, app.agent().submission.pending.?.phase);
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshot(&events));
+    try std.testing.expectEqualStrings("prompt", events[0].name());
+    try std.testing.expect(events[0].failed);
+    try std.testing.expectEqualStrings("outcome=waits_for_sign_in screen=main turn_id=7", events[0].detail());
+
+    // A prompt that is not held, such as one already queued, records nothing.
+    sign_in_trace.reset();
+    app.agent().submission.pending.?.phase = .queued;
+    Runtime(TestApp).holdPromptAfterPreparationFailure(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), sign_in_trace.snapshot(&events));
 }
 
 test "provider switch state machine no-ops rejects busy work and prepares only idle changes" {
@@ -2546,6 +3709,56 @@ test "post OAuth catalog selection keeps valid current then saved then first" {
     try std.testing.expect(selectCatalogModel(&.{}, "current", "saved") == null);
 }
 
+/// Just what a finished provider switch needs: the app's own selection, the
+/// agent on screen, and a subagent that keeps its own preferences.
+const ProviderSwitchFakeApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    main_agent: agents.Agent = .{},
+    child_agent: agents.Agent = .{},
+    screen_owner: ?*agents.Agent = null,
+    provider_selection: provider_runtime.Runtime,
+
+    fn init(alloc: std.mem.Allocator) ProviderSwitchFakeApp {
+        return .{ .alloc = alloc, .provider_selection = provider_runtime.Runtime.init(alloc) };
+    }
+
+    fn deinit(self: *ProviderSwitchFakeApp) void {
+        self.provider_selection.deinit();
+        if (self.child_agent.session_persistence.session_preferences) |*preferences| preferences.deinit(self.alloc);
+    }
+
+    pub fn agent(self: *ProviderSwitchFakeApp) *agents.Agent {
+        return &self.main_agent;
+    }
+};
+
+test "wait card: a provider switch for a subagent leaves the agent on screen's provider and model" {
+    const alloc = std.testing.allocator;
+    var app = ProviderSwitchFakeApp.init(alloc);
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    app.child_agent.role = .subagent;
+    app.child_agent.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try alloc.dupe(u8, "openai/gpt-5"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+
+    // The sign-in the card started for the subagent finished on another
+    // provider: the switch lands in that subagent's session alone.
+    try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, &app.child_agent, .codex, "codex-mini");
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, app.provider_selection.selection().provider);
+    try std.testing.expectEqualStrings("openai/gpt-5", app.provider_selection.selection().model);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, app.child_agent.session_persistence.session_preferences.?.provider);
+    try std.testing.expectEqualStrings("codex-mini", app.child_agent.session_persistence.session_preferences.?.model);
+
+    // For the agent on screen the switch lands on the app's own selection.
+    try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, &app.main_agent, .codex, "codex-mini");
+    try std.testing.expectEqual(model_provider.ProviderId.codex, app.provider_selection.selection().provider);
+    try std.testing.expectEqualStrings("codex-mini", app.provider_selection.selection().model);
+}
+
 const TestModelCache = struct {
     models_path: []const u8 = "/models",
     reset_count: usize = 0,
@@ -2553,19 +3766,45 @@ const TestModelCache = struct {
     fn reset(self: *TestModelCache) void {
         self.reset_count += 1;
     }
+
+    fn resetForProviderChange(self: *TestModelCache) void {
+        self.reset_count += 1;
+    }
 };
 
 const BusySignInAuth = struct {
     start_count: usize = 0,
+    /// Each sign-in fails to start, as when its callback port is taken.
+    fail_start: bool = false,
 
-    fn openChatGptSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+    fn start(self: *BusySignInAuth) !bool {
         self.start_count += 1;
+        if (self.fail_start) return error.AddressInUse;
         return true;
     }
 
+    fn openChatGptSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
     fn openGrokSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
-        self.start_count += 1;
-        return true;
+        return self.start();
+    }
+
+    fn openGoogleSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
+    fn openChatGptSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
+    fn openGrokSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
+    fn openGoogleSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
     }
 
     fn signInBrowserUrlAlloc(_: *BusySignInAuth, _: std.mem.Allocator) !?[]u8 {
@@ -2593,9 +3832,14 @@ const BusySignInApp = struct {
     shell: struct { render_requests: TestRenderRequests = .{} } = .{},
     notice_count: usize = 0,
     flush_count: usize = 0,
+    retry_cancel_count: usize = 0,
 
     fn deinit(self: *BusySignInApp) void {
         self.selected_model.deinit(self.alloc);
+    }
+
+    pub fn cancelPromptRetryAfterAuth(self: *BusySignInApp, _: anytype) void {
+        self.retry_cancel_count += 1;
     }
 
     fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
@@ -2625,7 +3869,7 @@ test "interactive subscription sign-in rejects active and queued work before OAu
     };
 
     for (cases) |case| {
-        inline for ([_]model_provider.ProviderId{ .codex, .grok }) |provider| {
+        inline for ([_]model_provider.ProviderId{ .codex, .grok, .google }) |provider| {
             var app: BusySignInApp = .{};
             defer app.deinit();
             app.agent().stream.active = case.stream_active;
@@ -2634,6 +3878,7 @@ test "interactive subscription sign-in rejects active and queued work before OAu
             switch (provider) {
                 .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
                 .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
+                .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
                 .gateway, .configured => unreachable,
             }
 
@@ -2644,31 +3889,52 @@ test "interactive subscription sign-in rejects active and queued work before OAu
     }
 }
 
-const TestTeam = struct {
-    name: []const u8,
-    slug: []const u8,
-};
+test "every sign-in that fails to start lets the prompts waiting for it go, a provider switch's too" {
+    const Start = enum { codex, grok, google, google_picker, codex_switch, grok_switch };
+    for (std.enums.values(Start)) |start| {
+        var app: BusySignInApp = .{};
+        defer app.deinit();
+        app.auth.fail_start = true;
 
-const test_teams = [_]TestTeam{.{
-    .name = "Vercel Labs",
-    .slug = "vercel-labs",
-}};
+        switch (start) {
+            .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
+            .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
+            .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
+            .google_picker => try Runtime(BusySignInApp).beginGoogleSignInForProviderPicker(&app, (&app).agent()),
+            .codex_switch => try Runtime(BusySignInApp).beginCodexSignInForProviderSwitch(&app, (&app).agent()),
+            .grok_switch => try Runtime(BusySignInApp).beginGrokSignInForProviderSwitch(&app, (&app).agent()),
+        }
+
+        try std.testing.expectEqual(@as(usize, 1), app.auth.start_count);
+        // The waiting prompt and the prompts held behind it leave, with one counted notice.
+        try std.testing.expectEqual(@as(usize, 1), app.retry_cancel_count);
+        // The sign-in's own error.
+        try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    }
+}
 
 const TestSelectedTeam = struct {
     fn deinit(_: *TestSelectedTeam, _: std.mem.Allocator) void {}
 };
 
 const TestTeamSelection = struct {
+    /// The rows `teams.items` shows; `TestAuth.loadedTeamSelection` points
+    /// it here, so a test can change a row's state.
+    rows: [1]login_flow.Team = .{testTeam("team_labs", "vercel-labs", "Vercel Labs", .unchecked)},
     teams: struct {
-        items: []const TestTeam = &test_teams,
+        items: []login_flow.Team = &.{},
     } = .{},
     select_count: usize = 0,
+    /// When set, `validationCredential` fails with it, as the real team
+    /// list does when its login is gone or the row is stale.
+    validation_error: ?error{ NoSession, InvalidTeamSelection } = null,
 
     fn validationCredential(
         self: *const TestTeamSelection,
         alloc: std.mem.Allocator,
         index: usize,
     ) !credentials.Credential {
+        if (self.validation_error) |err| return err;
         if (index >= self.teams.items.len) return error.InvalidTeamSelection;
         return .{
             .token = try alloc.dupe(u8, "candidate-token"),
@@ -2689,10 +3955,15 @@ const TestTeamSelection = struct {
 };
 
 const TestAuth = struct {
+    /// Finished revocations that `takeRemoteRevocation` hands out, in order.
+    revocation_outcomes: [4]?auth_runtime.RemoteRevocationOutcome = @splat(null),
+    /// What `takeKeptSignOutsDropped` hands out once.
+    kept_sign_outs_dropped: u32 = 0,
     startup_pending: bool = false,
     select_result: ?bool = false,
     sign_in_transition: login_flow.SignInTransition = .none,
     logout_changed: bool = false,
+    logout_reconcile_error: ?anyerror = null,
     refresh_change: auth_transition.CredentialChange = .none,
     refresh_error: ?anyerror = null,
     selected_source: ?credentials.Source = null,
@@ -2702,7 +3973,7 @@ const TestAuth = struct {
     logout_reconcile_count: usize = 0,
     source_inventory_refresh_count: usize = 0,
     credential_failure: ?auth_runtime.CredentialFailure = null,
-    credential_notice_claimed: bool = false,
+    credential_notice_screens: auth_runtime.NoticeScreens = .{},
     picker_opened: bool = false,
     picker_provider: model_provider.ProviderId = .gateway,
     picker_closed: bool = false,
@@ -2721,10 +3992,39 @@ const TestAuth = struct {
     sign_in_code_toggle_succeeds: bool = true,
     sign_in_code_submit_count: usize = 0,
     sign_in_code_submit_succeeds: bool = true,
+    sign_in_code_submit_error: ?anyerror = null,
+    api_key_entry_active: bool = false,
+    api_key_save_count: usize = 0,
+    google_logout_reconcile_count: usize = 0,
+    remote_revocation_count: usize = 0,
     inventory_refresh_action: ?auth_runtime.InventoryRefreshAction = null,
     inventory_refresh_fails: bool = false,
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
+    provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
+
+    pub fn providerPreparationPending(self: *const TestAuth) bool {
+        return self.provider_preparation != null;
+    }
+
+    pub fn providerPreparationKind(self: *const TestAuth) ?auth_runtime.ProviderPreparationKind {
+        return self.provider_preparation;
+    }
+
+    fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
+        for (&self.revocation_outcomes) |*slot| {
+            if (slot.*) |outcome| {
+                slot.* = null;
+                return outcome;
+            }
+        }
+        return null;
+    }
+
+    fn takeKeptSignOutsDropped(self: *TestAuth) u32 {
+        defer self.kept_sign_outs_dropped = 0;
+        return self.kept_sign_outs_dropped;
+    }
 
     fn credentialSource(self: *const TestAuth) ?credentials.Source {
         return self.active_source;
@@ -2802,6 +4102,14 @@ const TestAuth = struct {
         return self.openSignInPicker(alloc);
     }
 
+    fn openGoogleSignInPickerFromRoot(self: *TestAuth, alloc: std.mem.Allocator) !bool {
+        return self.openSignInPicker(alloc);
+    }
+
+    fn openGoogleSignInPickerForProviderSwitch(self: *TestAuth, alloc: std.mem.Allocator) !bool {
+        return self.openSignInPicker(alloc);
+    }
+
     fn signInCodeEntryActive(self: *const TestAuth) bool {
         return self.sign_in_code_entry_active;
     }
@@ -2815,6 +4123,7 @@ const TestAuth = struct {
 
     fn submitSignInCode(self: *TestAuth, _: std.mem.Allocator) !bool {
         self.sign_in_code_submit_count += 1;
+        if (self.sign_in_code_submit_error) |err| return err;
         return self.sign_in_code_submit_succeeds;
     }
 
@@ -2838,8 +4147,8 @@ const TestAuth = struct {
         return false;
     }
 
-    fn apiKeyEntryActive(_: *const TestAuth) bool {
-        return false;
+    fn apiKeyEntryActive(self: *const TestAuth) bool {
+        return self.api_key_entry_active;
     }
 
     fn deleteApiKeyByte(_: *TestAuth) bool {
@@ -2850,17 +4159,19 @@ const TestAuth = struct {
         return false;
     }
 
-    pub fn pickerView(_: *const TestAuth) auth_runtime.PickerView {
+    pub fn pickerView(self: *const TestAuth) auth_runtime.PickerView {
         return .{
             .active = false,
             .available_sources = .empty,
             .selected_choice = null,
             .active_source = null,
             .include_skip = false,
+            .api_key_mask_count = if (self.api_key_entry_active) 1 else 0,
         };
     }
 
-    fn beginApiKeySave(_: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+        self.api_key_save_count += 1;
         return .empty;
     }
 
@@ -2902,7 +4213,20 @@ const TestAuth = struct {
 
     fn reconcileAfterFxLoginLogout(self: *TestAuth, _: std.mem.Allocator) !bool {
         self.logout_reconcile_count += 1;
+        if (self.logout_reconcile_error) |err| return err;
         return self.logout_changed;
+    }
+
+    pub fn reconcileAfterGoogleLogout(self: *TestAuth, _: std.mem.Allocator) !bool {
+        self.google_logout_reconcile_count += 1;
+        return self.logout_changed;
+    }
+
+    pub fn beginRemoteRevocation(self: *TestAuth, target: auth_runtime.RemoteRevocation, _: ?pending_revocation.Lease) bool {
+        var owned = target;
+        owned.deinit();
+        self.remote_revocation_count += 1;
+        return true;
     }
 
     fn refreshSourceInventory(self: *TestAuth, _: std.mem.Allocator) !void {
@@ -2938,7 +4262,7 @@ const TestAuth = struct {
     pub fn recordCredentialFailure(
         self: *TestAuth,
         failure: auth_runtime.CredentialFailure,
-        options: struct { notify: bool = true },
+        options: struct { notify: bool = true, screen: auth_runtime.NoticeScreen = auth_runtime.main_notice_screen },
     ) bool {
         const same_failure = if (self.credential_failure) |current|
             current.source == failure.source and current.reason == failure.reason
@@ -2946,10 +4270,10 @@ const TestAuth = struct {
             false;
         if (!same_failure) {
             self.credential_failure = failure;
-            self.credential_notice_claimed = false;
+            self.credential_notice_screens = .{};
         }
-        if (!options.notify or self.credential_notice_claimed) return false;
-        self.credential_notice_claimed = true;
+        if (!options.notify or self.credential_notice_screens.contains(options.screen)) return false;
+        self.credential_notice_screens.add(options.screen);
         return true;
     }
 
@@ -2967,6 +4291,7 @@ const TestAuth = struct {
     }
 
     fn loadedTeamSelection(self: *TestAuth) ?*TestTeamSelection {
+        self.team_selection.teams.items = &self.team_selection.rows;
         return &self.team_selection;
     }
 
@@ -2991,6 +4316,46 @@ const TestRenderRequests = struct {
         self.footer_requested = true;
     }
 };
+
+const LogoutCommandArgs = struct {
+    provider: ?model_provider.ProviderId = null,
+    disconnect: bool = false,
+};
+
+const LogoutCommandFlag = enum { disconnect };
+const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, builtin_commands.google_logout_options);
+
+fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutCommandArgs {
+    var tokens: std.ArrayList([:0]const u8) = .empty;
+    defer {
+        for (tokens.items) |tok| alloc.free(tok);
+        tokens.deinit(alloc);
+    }
+    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
+    while (it.next()) |word| {
+        if (tokens.items.len >= 4) return error.InvalidLogoutArgs;
+        try tokens.append(alloc, try alloc.dupeSentinel(u8, word, 0));
+    }
+    var parsed: LogoutCommandArgs = .{};
+    var provider_arg: ?[]const u8 = null;
+    var parser: cli_flags.Parser = .init(builtin_commands.google_logout_options, tokens.items);
+    while (parser.next() catch return error.InvalidLogoutArgs) |item| switch (item) {
+        .positional => |arg| {
+            if (provider_arg != null) return error.InvalidLogoutArgs;
+            provider_arg = arg;
+        },
+        .option => |match| switch (logout_command_flag_ids[match.index].?) {
+            .disconnect => parsed.disconnect = true,
+        },
+    };
+    if (provider_arg) |name| {
+        parsed.provider = provider_catalog.parse(name) orelse return error.InvalidLogoutArgs;
+    }
+    if (parsed.disconnect and parsed.provider != null and parsed.provider.? != .google) {
+        return error.DisconnectNeedsGoogle;
+    }
+    return parsed;
+}
 
 const TestUrlOpener = struct {
     calls: usize = 0,
@@ -3036,6 +4401,12 @@ const TestApp = struct {
             fn queuedPromptCount(self: @This()) usize {
                 return self.queued_prompts;
             }
+
+            fn tryHoldTurnStart(_: @This()) bool {
+                return true;
+            }
+
+            fn releaseTurnStartHold(_: @This()) void {}
         } = .{},
     } = .{},
     selected_provider: model_provider.ProviderId = .gateway,
@@ -3050,6 +4421,9 @@ const TestApp = struct {
     last_preference_source: ?credentials.Source = null,
     preference_write_succeeds: bool = true,
     team_catalog_accepted: bool = true,
+    /// Replaces the failure a refused catalog answers with.
+    team_catalog_failure: ?model_catalog.Failure = null,
+    team_catalog_fetches: usize = 0,
     shell: struct {
         render_requests: TestRenderRequests = .{},
     } = .{},
@@ -3090,8 +4464,9 @@ const TestApp = struct {
 
     fn fetchTestCatalog(raw: ?*anyopaque, _: std.mem.Allocator, _: model_catalog.FetchInput) std.mem.Allocator.Error!model_catalog.ProviderResult {
         const self: *TestApp = @ptrCast(@alignCast(raw.?));
+        self.team_catalog_fetches += 1;
         if (!self.team_catalog_accepted) {
-            return .{ .failure = .{ .category = .authentication } };
+            return .{ .failure = self.team_catalog_failure orelse .{ .category = .authentication } };
         }
         var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
         errdefer model_catalog.freeModelCatalog(self.alloc, &entries);
@@ -3146,15 +4521,15 @@ test "provider picker preserves type-ahead cursor undo and dismissal through inv
         }
         const prefix = if (login) picker_state.login_prefix else picker_state.provider_prefix;
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
-        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         _ = app.input_runtime.edit_state.setCursor(prefix.len + 2);
-        app.input_runtime.picker.dismissInlinePicker(.provider);
+        app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
 
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings(if (login) "/login codex" else "/provider codex", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(prefix.len + 2, app.input_runtime.edit_state.cursor);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expect(try app.input_runtime.undoState().undo(app.alloc));
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
     }
@@ -3173,7 +4548,7 @@ test "provider inventory completion does not reclaim a changed composer" {
 
         try std.testing.expectEqualStrings("/model other", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 8), app.input_runtime.edit_state.cursor);
-        try std.testing.expect(!app.input_runtime.picker.isInlinePickerSuppressed(.provider));
+        try std.testing.expect(!app.input_runtime.picker.isInlinePickerHidden(&app.input_runtime.edit_state));
     }
 }
 
@@ -3191,7 +4566,7 @@ test "provider picker repeated opening preserves input while inventory is pendin
     var app: TestApp = .{};
     defer app.deinit();
     try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
-    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
 
     try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 1), app.auth.source_inventory_refresh_count);
@@ -3206,14 +4581,14 @@ test "provider picker stays dismissed when work starts during inventory refresh"
         var app: TestApp = .{};
         defer app.deinit();
         try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
-        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         app.agent().stream.active = active;
         app.agent().worker.queued_prompts = if (active) 0 else 1;
 
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     }
 }
@@ -3296,13 +4671,13 @@ test "login inventory failure leaves the picker closed and reports one error" {
     app.auth.inventory_refresh_fails = true;
 
     try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
-    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
     try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
     try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
     try std.testing.expect(!app.auth.picker_opened);
     try std.testing.expectEqualStrings("/login codex", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     try std.testing.expect(std.mem.find(
         u8,
@@ -3364,19 +4739,23 @@ test "interactive hidden manual code paste reveals entry for the paste owner" {
     app.auth.sign_in_entry_active = true;
 
     try std.testing.expect(!Runtime(TestApp).routeAuthPickerEscapeAction(&app, .paste_start));
+    try std.testing.expectEqual(@as(usize, 0), app.auth.sign_in_code_toggle_count);
+    Runtime(TestApp).openCodeEntryForPaste(&app);
 
     try std.testing.expectEqual(@as(usize, 1), app.auth.sign_in_code_toggle_count);
     try std.testing.expect(app.auth.sign_in_code_entry_active);
     try std.testing.expect(app.shell.render_requests.footer_requested);
 }
 
-test "interactive sign-in without manual fallback consumes hidden paste" {
+test "interactive sign-in without manual fallback takes no paste start as its key" {
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.sign_in_entry_active = true;
     app.auth.sign_in_code_toggle_succeeds = false;
 
-    try std.testing.expect(Runtime(TestApp).routeAuthPickerEscapeAction(&app, .paste_start));
+    // The paste is captured whole for the sign-in, which drops its text.
+    try std.testing.expect(!Runtime(TestApp).routeAuthPickerEscapeAction(&app, .paste_start));
+    Runtime(TestApp).openCodeEntryForPaste(&app);
 
     try std.testing.expectEqual(@as(usize, 1), app.auth.sign_in_code_toggle_count);
     try std.testing.expect(!app.auth.sign_in_code_entry_active);
@@ -3395,6 +4774,39 @@ test "interactive manual code entry never reopens the browser on empty submit" {
 
     try std.testing.expectEqual(@as(usize, 1), app.auth.sign_in_code_submit_count);
     try std.testing.expectEqual(@as(usize, 0), app.test_url_opener.calls);
+}
+
+test "sign-in and API key entries submit on Enter only, not on Ctrl+J" {
+    const route = Runtime(TestApp).routeAuthPickerByte;
+
+    // The browser prompt opens the browser on Enter.
+    var browser: TestApp = .{};
+    defer browser.deinit();
+    browser.auth.sign_in_entry_active = true;
+    browser.auth.sign_in_url = "https://issuer.test/authorize";
+    try std.testing.expect(try route(&browser, (&browser).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), browser.test_url_opener.calls);
+    try std.testing.expect(try route(&browser, (&browser).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), browser.test_url_opener.calls);
+
+    // The sign-in code entry submits its code on Enter.
+    var code: TestApp = .{};
+    defer code.deinit();
+    code.auth.sign_in_entry_active = true;
+    code.auth.sign_in_code_entry_active = true;
+    try std.testing.expect(try route(&code, (&code).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), code.auth.sign_in_code_submit_count);
+    try std.testing.expect(try route(&code, (&code).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), code.auth.sign_in_code_submit_count);
+
+    // The API key entry saves its key on Enter.
+    var key: TestApp = .{};
+    defer key.deinit();
+    key.auth.api_key_entry_active = true;
+    try std.testing.expect(try route(&key, (&key).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), key.auth.api_key_save_count);
+    try std.testing.expect(try route(&key, (&key).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), key.auth.api_key_save_count);
 }
 
 test "interactive sign-in preserves manual fallback when the host launcher fails" {
@@ -3579,6 +4991,46 @@ test "cancelled login and rejected API key do not persist a source" {
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
 }
 
+test "gemini API key save writes notice, remembers gemini_api_key preference, and reports store failure" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.active_source = .gemini_api_key;
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gemini_saved = true });
+    try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.last_preference_source);
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.reset_count);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Gemini API key saved.") != null);
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .gemini_store_failed);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not save the Gemini API key") != null);
+}
+
+test "logout google removes the stored Gemini key and prints a one-line notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+
+    try gemini_api_key.save(alloc, "AIza-logout-test-key");
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.active_source = .gemini_api_key;
+
+    try Runtime(TestApp).logoutGoogle(&app, (&app).agent());
+    try std.testing.expect((try gemini_api_key.load(alloc)) == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Signed out of Google.") != null);
+
+    try Runtime(TestApp).logoutGoogle(&app, (&app).agent());
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "No Google API key found.") != null);
+}
+
 test "team source load failure preserves the environment source and preference" {
     var app: TestApp = .{};
     defer app.deinit();
@@ -3601,8 +5053,117 @@ test "team catalog rejection preserves the previous authority before commit" {
     try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "could not be validated") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel Labs (vercel-labs) cannot use AI Gateway: AI Gateway did not accept this login for the team (HTTP 401).") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team") == null);
+    // The row now says why, so the list never offers it again as is.
+    try std.testing.expectEqualDeep(
+        team_readiness.State{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
+        app.auth.team_selection.rows[0].state,
+    );
+}
+
+test "a team pick whose login or row is gone says what to do and keeps the team" {
+    const Case = struct { err: error{ NoSession, InvalidTeamSelection }, want: []const u8 };
+    for ([_]Case{
+        .{ .err = error.NoSession, .want = "The fx login for this team list is no longer available. Run /login to sign in again. The current team is unchanged.\n" },
+        .{ .err = error.InvalidTeamSelection, .want = "That Vercel team is no longer in the team list. Open the team list again and choose a team. The current team is unchanged.\n" },
+    }) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.team_selection.validation_error = case.err;
+
+        try std.testing.expect(!try Runtime(TestApp).applyTeamChoice(&app, (&app).agent(), 0));
+
+        try std.testing.expect(app.auth.picker_closed);
+        try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+        try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+        try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+        try std.testing.expectEqualStrings(case.want, app.transcript.items);
+    }
+}
+
+test "a cancelled sign-in's revocation says nothing, and a logout's failure still warns" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.revocation_outcomes = .{
+        .{ .source = .google_subscription, .failed = false, .retry_kept = false, .quiet = true },
+        .{ .source = .chatgpt_subscription, .failed = true, .retry_kept = true, .quiet = true },
+        null,
+        null,
+    };
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings("", app.transcript.items);
+
+    app.auth.revocation_outcomes[0] = .{ .source = .chatgpt_subscription, .failed = true, .retry_kept = false };
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings("The local Codex session was removed, but remote revocation could not be confirmed.\n", app.transcript.items);
+}
+
+test "kept sign-outs the start retry dropped are told once" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings("", app.transcript.items);
+
+    app.auth.kept_sign_outs_dropped = 2;
+    const told = "2 earlier sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings(told, app.transcript.items);
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings(told, app.transcript.items);
+}
+
+test "a pick of a team fx knows it cannot use says why and sends no request" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.team_selection.rows[0].state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } };
+
+    const outcome = try Runtime(TestApp).chooseTeam(&app, (&app).agent(), 0);
+
+    try std.testing.expectEqual(Runtime(TestApp).TeamPickOutcome.refusal_shown, outcome);
+    try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+    try std.testing.expect(!app.auth.picker_closed);
+    try std.testing.expectEqualStrings(
+        "Vercel Labs (vercel-labs) cannot use AI Gateway: this login has no access to the team (HTTP 403). Choose another team, or ask a team owner for access.\n",
+        app.transcript.items,
+    );
+}
+
+test "a pick of a team that needs its own sign-in sends no model request and selects nothing" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.team_selection.rows[0].state = .{ .needs_team_sign_in = .{ .saml = true } };
+
+    const outcome = try Runtime(TestApp).chooseTeam(&app, (&app).agent(), 0);
+
+    try std.testing.expectEqual(Runtime(TestApp).TeamPickOutcome.sign_in_started, outcome);
+    try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+}
+
+test "a team pick that AI Gateway does not answer switches and warns, and keeps the row usable" {
+    for ([_]model_catalog.Failure{
+        .{ .category = .gateway_unavailable, .http_status = @fromBackingInt(@intCast(503)) },
+        .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) },
+        .{ .category = .transport },
+    }) |failure| {
+        var app: TestApp = .{ .team_catalog_accepted = false, .team_catalog_failure = failure };
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(TestApp).applyTeamChoice(&app, (&app).agent(), 0));
+
+        try std.testing.expectEqual(@as(usize, 1), app.auth.team_selection.select_count);
+        try std.testing.expectEqual(credentials.Source.fx_login, app.auth.active_source.?);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team to Vercel Labs (vercel-labs).") != null);
+        const warning = if (failure.http_status) |status|
+            try app.alloc.print("AI Gateway did not answer for Vercel Labs (HTTP {d}). fx switched to it and retries on your next prompt.", .{@backingInt(status)})
+        else
+            try app.alloc.dupe(u8, "fx could not reach AI Gateway to check Vercel Labs.");
+        defer app.alloc.free(warning);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, warning) != null);
+    }
 }
 
 test "prompt credential prewarm ignores the previous provider credential" {
@@ -3685,6 +5246,45 @@ test "logout durability failure still reconciles live auth" {
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not confirm durable fx logout.") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, login_flow.remote_revocation_warning) != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "current source is unchanged") == null);
+}
+
+test "a logout that fails before its revocation starts gives the lease back, so a retry while the TUI stays open sends it" {
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("access-secret", "team-id", stored_login_testing.far_future_ms);
+
+    // `/logout` keeps the fx login, leased to this fx, then fails before it
+    // starts the revocation.
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.logout_reconcile_error = error.TestLogoutStepFailed;
+    try std.testing.expectError(error.TestLogoutStepFailed, Runtime(TestApp).logoutFxLogin(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.auth.remote_revocation_count);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"refresh"});
+
+    // The TUI stays open. A retry, as another fx's `fx login` runs, finds no
+    // live lease on it and sends it.
+    const Issuer = struct {
+        revocations: usize = 0,
+        fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, request.url, "/.well-known/") != null) return .{ .disposition = .accepted, .body = try a.dupe(u8,
+                \\{"issuer":"https://vercel.com","device_authorization_endpoint":"https://vercel.com/device","token_endpoint":"https://vercel.com/token","revocation_endpoint":"https://vercel.com/revoke"}
+            ) };
+            self.revocations += 1;
+            return .{ .disposition = .accepted, .body = try a.dupe(u8, "{}") };
+        }
+    };
+    var issuer: Issuer = .{};
+    const retried = login_flow.retryKeptSignOuts(alloc, .{ .context = &issuer, .execute_fn = Issuer.execute }, null);
+    try std.testing.expectEqual(@as(usize, 1), retried.revoked);
+    // The refresh token and the access token.
+    try std.testing.expectEqual(@as(usize, 2), issuer.revocations);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{});
 }
 
 test "prompt credential refresh failure is recoverable and detail-free" {
@@ -3842,6 +5442,21 @@ test "a session whose custom connection changed says what to do instead of offer
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "retry") == null);
 }
 
+test "a resumed session whose custom connection changed or was removed names that, not a refresh failure" {
+    const alloc = std.testing.allocator;
+    const failures = [_]anyerror{ error.ConfiguredProviderChanged, error.ConfiguredProviderRemoved };
+    for (failures) |err| {
+        const text = try Runtime(TestApp).credentialFailureText(alloc, .{ .source = .configured, .err = err });
+        defer alloc.free(text);
+        const want = switch (err) {
+            error.ConfiguredProviderChanged => "configured provider: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
+            error.ConfiguredProviderRemoved => "configured provider: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.",
+            else => unreachable,
+        };
+        try std.testing.expectEqualStrings(want, text);
+    }
+}
+
 test "manual compaction credential failure leaves feedback to its lifecycle owner" {
     var app: TestApp = .{};
     defer app.deinit();
@@ -3954,7 +5569,7 @@ test "retrying a refreshable source after a non-retryable failure refreshes in t
         app.auth.prompt_refresh_start = .started;
 
         try std.testing.expectEqual(
-            PendingPromptCredentialReadiness.pending,
+            PendingPromptCredentialReadiness{ .pending = .refreshing_sign_in },
             try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()),
         );
         try std.testing.expectEqual(@as(usize, 0), app.auth.refresh_count);
@@ -4068,14 +5683,34 @@ const StartupCredentialApp = struct {
     }
 };
 
+test "a prompt waits while a provider or team switch the person started prepares its sign-in, and says which" {
+    const cases = [_]struct { kind: auth_runtime.ProviderPreparationKind, name: wait.Name }{
+        .{ .kind = .provider, .name = .switching_provider },
+        .{ .kind = .team, .name = .switching_team },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.active_source = null;
+        app.auth.provider_preparation = case.kind;
+
+        const switching: PendingPromptCredentialReadiness = .{ .pending = case.name };
+        try std.testing.expectEqual(switching, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expect(!app.auth.picker_opened);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+    }
+}
+
 test "prompts wait while the launch credential is still loading" {
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.active_source = null;
     app.auth.startup_pending = true;
 
-    try std.testing.expectEqual(PendingPromptCredentialReadiness.pending, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
-    try std.testing.expectEqual(PendingPromptCredentialReadiness.pending, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+    const reading: PendingPromptCredentialReadiness = .{ .pending = .reading_keychain };
+    try std.testing.expectEqual(reading, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expectEqual(reading, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
     try std.testing.expect(!app.auth.picker_opened);
     try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
 }
@@ -4171,4 +5806,674 @@ test "quitting during the launch lookup waits for its worker" {
     try std.testing.expect(auth.beginStartupCredentialLoad(.{ .provider = .gateway, .preferred = .ai_gateway_api_key }));
     auth.deinit(alloc);
     try std.testing.expect(!auth.startupCredentialPending());
+}
+
+test "parseLogoutCommandArgs parses google --disconnect and rejects invalid flags" {
+    const alloc = std.testing.allocator;
+    const g_disconnect = try parseLogoutCommandArgs(alloc, "google --disconnect");
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .google), g_disconnect.provider);
+    try std.testing.expect(g_disconnect.disconnect);
+
+    const g_plain = try parseLogoutCommandArgs(alloc, "google");
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .google), g_plain.provider);
+    try std.testing.expect(!g_plain.disconnect);
+
+    const empty = try parseLogoutCommandArgs(alloc, "   ");
+    try std.testing.expect(empty.provider == null);
+    try std.testing.expect(!empty.disconnect);
+
+    try std.testing.expectError(error.DisconnectNeedsGoogle, parseLogoutCommandArgs(alloc, "codex --disconnect"));
+    try std.testing.expectError(error.InvalidLogoutArgs, parseLogoutCommandArgs(alloc, "google --bogus"));
+}
+
+test "Google sign-in code entry warns on state mismatch and keeps entry open" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_entry_active = true;
+    app.auth.sign_in_code_entry_active = true;
+    app.auth.sign_in_code_submit_error = error.GoogleOAuthStateMismatch;
+
+    try std.testing.expect(try Runtime(TestApp).routeAuthPickerByte(&app, (&app).agent(), '\r'));
+    try std.testing.expect(app.auth.sign_in_entry_active);
+    try std.testing.expect(app.auth.sign_in_code_entry_active);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "different sign-in attempt") != null);
+}
+
+test "logout google reconciles auth and starts remote revocation when Gemini key delete fails" {
+    const dpop = @import("../auth/dpop.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+
+    const saveAccount = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+            const kp = try dpop.keyPairFromSeed(seed);
+            const encoded_key = try dpop.encodeSecretKeyAlloc(a, kp);
+            defer a.free(encoded_key);
+
+            var mutation = try google_session.beginMutation(a);
+            defer mutation.deinit(a);
+            var record = google_session.Record{};
+            defer record.deinit(a);
+            try record.upsertAccount(a, .{
+                .subject = "sub-1",
+                .email = "u@example.com",
+                .client_id = "cid",
+                .refresh_token = "1//refresh-secret",
+                .refresh_token_expires_at_s = 1_900_000_000,
+                .access_token = "ya29.access",
+                .access_token_expires_at_s = 1_900_000_000,
+                .dpop_private_key = encoded_key,
+                .dpop_nonce = null,
+                .granted_scopes = &.{"openid"},
+            }, true);
+            try mutation.save(a, record);
+        }
+    }.run;
+
+    // 1. --disconnect: removes Google session, reconciles auth, starts remote revoke, reports failure accurately.
+    try saveAccount(alloc);
+    // Make deleting gemini-api-key fail even under root by placing a directory at its path
+    // after saveAccount creates .fx with private 0o700 permissions.
+    try tmp.dir.createDirPath(std.testing.io, ".fx/gemini-api-key");
+    var disconnect_app: TestApp = .{};
+    defer disconnect_app.deinit();
+    disconnect_app.auth.active_source = .google_subscription;
+    disconnect_app.auth.logout_changed = true;
+
+    try Runtime(TestApp).logoutGoogleWithOptions(&disconnect_app, (&disconnect_app).agent(), true);
+    try std.testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    try std.testing.expectEqual(@as(usize, 1), disconnect_app.auth.google_logout_reconcile_count);
+    try std.testing.expectEqual(@as(usize, 1), disconnect_app.auth.remote_revocation_count);
+    try std.testing.expect(std.mem.find(u8, disconnect_app.transcript.items, "Could not durably remove saved Gemini API key.") != null);
+    try std.testing.expect(std.mem.find(u8, disconnect_app.transcript.items, "The current source is unchanged.") == null);
+
+    // 2. Local /logout google: removes Google session, reconciles auth, reports failure accurately.
+    try saveAccount(alloc);
+    var local_app: TestApp = .{};
+    defer local_app.deinit();
+    local_app.auth.active_source = .google_subscription;
+    local_app.auth.logout_changed = true;
+
+    try Runtime(TestApp).logoutGoogleWithOptions(&local_app, (&local_app).agent(), false);
+    try std.testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    try std.testing.expectEqual(@as(usize, 1), local_app.auth.google_logout_reconcile_count);
+    try std.testing.expect(std.mem.find(u8, local_app.transcript.items, "Could not durably remove saved Gemini API key.") != null);
+    try std.testing.expect(std.mem.find(u8, local_app.transcript.items, "The current source is unchanged.") == null);
+}
+
+test "gemini API key save switches to Google and persists preference despite damaged Google sign-in" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+
+    try gemini_api_key.save(alloc, "AIza-saved-gemini-key");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/google-auth.json",
+        .data = "not-valid-google-session",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+
+    const GeminiSwitchApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        auth: auth_runtime.Runtime = .{},
+        provider_selection: provider_runtime.Runtime,
+        workspace_root: []const u8,
+        main_agent: struct {
+            submission: @import("input_submit_runtime.zig").State = .{},
+            stream: struct { active: bool = false } = .{},
+            worker: struct {
+                fn queuedPromptCount(_: @This()) usize {
+                    return 0;
+                }
+            } = .{},
+        } = .{},
+        model_cache: struct {
+            alloc: std.mem.Allocator,
+            models_path: []const u8 = "/models",
+            resets: usize = 0,
+
+            fn reset(self: *@This()) void {
+                self.resets += 1;
+            }
+
+            fn resetForProviderChange(self: *@This()) void {
+                self.resets += 1;
+            }
+
+            fn adoptOwnedCatalog(
+                self: *@This(),
+                _: credentials.CatalogAccess,
+                catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
+                _: bool,
+                _: model_provider.ProviderId,
+            ) void {
+                model_catalog.freeModelCatalog(self.alloc, catalog);
+                catalog.* = .empty;
+            }
+        },
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+        transcript: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.auth.deinit(self.alloc);
+            self.provider_selection.deinit();
+            self.transcript.deinit(self.alloc);
+        }
+
+        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            try self.transcript.appendSlice(self.alloc, notice.body);
+            try self.transcript.append(self.alloc, '\n');
+        }
+
+        fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+
+        fn urlOpener(_: *@This()) host.UrlOpener {
+            return host.unavailable_url_opener;
+        }
+
+        pub fn startModelCacheWarmup(_: *@This()) void {}
+
+        pub fn providerCatalog(self: *@This(), _: model_provider.ProviderId) ?model_catalog.Provider {
+            return .{ .context = self, .fetch_fn = fetchCatalog };
+        }
+
+        fn fetchCatalog(
+            raw: ?*anyopaque,
+            a: std.mem.Allocator,
+            _: model_catalog.FetchInput,
+        ) std.mem.Allocator.Error!model_catalog.ProviderResult {
+            _ = raw;
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            try entries.append(a, .{
+                .id = try a.dupe(u8, "gemini-4-hydrogen"),
+                .model_type = try a.dupe(u8, "language"),
+            });
+            return .{ .catalog = entries };
+        }
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+
+    var app = GeminiSwitchApp{
+        .provider_selection = provider_runtime.Runtime.init(alloc),
+        .workspace_root = home,
+        .model_cache = .{ .alloc = alloc },
+    };
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "grok-4.7");
+
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = true });
+    var waited_ms: usize = 0;
+    while (app.auth.provider_preparation) |task| : (waited_ms += 1) {
+        if (task.done.load(.acquire)) break;
+        if (waited_ms >= 5000) return error.TestProviderPreparationTimedOut;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    try Runtime(GeminiSwitchApp).collectProviderPreparationFacts(&app, app.agent());
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Your saved Google sign-in is damaged.") == null);
+    try std.testing.expectEqual(model_provider.ProviderId.google, app.provider_selection.selection().provider);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.auth.credentialSource());
+
+    var settings = try config_runtime.loadMergedSettings(alloc, home);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), settings.credential_source);
+
+    // Even when a valid Google plan session is also present on disk, the next
+    // resolve and provider selection keep the remembered `.gemini_api_key` choice.
+    const dpop = @import("../auth/dpop.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
+    try tmp.dir.deleteFile(std.testing.io, ".fx/google-auth.json");
+    {
+        const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+        const kp = try dpop.keyPairFromSeed(seed);
+        const encoded_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+        defer alloc.free(encoded_key);
+        const now_s = @divFloor(io_mod.milliTimestamp(), 1000);
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "sub-plan-1",
+            .email = "u@example.com",
+            .client_id = "cid",
+            .refresh_token = "1//refresh-secret",
+            .refresh_token_expires_at_s = now_s + 86_400,
+            .access_token = "ya29.plan-access",
+            .access_token_expires_at_s = now_s + 3_600,
+            .dpop_private_key = encoded_key,
+            .dpop_nonce = null,
+            .granted_scopes = &.{"openid"},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
+    var resolved = try credentials.resolveForProvider(
+        alloc,
+        oauth_transport.unavailable_provider,
+        native_secret_store.provider,
+        .stored,
+        .google,
+        settings.credential_source,
+    );
+    defer if (resolved.credential) |*cred| cred.deinit(alloc);
+    try std.testing.expect(resolved.credential != null);
+    try std.testing.expectEqual(credentials.Source.gemini_api_key, resolved.credential.?.source);
+    try std.testing.expectEqualStrings("AIza-saved-gemini-key", resolved.credential.?.token);
+
+    var app2 = GeminiSwitchApp{
+        .provider_selection = provider_runtime.Runtime.init(alloc),
+        .workspace_root = home,
+        .model_cache = .{ .alloc = alloc },
+    };
+    defer app2.deinit();
+    try app2.provider_selection.replaceSelection(.gateway, "grok-4.7");
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app2, app2.agent(), .{ .gemini_saved = true });
+    var waited2_ms: usize = 0;
+    while (app2.auth.provider_preparation) |task| : (waited2_ms += 1) {
+        if (task.done.load(.acquire)) break;
+        if (waited2_ms >= 5000) return error.TestProviderPreparationTimedOut;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    try Runtime(GeminiSwitchApp).collectProviderPreparationFacts(&app2, app2.agent());
+    try std.testing.expectEqual(model_provider.ProviderId.google, app2.provider_selection.selection().provider);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app2.auth.credentialSource());
+}
+
+const configured_switch_settings =
+    "{\"provider\":\"gateway\",\"providers\":{" ++
+    "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"local-model\":{}}}," ++
+    "\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_VAULT_TOKEN\"},\"model_metadata\":{\"vault-model\":{}}}}," ++
+    "\"models\":{\"local\":\"local-model\"}}";
+
+/// Runs the switch path with the real auth runtime, so credentials, settings,
+/// and the prompt hold behave as they do in the app.
+const ConfiguredSwitchApp = struct {
+    alloc: std.mem.Allocator,
+    workspace_root: []const u8,
+    auth: auth_runtime.Runtime = .{},
+    provider_selection: provider_runtime.Runtime,
+    main_agent: struct {
+        submission: @import("input_submit_runtime.zig").State = .{},
+        stream: struct { active: bool = false } = .{},
+        worker: struct {
+            queued: usize = 0,
+
+            fn queuedPromptCount(self: @This()) usize {
+                return self.queued;
+            }
+        } = .{},
+    } = .{},
+    model_cache: struct {
+        models_path: []const u8 = "/models",
+        resets: usize = 0,
+
+        fn reset(self: *@This()) void {
+            self.resets += 1;
+        }
+
+        fn resetForProviderChange(self: *@This()) void {
+            self.resets += 1;
+        }
+    } = .{},
+    shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+    transcript: std.ArrayList(u8) = .empty,
+    prompt_retries: usize = 0,
+    prompt_resumes: usize = 0,
+
+    fn deinit(self: *ConfiguredSwitchApp) void {
+        self.auth.deinit(self.alloc);
+        self.provider_selection.deinit();
+        self.transcript.deinit(self.alloc);
+    }
+
+    fn writeDomainNotice(self: *ConfiguredSwitchApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.transcript.appendSlice(self.alloc, notice.body);
+        try self.transcript.append(self.alloc, '\n');
+    }
+
+    fn flushBeforeBlockingExternalWork(_: *ConfiguredSwitchApp) !void {}
+
+    fn urlOpener(_: *ConfiguredSwitchApp) host.UrlOpener {
+        return host.unavailable_url_opener;
+    }
+
+    pub fn startModelCacheWarmup(_: *ConfiguredSwitchApp) void {}
+
+    pub fn providerCatalog(_: *ConfiguredSwitchApp, _: model_provider.ProviderId) ?model_catalog.Provider {
+        return null;
+    }
+
+    pub fn requestPromptRetryAfterAuth(self: *ConfiguredSwitchApp, _: anytype) void {
+        self.prompt_retries += 1;
+    }
+
+    pub fn resumePromptAfterAuth(self: *ConfiguredSwitchApp, _: anytype) !void {
+        self.prompt_resumes += 1;
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+};
+
+/// Writes the shared settings into a fresh home and loads the connections
+/// from it. The caller owns `home` and frees it.
+fn openConfiguredSwitchApp(
+    alloc: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    home: []const u8,
+) !ConfiguredSwitchApp {
+    return openConfiguredSwitchAppWith(alloc, tmp, home, configured_switch_settings);
+}
+
+/// `openConfiguredSwitchApp` with its own `settings`.
+fn openConfiguredSwitchAppWith(
+    alloc: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    home: []const u8,
+    settings: []const u8,
+) !ConfiguredSwitchApp {
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = settings,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var app = ConfiguredSwitchApp{
+        .alloc = alloc,
+        .workspace_root = home,
+        .provider_selection = .init(alloc),
+    };
+    errdefer app.deinit();
+    app.provider_selection.definitions = try config_runtime.loadConfiguredProviders(alloc);
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    return app;
+}
+
+fn bindConfiguredTest(app: *ConfiguredSwitchApp, name: []const u8) !model_provider.ProviderId {
+    return try model_provider.parse(name).?.bind(app.provider_selection.definitions);
+}
+
+test "a configured switch with a gateway credential leaves the configured credential active" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+
+    _ = try app.auth.selectForProvider(alloc, .gateway, null);
+    try std.testing.expectEqual(@as(?credentials.Source, .ai_gateway_api_key), app.auth.credentialSource());
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expectEqual(@as(?credentials.Source, .configured), app.auth.credentialSource());
+    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
+    try std.testing.expectEqualStrings("local-model", app.provider_selection.selection().model);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with local-model.") != null);
+}
+
+test "a configured switch draws escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    // The connection's model is the person's own text. Settings refuse C0
+    // controls in it, but not U+009B, which some terminals read as the
+    // start of a color sequence.
+    var app = try openConfiguredSwitchAppWith(alloc, &tmp, home, "{\"provider\":\"gateway\",\"providers\":{" ++
+        "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"acme\\u009b31mred\":{}}}}," ++
+        "\"models\":{\"local\":\"acme\\u009b31mred\"}}");
+    defer app.deinit();
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expectEqualStrings("acme\u{9b}31mred", app.provider_selection.selection().model);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with acme\\u{009b}31mred.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "\u{9b}") == null);
+}
+
+test "a configured switch while a provider preparation is pending is refused and changes nothing" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const settings_before = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_before);
+
+    try app.auth.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual, .fallback = null } },
+        .catalog_provider = .{ .fetch_fn = emptyConfiguredSwitchCatalog },
+        .models_path = "/models",
+    });
+    defer {
+        _ = app.auth.cancelProviderPreparation();
+        app.auth.stopProviderPreparation();
+    }
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Provider preparation is still in progress. ctrl+c cancels.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+    const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_after);
+    try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+fn emptyConfiguredSwitchCatalog(
+    _: ?*anyopaque,
+    _: std.mem.Allocator,
+    _: model_catalog.FetchInput,
+) std.mem.Allocator.Error!model_catalog.ProviderResult {
+    return .{ .catalog = .empty };
+}
+
+test "a configured switch with queued prompts is refused as busy and changes nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    app.main_agent.worker.queued = 1;
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+    try std.testing.expectEqual(@as(usize, 0), app.model_cache.resets);
+}
+
+test "a prompt held for sign-in is retried and resumed after a configured switch" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    app.main_agent.submission.pending = .{ .draft = .{ .turn_id = 9, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.main_agent.submission.pending.?.phase = .awaiting_auth;
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expectEqual(@as(usize, 1), app.prompt_retries);
+    try std.testing.expectEqual(@as(usize, 1), app.prompt_resumes);
+}
+
+test "a configured connection whose bearer variable is unset is refused and changes nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    _ = try app.auth.selectForProvider(alloc, .gateway, null);
+    const settings_before = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_before);
+
+    const vault = try bindConfiguredTest(&app, "vault");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = vault });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json. The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+    try std.testing.expectEqual(@as(?credentials.Source, .ai_gateway_api_key), app.auth.credentialSource());
+    const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_after);
+    try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+const mod_vault_providers_json =
+    "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_MOD_VAULT_UNSET\"},\"model_metadata\":{\"vault-model\":{}}}}";
+
+/// Replaces the registry's connections with `vault`, as if it came from the mod `demo-kit`.
+fn useModVault(alloc: std.mem.Allocator, app: *ConfiguredSwitchApp) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, mod_vault_providers_json, .{});
+    defer parsed.deinit();
+    app.provider_selection.definitions.deinit(alloc);
+    app.provider_selection.definitions = try configured_provider.Registry.parse_located_for_mod(alloc, parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+}
+
+test "the configured missing-credential text names the mod, or settings.json, by where the connection came from" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+
+    const from_settings = try bindConfiguredTest(&app, "vault");
+    const settings_text = try Runtime(ConfiguredSwitchApp).configuredMissingText(&app, from_settings);
+    defer alloc.free(settings_text);
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.", settings_text);
+
+    try useModVault(alloc, &app);
+    const from_mod = try bindConfiguredTest(&app, "vault");
+    const mod_text = try Runtime(ConfiguredSwitchApp).configuredMissingText(&app, from_mod);
+    defer alloc.free(mod_text);
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable. Check the connection's auth in mod demo-kit.", mod_text);
+}
+
+const configured_switch_settings_local_moved =
+    "{\"provider\":\"gateway\",\"providers\":{" ++
+    "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:2/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"local-model\":{}}}," ++
+    "\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_VAULT_TOKEN\"},\"model_metadata\":{\"vault-model\":{}}}}," ++
+    "\"models\":{\"local\":\"local-model\"}}";
+
+const configured_switch_settings_local_removed = "{\"provider\":\"gateway\",\"providers\":{},\"models\":{}}";
+
+test "a configured switch after the connection's base_url changed on disk names the change and keeps the provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const local = try bindConfiguredTest(&app, "local");
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = configured_switch_settings_local_moved,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "local: This custom connection changed in") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "after fx started") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "session was saved") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "temporarily unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+}
+
+test "a configured switch after the connection was removed from settings names the removal and keeps the provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const local = try bindConfiguredTest(&app, "local");
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = configured_switch_settings_local_removed,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "local: This custom connection is no longer in") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Restart fx") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "start a new session") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "temporarily unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
 }

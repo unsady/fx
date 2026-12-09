@@ -10,13 +10,15 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  watch,
   writeFileSync,
 } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -26,12 +28,12 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   terminalFixtureShell,
   TmuxSession,
   tmuxAvailable,
-  turnSettled,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -55,6 +57,24 @@ const TOKEN_BREAKS_TABLE =
   "| TSE_BUILD_JOBS=4 node tsec/scripts/native.ts | Pass (exit 0) | 58 C units compiled and linked cleanly into native tsec (8.0 MB) |\n" +
   "| TSE_BUILD_JOBS=4 node tsec/test/run.ts --only native-const-prim-arrays,native-cow-clone,native-export-inline,cache-gc,native-stats-line,native-fast-split,build-run305,d307 | Pass (exit 0) | All 8 sections passed (O2 -Werror, ASan+UBSan live 0, 8-thread TSan 0 races, --c-dir, nm -u inline proof, cache-gc 28/28, native-stats-line 213 checks) |\n" +
   "| node tsec/test/run.ts --only query | Pass (exit 0) | All query and query layout checks passed (nullable own + --cow-reachable) |\n";
+const PATH_COLUMN_TABLE =
+  "| Gap | Why it's needed | Where in the repository |\n" +
+  "|---|---|---|\n" +
+  "| 1. Close and label issues | The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile that can write issues. | src/board-agent/github-writes.ts, src/board-agent/app/agent/tools/, src/board-agent/app/agent/lib/github-writes.ts |\n" +
+  "| 2. Approval policy for scheduled writes | Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions. | src/board-agent/app/agent/lib/github-writes.ts, src/board-agent/convention-approval.ts (pattern for Slack cards) |\n" +
+  "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
+
+const RISK_TABLE =
+  "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" +
+  "|---:|---|---|---|---|\n" +
+  "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" +
+  "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+
+const SHORT_COLUMNS_TABLE =
+  "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" +
+  "|---|---:|---:|---:|---:|---:|---:|---:|---|\n" +
+  "| deep-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" +
+  "| quick-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
 
 const roots: string[] = [];
 const gateways: Array<{ stop(): void }> = [];
@@ -63,26 +83,28 @@ const sessions: TmuxSession[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) await session.kill();
   for (const gateway of gateways.splice(0)) gateway.stop();
+  for (const watcher of openOutputWatchers.splice(0)) watcher.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 function createRoot() {
-  const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-presentation-"));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
 function createShortRoot() {
   const root = realpathSync(mkdtempSync("/tmp/fx-ask-terminal-"));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
@@ -104,14 +126,66 @@ function gatewayEnv(
   };
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
+function terminalCommand(args: string[], stdinFrom?: string): string {
+  const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
+  const redirect = stdinFrom === undefined ? "" : ` < ${shellQuote(stdinFrom)}`;
+  const script = `${fx}${redirect}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+  return `/bin/sh -c ${shellQuote(script)}`;
 }
 
-function terminalCommand(args: string[]): string {
-  const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
-  const script = `${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
-  return `/bin/sh -c ${shellQuote(script)}`;
+const MCP_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const MCP_TOOL = "mcp_fixture_echo";
+const MCP_MODEL = "openai/gpt-5";
+const MCP_TIMEOUT = 60_000;
+
+/** A profile whose MCP fixture asks one form, with `field` as its only question. */
+function writeMcpFormProfile(root: { root: string; home: string }, field: Record<string, unknown>): void {
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(
+    join(root.home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, MCP_FIXTURE],
+          enabled: true,
+          environment: {
+            FX_MCP_WIRE_LOG: join(root.root, "mcp-wire.jsonl"),
+            FX_MCP_PID_PATH: join(root.root, "mcp.pid"),
+            FX_MCP_MODE: "mrtr_input_required",
+            FX_MCP_COMPACT_FIELD: JSON.stringify(field),
+          },
+        },
+      },
+    }),
+  );
+}
+
+function directCommand(args: string[]): string {
+  return [FX_BIN, ...args].map(shellQuote).join(" ");
+}
+
+const openOutputWatchers: Array<ReturnType<typeof watch>> = [];
+
+/**
+ * Resolves with the raw pane output once it holds `needle`. The pipe copies the
+ * output to the file asynchronously, so each write to the folder checks the file
+ * again. The test's own timeout ends a wait that never sees `needle`; afterEach
+ * closes any watcher still open.
+ */
+function readOutputUntil(path: string, needle: string): Promise<string> {
+  return new Promise((resolve) => {
+    let watcher: ReturnType<typeof watch> | undefined;
+    const check = (): void => {
+      const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+      if (!text.includes(needle)) return;
+      watcher?.close();
+      resolve(text);
+    };
+    watcher = watch(dirname(path), check);
+    openOutputWatchers.push(watcher);
+    check();
+  });
 }
 
 function fakeGatewayStreamingText(lines: string[], delayMs: number) {
@@ -146,7 +220,413 @@ function fakeGatewayStreamingText(lines: string[], delayMs: number) {
   );
 }
 
+/** A profile whose MCP fixture asks for one form field with the given schema. */
+function createMcpFormRoot(field: Record<string, unknown>) {
+  const root = createRoot();
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({}));
+  writeFileSync(
+    join(root.home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, MCP_FIXTURE],
+          enabled: true,
+          environment: {
+            FX_MCP_WIRE_LOG: join(root.root, "mcp-wire.jsonl"),
+            FX_MCP_PID_PATH: join(root.root, "mcp.pid"),
+            FX_MCP_MODE: "mrtr_input_required",
+            FX_MCP_EXPECT_ELICITATION: "both",
+            FX_MCP_COMPACT_FIELD: JSON.stringify(field),
+          },
+        },
+      },
+    }),
+  );
+  return root;
+}
+
+function mcpFormEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) {
+  return { ...gatewayEnv(home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined };
+}
+
+/** Real permission prompts: the settings file picks "ask", so the env must not override it. */
+function permissionAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) {
+  return { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: undefined, NO_COLOR: undefined };
+}
+
+function createAskPermissionRoot() {
+  const root = createRoot();
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
+  );
+  return root;
+}
+
+/** Whitespace removed, so a sentence that wrapped at any column still matches. */
+function withoutWhitespace(text: string): string {
+  return text.replace(/\s+/g, "");
+}
+
+const THEME_BACKGROUND = "\x1b]11;#0b3d0b\x1b\\";
+const THEME_FOREGROUND = "\x1b]10;#f4f0e0\x1b\\";
+const BACKGROUND_RESET = "\x1b]111\x1b\\";
+const FOREGROUND_RESET = "\x1b]110\x1b\\";
+
+/// An interactive shell in a tmux server of the test's own, whose raw output
+/// goes to a file, with a theme that sets the text color and the background
+/// in an isolated HOME. The shell exports `env`, so the fx it starts gets it.
+async function themedAskShell(gateway: ReturnType<typeof startDynamicFakeGateway>) {
+  const root = createShortRoot();
+  mkdirSync(join(root.home, ".fx", "themes"), { recursive: true });
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ theme: "holly" }));
+  writeFileSync(
+    join(root.home, ".fx", "themes", "holly.json"),
+    JSON.stringify({ type: "dark", background: "#0b3d0b", colors: { foreground: "#f4f0e0" } }),
+  );
+  const wire = join(root.root, "wire.log");
+  writeFileSync(wire, "");
+  const session = await TmuxSession.create({
+    isolated: true,
+    cmd: "bash --norc --noprofile -i",
+    cwd: root.workspace,
+    env: { ...gatewayEnv(root.home, gateway), COLORFGBG: "15;0", NO_COLOR: undefined, PS1: "ready$ " },
+    width: 100,
+    height: 30,
+  });
+  sessions.push(session);
+  await session.waitForText("ready$", TIMEOUT);
+  session.startPaneOutputCapture(wire);
+  const pidFile = join(root.root, "fx.pid");
+  // `exec` makes the pid the shell writes fx's own.
+  const ask = `/bin/sh -c ${shellQuote(`echo $$ > ${shellQuote(pidFile)}; exec ${shellQuote(FX_BIN)} ask --no-save 'deck the halls'`)}`;
+  // tmux copies the pane's output to the file through `cat`, so a test reads
+  // the file once it holds the text the pane shows, not when the pane does.
+  const wireHas = async (text: string) => {
+    expect(await waitForCondition(() => readFileSync(wire, "latin1").includes(text), TIMEOUT)).toBe(true);
+    return readFileSync(wire, "latin1");
+  };
+  return { root, session, wire, wireHas, pidFile, ask };
+}
+
+describe("fx ask gives back the colors its theme set", () => {
+  for (const [signal, status] of [["SIGTERM", 143], ["SIGHUP", 129]] as const) test.skipIf(!tmuxAvailable())(
+    `${signal} during a reply gives the terminal its own text color and background back`,
+    async () => {
+      const gateway = startDynamicFakeGateway(() => new Promise<Response>(() => {}));
+      gateways.push(gateway);
+      const { session, wireHas, pidFile, ask } = await themedAskShell(gateway);
+      await session.sendText(`${ask}; echo "__FX_EXIT_$?__"`);
+      // The request proves the gateway's address reached fx itself.
+      expect(await waitForCondition(() => gateway.requests.length > 0 && existsSync(pidFile), TIMEOUT)).toBe(true);
+      await wireHas(THEME_BACKGROUND);
+      process.kill(Number(readFileSync(pidFile, "utf8").trim()), signal);
+      await session.waitForText(`__FX_EXIT_${status}__`, TIMEOUT);
+      const written = await wireHas(`__FX_EXIT_${status}__`);
+      const set = written.lastIndexOf(THEME_BACKGROUND);
+      expect(written.indexOf(THEME_FOREGROUND)).toBeGreaterThanOrEqual(0);
+      expect(written.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(set);
+      expect(written.lastIndexOf(FOREGROUND_RESET)).toBeGreaterThan(written.lastIndexOf(THEME_FOREGROUND));
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "Ctrl+Z gives the colors back at the suspend, and fg sets them again",
+    async () => {
+      let release: (() => void) | undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gateway = startDynamicFakeGateway(async () => {
+        await released;
+        return fakeGatewayFinalText("HOLLY_AFTER_FG");
+      });
+      gateways.push(gateway);
+      const { session, wireHas, ask } = await themedAskShell(gateway);
+      await session.sendText(ask);
+      expect(await waitForCondition(() => gateway.requests.length > 0, TIMEOUT)).toBe(true);
+      await wireHas(THEME_BACKGROUND);
+
+      await session.sendKeys("C-z");
+      const atSuspend = await wireHas("Stopped");
+      const stopped = atSuspend.lastIndexOf("Stopped");
+      const beforeStop = atSuspend.slice(0, stopped);
+      expect(beforeStop.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(beforeStop.lastIndexOf(THEME_BACKGROUND));
+      expect(beforeStop.lastIndexOf(FOREGROUND_RESET)).toBeGreaterThan(beforeStop.lastIndexOf(THEME_FOREGROUND));
+
+      await session.sendText("fg");
+      release!();
+      await session.waitForText("HOLLY_AFTER_FG", TIMEOUT);
+      // Typed ahead: the shell runs it once fx ends, so its output comes last.
+      await session.sendText('echo "__FX_DONE_$?__"');
+      const afterFg = (await wireHas("__FX_DONE_0__")).slice(stopped);
+      const setAgain = afterFg.indexOf(THEME_BACKGROUND);
+      expect(setAgain).toBeGreaterThanOrEqual(0);
+      expect(afterFg.indexOf(THEME_FOREGROUND)).toBeGreaterThanOrEqual(0);
+      expect(afterFg.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(setAgain);
+    },
+    TIMEOUT,
+  );
+});
+
 describe("fx ask presentation", () => {
+  // Every gateway override points at the fake gateway or at a closed port, so no test request leaves the machine,
+  // even when the base URL is refused and fx falls back to the default gateway.
+  function envWithBaseUrl(
+    home: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+    base: string | undefined,
+  ): Record<string, string | undefined> {
+    return {
+      ...gatewayEnv(home, gateway),
+      FX_GATEWAY_BASE_URL: base,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+    };
+  }
+
+  test("a refused FX_GATEWAY_BASE_URL warns once on stderr and the ask still answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "https://example.com/v1"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toEqual([
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+    ]);
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  test("an ignored proxy variable warns on stderr as a warning and the ask still answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: {
+          ...envWithBaseUrl(root.home, gateway, undefined),
+          HTTPS_PROXY: "socks5://127.0.0.1:1080",
+          https_proxy: undefined,
+          HTTP_PROXY: undefined,
+          http_proxy: undefined,
+          ALL_PROXY: undefined,
+          all_proxy: undefined,
+        },
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("names a socks5 proxy"));
+    expect(warnings).toEqual([
+      "fx ask: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
+    ]);
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  test("a FX_GATEWAY_BASE_URL whose password holds a slash shows no part of the credentials", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "http://user:pa/ss@127.0.0.1:8080"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    const shown = warnings[0]!.slice(
+      warnings[0]!.indexOf("FX_GATEWAY_BASE_URL=") + "FX_GATEWAY_BASE_URL=".length,
+      warnings[0]!.indexOf(" is ignored:"),
+    );
+    // The '/' ends the authority, so "pa" reads as a port that is not a number, and no part of the value shows.
+    expect(shown).toBe("[redacted URL]");
+    expect(result.stderr).not.toContain("user:pa");
+    expect(result.stderr).not.toContain("pa/ss");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  // The warning follows the one URL rule: user info and credential values are hidden, and the rest shows.
+  test("a FX_GATEWAY_BASE_URL warning shows its host, path, and plain query, and hides credential values", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "https://user:tok_test_W0@example.com/v1?q=zig&token=tok_test_W1#sig=tok_test_W2"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toEqual([
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted]#sig=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+    ]);
+    expect(result.stderr).not.toContain("tok_test_");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  // A URL inside the query or fragment shows by the same rule, so its user info stays hidden (FXC-3349).
+  test("a FX_GATEWAY_BASE_URL warning hides the user info of a URL inside its query or fragment", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "https://example.com/v1?next=https://user:tok_test_WN1@other.com/x#HTTP://u:tok_test_WN2@o.com/"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith(
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1?next=https://[redacted]@other.com/x#HTTP://[redacted]@o.com/ is ignored:",
+    );
+    expect(result.stderr).not.toContain("tok_test_");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  // A host that holds a `;`, a credential `;` parameter in a nested path, and nested user info that holds a `&`
+  // never show their secret (FXC-3429).
+  test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
+    const cases = [
+      { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/x;token=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
+      { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
+    ];
+    for (const { value, shown } of cases) {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+        { cwd: root.workspace, env: envWithBaseUrl(root.home, gateway, value), timeoutMs: TIMEOUT },
+      );
+      expect(result.code, value).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings, value).toHaveLength(1);
+      expect(warnings[0], value).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
+      expect(result.stderr, value).not.toContain("tok_test_");
+    }
+  }, TIMEOUT * 2);
+
+  // A `://` later in a password or a query is no scheme, so no URL reader finds one host and none of the value shows.
+  test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "user:SECRET_ALPHA@example.com/v1?cb=https://other.com"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
+    expect(result.stderr).not.toContain("SECRET_ALPHA");
+    expect(result.stderr).not.toContain("other.com");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
+  // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
+  // A control byte makes the value unreadable, so the warning shows none of it; a space in a path still reads.
+  for (const [name, path, shownPath] of [
+    ["a CR LF", "/v1\r\nX-Injected: 1", null],
+    ["a space", "/v1 x", "/v1 x"],
+  ] as const) {
+    test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+        {
+          cwd: root.workspace,
+          env: envWithBaseUrl(root.home, gateway, `${gateway.baseUrl}${path}`),
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings).toHaveLength(1);
+      const shown = shownPath === null ? "[redacted URL]" : `${gateway.baseUrl}${shownPath}`;
+      expect(warnings[0]).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
+      expect(warnings[0]).toContain(" is ignored: it is not a valid URL. fx uses the default gateway;");
+      expect(result.stderr).not.toContain("\r");
+      expect(result.stderr.split("\n").some((line) => line.startsWith("X-Injected"))).toBe(false);
+      expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+    }, TIMEOUT);
+  }
+
+  async function askWithBaseUrl(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Quiet.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, base(gateway)),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("FX_GATEWAY_BASE_URL=");
+    expect(JSON.parse(result.stdout).output).toBe("Quiet.\n");
+  }
+
+  test("a loopback FX_GATEWAY_BASE_URL shows no gateway warning", async () => {
+    await askWithBaseUrl((gateway) => gateway.baseUrl);
+  }, TIMEOUT);
+
+  test("an unset FX_GATEWAY_BASE_URL shows no gateway warning", async () => {
+    await askWithBaseUrl(() => undefined);
+  }, TIMEOUT);
+
   test("redirected command output separates the next tool header", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([
@@ -326,6 +806,34 @@ describe("fx ask presentation", () => {
     ).toEqual([]);
   }, TIMEOUT);
 
+  test("a shell tty run under FX_HOME whose parent is a symlink runs and answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell-tty-linked-home", "shell", {
+        request: { action: "run", command: "printf 'TTY_%s_HOME' LINKED", tty: true, yield_time_ms: 30_000 },
+      }),
+      fakeGatewayFinalText("TTY_LINKED_HOME_DONE"),
+    ]);
+    gateways.push(gateway);
+    // The folder above FX_HOME is a symlink to a real folder, as macOS's /tmp is to /private/tmp.
+    mkdirSync(join(root.root, "real"));
+    symlinkSync(join(root.root, "real"), join(root.root, "link"));
+    const result = await runFx(["ask", "--json", "--yolo", "Run a tty command under a linked FX_HOME."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_HOME: join(root.root, "link", "home") },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code).toBe(0);
+    const output = JSON.parse(result.stdout) as {
+      output: string;
+      tool_calls: Array<{ name: string; status: string }>;
+    };
+    expect(output.output).toBe("TTY_LINKED_HOME_DONE");
+    expect(output.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([{ name: "shell", status: "success" }]);
+    // The command's output reaches the model; the command text alone does not contain it.
+    expect(gateway.requests.some((request) => request.body.includes("TTY_LINKED_HOME"))).toBe(true);
+  }, TIMEOUT);
+
   test("a shell run returns a 35-second command as completed when it waits 45 seconds", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([
@@ -502,6 +1010,41 @@ describe("fx ask presentation", () => {
     expect(result.stderr).toContain("Reading fallback.txt");
   }, TIMEOUT);
 
+  // A failed call's row says why only when the turn ended on it, as in the
+  // TUI (R1.4); `fx ask` marks its turn's end when it finishes.
+  test.skipIf(!tmuxAvailable())(
+    "a shell request that fails last in the turn says why on its row",
+    async () => {
+      const root = createRoot();
+      // A run that sets both tty and a shell is refused before it runs.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("refused_run", "shell", {
+          command: "ls -l . 2>/dev/null && printf ok | head -1",
+          profile: "clean",
+          tty: true,
+          shell: { kind: "executable", path: "/bin/sh", clean_start: true },
+        }),
+        fakeGatewayFinalText("I could not list the folder."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "List the folder."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 120,
+        height: 30,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const pane = await session.capturePane();
+      expect(pane).toMatch(/^● Couldn't run ls, printf · 3 invalid fields ✗$/m);
+      expect(pane).toContain("I could not list the folder.");
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "TTY stdout uses the Minimal transcript and compact tool group",
     async () => {
@@ -571,6 +1114,129 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY stdout names each command by its program, also when the secret mask changes its arguments",
+    async () => {
+      // A message with escaped quotes after a key name the secret mask reads,
+      // and a command with a secret before it: their rows read as the TUI's
+      // and a resumed session's do, not as core's raw status line.
+      const message =
+        "Reviewer: fix the trace mask now. A double-quoted value (for example API_KEY=\\\"...\\\") stays in plain text.";
+      for (const width of [60, 120]) {
+        const root = createRoot();
+        mkdirSync(join(root.workspace, "rexboard"));
+        writeFileSync(join(root.workspace, "rexboard", "send.sh"), 'echo "sent to $1"\n');
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("send_message", "shell", {
+            action: "run",
+            command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`,
+          }),
+          fakeGatewayToolCall("send_secret", "shell", {
+            action: "run",
+            command: 'API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 "hi there"',
+          }),
+          fakeGatewayFinalText("Both messages are sent."),
+        ]);
+        gateways.push(gateway);
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--yolo", "--no-save", "Send both messages."]),
+          cwd: root.workspace,
+          env: gatewayEnv(root.home, gateway),
+          width,
+          height: 40,
+          remainOnExit: true,
+        });
+        sessions.push(session);
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const rows = (await session.capturePane())
+          .split("\n")
+          .map((line) => line.trimEnd())
+          .filter((line) => /^[●├└] /.test(line));
+        // Both run the same script, so one row counts them.
+        expect({ width, rows }).toEqual({ width, rows: ["● Running sh send.sh · 2 calls"] });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY stdout names a session's interact and stop by the program the session runs, not its secret",
+    async () => {
+      // A background command with a secret before it, longer than a row, then
+      // an interact and a stop on its session: their status lines name the
+      // session's launch command, and the rows name its program, as the TUI's
+      // do.
+      const secret = "FAKEVALUE" + "1234567890".repeat(5);
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("check_sleep", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 200 }),
+        fakeGatewayToolCall("stop_sleep", "shell", { action: "stop", session_id: "shell-1" }),
+        fakeGatewayFinalText("The sleep is stopped."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Start a sleep, then stop it."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 100,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const rows = scrollback
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => /^[●├└] /.test(line));
+      // The interact and the stop act on one session, so one row counts them.
+      expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 2 calls"]);
+      expect(scrollback).not.toContain("FAKEVALUE");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY stdout names a session's interact and stop by the session's program also when they send a null or empty command",
+    async () => {
+      // Strict-schema models send null, "" or "null" for the fields an action
+      // does not use, and the shell tool drops them before it runs, so these
+      // calls act on the session as the ones above do.
+      const secret = "FAKEVALUE" + "1234567890".repeat(5);
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("check_null", "shell", { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 }),
+        fakeGatewayToolCall("check_empty", "shell", { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 }),
+        fakeGatewayToolCall("stop_text_null", "shell", { action: "stop", session_id: "shell-1", command: "null" }),
+        fakeGatewayFinalText("The sleep is stopped."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Start a sleep, then stop it."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 40,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const rows = scrollback
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => /^[●├└] /.test(line));
+      expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 3 calls"]);
+      expect(scrollback).not.toContain("FAKEVALUE");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "ask in a terminal stream error after a partial line keeps the committed text once",
     async () => {
       const root = createRoot();
@@ -611,9 +1277,13 @@ describe("fx ask presentation", () => {
       const held = heldFakeGatewayFinalText();
       const gateway = startFakeGateway([() => held.response]);
       gateways.push(gateway);
+      // The terminal's own `^C` echo lands at the cursor, in a cell fx thinks
+      // is blank, and stays there (FXC-2858). This test is about fx's rows, so
+      // the terminal does not echo the key.
+      const fx = [FX_BIN, "ask", "--auto", "--no-save", "Cancel mid line."].map(shellQuote).join(" ");
       const session = await TmuxSession.create({
         isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Cancel mid line."]),
+        cmd: `/bin/sh -c ${shellQuote(`stty -echoctl; exec ${fx}`)}`,
         cwd: root.workspace,
         env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
         width: 120,
@@ -622,7 +1292,8 @@ describe("fx ask presentation", () => {
       });
       sessions.push(session);
       held.send("Streaming **bold");
-      await session.waitForText("Streaming bold", TIMEOUT);
+      // The open bold run waits for its close, so only the word before it shows.
+      await session.waitForText("Streaming", TIMEOUT);
       await session.sendKeys("C-c");
       await session.waitForText("Streaming **bold", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
@@ -634,26 +1305,107 @@ describe("fx ask presentation", () => {
     TIMEOUT * 2,
   );
 
+  // tmux's "Pane is dead" row is not fx's output. tmux draws it only once
+  // it has the command's exit status, which can come after it marks the
+  // pane dead, and on CI it can still be missing when the capture runs.
+  // So the rows leave it out, with the blank rows after fx's output. Only
+  // the exact row goes, so another row that starts with the same words stays.
+  const tmuxDeadPaneRow = /^Pane is dead \(status \d+, [^)]*\)$/;
+  // tmux's default `remain-on-exit-format`, the same in tmux 3.4, 3.6 and
+  // 3.6a. It draws the rows that `tmuxDeadPaneRow` matches.
+  const tmuxDeadPaneFormat =
+    "Pane is dead (#{?#{!=:#{pane_dead_status},},status #{pane_dead_status},}" +
+    "#{?#{!=:#{pane_dead_signal},},signal #{pane_dead_signal},}, #{t:pane_dead_time})";
+  const rowsOf = (text: string) => {
+    const rows = text
+      .replace(/\b\d+(?:h\d+m\d+s|m\d+s|s)\b/g, "Ns")
+      .replace(/↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?/g, "↑N ↓N")
+      .split("\n")
+      .map((row) => row.trimEnd())
+      .filter((row) => !tmuxDeadPaneRow.test(row));
+    while (rows.length > 0 && rows[rows.length - 1] === "") rows.pop();
+    return rows;
+  };
+  // A run is over once the shell prints its exit marker and tmux marks
+  // the pane dead, which it does after it reads the last output. A
+  // session that is gone can show no marker, so the wait fails at once
+  // then, and it gives up well before the test's own timeout, so a
+  // failure shows the pane.
+  const waitForExit = async (target: TmuxSession) => {
+    await target.waitForPane((pane) => {
+      if (pane.includes("__FX_EXIT_0__")) return true;
+      if (!target.isAlive()) throw new Error(`${target.name} ended before it showed its exit marker`);
+      return false;
+    }, 10_000);
+    await target.waitForPane(() => target.paneStatus().dead, 10_000);
+  };
+
+  test("screen rows leave out only tmux's own Pane is dead row", () => {
+    const ownRow = "Pane is dead is a row at column 0 that tmux did not draw.";
+    // The rows tmux 3.4 and 3.6a draw when the pane's command exits.
+    expect(rowsOf(`${ownRow}\n__FX_EXIT_0__\n\nPane is dead (status 0, Wed Nov 25 21:27:52 2026)\n\n`))
+      .toEqual([ownRow, "__FX_EXIT_0__"]);
+    expect(rowsOf(`${ownRow}\n__FX_EXIT_3__\n\nPane is dead (status 3, Thu Nov  5 09:07:02 2026)\n`))
+      .toEqual([ownRow, "__FX_EXIT_3__"]);
+    expect(rowsOf("")).toEqual([]);
+    // A row for a pane that a signal ended stays. Each run in these tests
+    // exits with status 0 after its exit marker, so a signal row means the run
+    // did not end cleanly, and the comparison shows it instead of hiding it.
+    const signalRow = "Pane is dead (signal 15, Wed Nov 25 21:27:52 2026)";
+    expect(rowsOf(`${ownRow}\n\n${signalRow}\n`)).toEqual([ownRow, "", signalRow]);
+  });
+
+  test.skipIf(!tmuxAvailable())(
+    "ask in a terminal keeps its own Pane is dead row and drops tmux's in the screen rows",
+    async () => {
+      const root = createRoot();
+      const reply = "Pane is dead is a row fx wrote.";
+      const gateway = startFakeGateway([fakeGatewayFinalText(`First row.\n\n${reply}\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Write the row."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await waitForExit(session);
+      const rows = rowsOf(await session.captureFullScrollback());
+
+      // fx indents its reply rows by two columns.
+      expect(rows).toContain(`  ${reply}`);
+      // tmux may not have drawn its row yet, so the format is checked as text.
+      // Its expansion would not help: tmux fills in the status and time at the
+      // same moment it draws the row.
+      expect(session.remainOnExitFormat()).toBe(tmuxDeadPaneFormat);
+      // A row tmux did draw matches the pattern, so it is not left.
+      expect(rows.filter((row) => row.startsWith("Pane is dead ("))).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "ask in a terminal shows streamed words formatted before their line ends",
     async () => {
       const root = createRoot();
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
-      const streamedLine = "Streaming **bold";
-      const streamedRest = " words** and `code` here.\n\n| a | b |";
+      const openRun = "Streaming **bold";
+      // The last two words wait: a later word could still move them to another row.
+      const closedRun = " words** and then more";
+      const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
-      const fullReply = `${calibration}${streamedLine}${streamedRest}${ending}`;
+      const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
       const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
       const sgrBeforeBold = (row: string) =>
         row.slice(0, row.indexOf("bold")).match(/(?:\x1b\[[0-9;]*m)+$/)?.[0] ?? "";
-      const rowsOf = (text: string) =>
-        text
-          .replace(/\b\d+(?:h\d+m\d+s|m\d+s|s)\b/g, "Ns")
-          .replace(/↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?/g, "↑N ↓N")
-          .replace(/Pane is dead \(status \d+, [^)]*\)/g, "Pane is dead")
-          .split("\n")
-          .map((row) => row.trimEnd());
       const startAsk = async (
         gateway: ReturnType<typeof startFakeGateway>,
         label: string,
@@ -680,8 +1432,15 @@ describe("fx ask presentation", () => {
       const { session, stderrPath } = await startAsk(heldGateway, "streamed");
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
-      held.send(streamedLine);
-      await session.waitForText("Streaming bold", 5_000);
+      held.send(openRun);
+      // An open bold run waits for its close, so no raw marker or unstyled word shows.
+      // The screen settles once fx has shown all it will of the open run.
+      const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming"), 5_000, 300);
+      expect(plainOpen).not.toContain("**");
+      expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
+
+      held.send(closedRun);
+      await session.waitForText("Streaming bold words", 5_000);
 
       const escapedMid = await session.captureFullScrollbackEscapes();
       const plainMid = await session.captureFullScrollback();
@@ -705,18 +1464,14 @@ describe("fx ask presentation", () => {
 
       held.send(ending);
       held.release("");
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      // tmux marks the pane dead a moment after the command's last line, so
-      // each capture waits for that mark and both show it.
-      await session.waitForPane(() => session.paneStatus().dead, TIMEOUT);
+      await waitForExit(session);
       const streamed = await session.captureFullScrollback();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       const onePieceGateway = startFakeGateway([fakeGatewayFinalText(fullReply)]);
       gateways.push(onePieceGateway);
       const onePiece = await startAsk(onePieceGateway, "one-piece");
-      await onePiece.session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      await onePiece.session.waitForPane(() => onePiece.session.paneStatus().dead, TIMEOUT);
+      await waitForExit(onePiece.session);
       expect(rowsOf(streamed)).toEqual(
         rowsOf(await onePiece.session.captureFullScrollback()),
       );
@@ -736,7 +1491,7 @@ describe("fx ask presentation", () => {
 
       const session = await TmuxSession.create({
         isolated: true,
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
         width: 82,
@@ -871,6 +1626,54 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  for (const scenario of [
+    {
+      name: "a theme fx ask cannot load is named in a notice, and the reply shows in fx's own colors",
+      theme: "nope",
+      notice: "theme: FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    },
+    { name: "theme off draws fx ask in the terminal's own colors", theme: "off", notice: "" },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      scenario.name,
+      async () => {
+        const root = createRoot();
+        const gateway = startFakeGateway([fakeGatewayFinalText(MARKDOWN)]);
+        gateways.push(gateway);
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Render the theme fixture."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), FX_THEME: scenario.theme, NO_COLOR: undefined },
+          width: 120,
+          height: 40,
+          remainOnExit: true,
+          stderrPath,
+        });
+        sessions.push(session);
+
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const escaped = await session.captureFullScrollbackEscapes();
+        expect(escaped).toContain("answer");
+        // Wrapping can break a line with no space to keep.
+        const flat = escaped.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, "");
+        if (scenario.theme === "off") {
+          expect(escaped).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+          expect(flat).not.toContain("theme:");
+        } else {
+          // fx's own keyword color, dark or light by the terminal.
+          expect(escaped).toMatch(/\x1b\[38;5;(252|238)mconst\x1b\[39m/);
+          expect(flat.split(scenario.notice.replace(/\s+/g, "")).length - 1).toBe(1);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      },
+      TIMEOUT,
+    );
+  }
+
   test.skipIf(!tmuxAvailable())(
     "TTY tables wider than the pane wrap cells inside the grid",
     async () => {
@@ -941,6 +1744,175 @@ describe("fx ask presentation", () => {
       expect(new Set(grid.map((line) => line.length)).size).toBe(1);
       expect(Math.max(...grid.map((line) => line.length))).toBeLessThanOrEqual(100);
       expect(scrollback.split("Pass (exit 0)").length - 1).toBe(4);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables keep a path column's longest path whole beside wrapping prose",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText(PATH_COLUMN_TABLE)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the path table fixture."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 241,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const lines = scrollback.split("\n").map((line) => line.trimEnd());
+      const grid = lines.filter((line) => /^\s*[┌│├└]/.test(line));
+      const top = lines.find((line) => line.includes("┌")) ?? "";
+      const segments = top.trim().replace(/^┌/, "").replace(/┐$/, "").split("┬").map((segment) => segment.length);
+      expect(segments).toEqual([41, 145, 49]);
+      const pathCells = grid.map((line) => line.split("│").at(-2)?.trim() ?? "");
+      expect(pathCells.filter((cell) => cell.includes("github-writes.ts"))).toEqual([
+        "src/board-agent/github-writes.ts,",
+        "src/board-agent/app/agent/lib/github-writes.ts",
+        "src/board-agent/app/agent/lib/github-writes.ts,",
+      ]);
+      expect(pathCells.filter((cell) => /^[,.;:)]+$/.test(cell))).toEqual([]);
+      expect(new Set(grid.map((line) => line.length)).size).toBe(1);
+      expect(Math.max(...grid.map((line) => line.length))).toBeLessThanOrEqual(241);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables on a phone-width pane show each row as fields with whole words",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText(RISK_TABLE)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the risk table fixture."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 44,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const lines = scrollback.split("\n").map((line) => line.trim());
+      expect(scrollback).not.toMatch(/[┌┬│┼└]/);
+      expect(lines).toContain("Rank: 1");
+      expect(lines).toContain("Sev: P0");
+      expect(lines).toContain("Failure Mode (Source-Verified on 48785e1)");
+      expect(lines).toContain("GET /v1/pg Describe can execute");
+      expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
+      expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
+      expect(Math.max(...scrollback.split("\n").map((line) => line.trimEnd().length))).toBeLessThanOrEqual(44);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables on a four-column pane keep their styles and links out of the text after them",
+    async () => {
+      const root = createRoot();
+      // At four columns a table gets two cells, so each field is cut to fit.
+      // A cut that drops a close would carry the bold or the link into the
+      // paragraph after the table.
+      const answer = [
+        "| **Alpha** | PlainCol |",
+        "|---|---|",
+        "",
+        "After1",
+        "",
+        "| [Alpha](https://example.com) | PlainCol |",
+        "|---|---|",
+        "",
+        "After2",
+        "",
+        "| **Gamma** | x |",
+        "|---|---|",
+        "| [Delta](https://example.com/d) | y |",
+        "",
+        "After3",
+      ].join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(answer)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the narrow styled tables."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 4,
+        height: 8,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      // The exit marker wraps across rows on a four-column pane.
+      await session.waitForPane((pane) => pane.replace(/\n/g, "").includes("__FX_EXIT_0__"), TIMEOUT);
+      const lines = (await session.captureFullScrollbackEscapes()).split("\n");
+      const visible = (line: string) =>
+        line.replace(/\x1b\[[0-9;]*m|\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)/g, "").trim();
+      // The paragraphs wrap two cells a row ("Af", "te", "r1"), and the plain
+      // fields are cut to "Pl" and "x:". tmux may start a row with a reset;
+      // any other escape on these rows is a style or link carried over.
+      const plain = lines.filter((line) => ["Af", "te", "r1", "r2", "r3", "Pl", "x:"].includes(visible(line)));
+      expect(plain).toHaveLength(12);
+      expect(plain.filter((line) => line.replace(/\x1b\[0?m/g, "").includes("\x1b"))).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables drop the frame when only the frame keeps many short columns from fitting",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText(SHORT_COLUMNS_TABLE)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the short columns fixture."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 72,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const lines = scrollback.split("\n").map((line) => line.trim());
+      expect(scrollback).not.toMatch(/[┌┬│┼└]/);
+      expect(lines).toContain("Model     In     Out   p50   p95   Err   Cost   Cache  Tools");
+      expect(lines).toContain("deep-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes");
+      expect(lines).toContain("quick-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
@@ -1273,11 +2245,48 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain("Header verified.");
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Secret prompt text that must not echo.");
-      // Version carries bright/white hint style and model metadata carries dim style.
+      // The mark is bold in the terminal's own color, as on the welcome line;
+      // the version carries the bright hint style and model metadata the dim style.
       expect(escaped).toMatch(
-        /\x1b\[1m\x1b\[38;5;255m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
+        /\x1b\[1m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
       );
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a shell snapshot fallback in terminal mode is a notice on its own row",
+    async () => {
+      const root = createRoot();
+      // A 9 MB alias exceeds the 8 MiB capture limit, so the snapshot falls back once.
+      writeStartupFiles(
+        root.home,
+        "alias fxbig=\"$(head -c 9000000 /dev/zero | tr '\\0' x)\"\n" +
+          "alias fxsmall='printf FX_FULL_STARTUP_ALIAS'\n",
+      );
+      const gateway = startFakeGateway([
+        userShellRun("first", "fxsmall"),
+        fakeGatewayFinalText("Fallback checked.\n"),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Check the fallback."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const notice = "shell snapshot unavailable (the captured state exceeded 8 MiB)";
+      expect(occurrences(scrollback, notice)).toBe(1);
+      expect(scrollback).toMatch(/^⚠ startup: shell snapshot unavailable /m);
     },
     TIMEOUT,
   );
@@ -1335,6 +2344,114 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain("FINAL_AFTER_RESIZE");
       expect(scrollback).not.toContain("• Thinking");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  // From #4644's deep review: a reply with a letter that carries more marks
+  // than the terminal engine keeps for one cell ended a TTY `fx ask` with
+  // "combining pool capacity exceeded", and the TUI after it on a resize. The
+  // grids that read the transcript's own bytes drop such marks now, as a
+  // terminal does.
+  test.skipIf(!tmuxAvailable())(
+    "a TTY reply with more marks on a letter than the engine keeps answers",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood scroll it off the 14-row screen, which reads it
+      // again (the failure needed that scroll).
+      const tail = Array.from({ length: 30 }, (_, i) => `ask line ${i + 1}`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n${tail}\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Answer with the mark flood."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 14,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("MARKS_START");
+      expect(scrollback).toContain("MARKS_END");
+      expect(scrollback).toContain("ask line 30");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "the TUI keeps a reply with more marks on a letter than the engine keeps through resizes",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood push it into the terminal's scrollback.
+      const tail = Array.from({ length: 40 }, (_, i) => `line ${i + 1} after the flood`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n\n${tail}\nFLOOD_REPLY_DONE\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 24,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Answer with the mark flood.");
+      await session.waitForText("FLOOD_REPLY_DONE", TIMEOUT);
+      await session.resizeWindow(60, 20);
+      await session.resizeWindow(100, 24);
+      await session.waitForComposer(TIMEOUT);
+      // The pane stays after fx exits (remainOnExit), so its state says whether fx runs.
+      expect(session.paneStatus().dead).toBe(false);
+      expect(await session.captureFullScrollback()).toContain("MARKS_END");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      await session.waitForPane(() => session.paneStatus().dead, 15_000);
+      expect(session.paneStatus().status).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a gateway error in terminal mode prints on its own row",
+    async () => {
+      const root = createRoot();
+      const message = "The gateway refused this request for a test reason.";
+      const gateway = startFakeGateway([
+        () => Response.json({ error: { message, type: "invalid_request_error" } }, { status: 400 }),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Trigger the gateway error."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForPane((pane) => /__FX_EXIT_\d+__/.test(pane), TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(occurrences(scrollback, message)).toBe(1);
+      expect(scrollback).toMatch(
+        /^fx ask: API request failed · HTTP 400 · invalid_request_error: The gateway refused this request for a test reason\.\s*$/m,
+      );
     },
     TIMEOUT,
   );
@@ -1397,6 +2514,503 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toContain("• Thinking");
     },
     TIMEOUT,
+  );
+
+  // `fx ask` shows no question, so the prose before one ends its line as it
+  // does before any other tool.
+  const ASK_QUESTION = { questions: [{ question: "Choose next step?", options: [{ label: "Run tests" }, { label: "Stop" }] }] };
+  for (const [placement, settings, call] of [
+    ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
+    ["toolbox", { tool_placement: { ask_user_question: "toolbox" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+  ] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `ask in a terminal ends the prose line before a ${placement} question`,
+      async () => {
+        const root = createShortRoot();
+        mkdirSync(join(root.home, ".fx"), { recursive: true });
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(settings));
+        const gateway = startFakeGateway([
+          fakeGatewaySse([
+            { type: "text-delta", id: "prose_1", delta: "One question first." },
+            { type: "tool-call", toolCallId: "ask_1", toolName: call.name, input: call.input },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+          fakeGatewayFinalText("Done after the question."),
+        ]);
+        gateways.push(gateway);
+
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Ask me, then finish."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), NO_COLOR: "1" },
+          width: 100,
+          height: 30,
+          remainOnExit: true,
+        });
+        sessions.push(session);
+
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const rows = (await session.captureFullScrollback()).split("\n").map((row) => row.trimEnd());
+        const prose = rows.indexOf("  One question first.");
+        expect(prose, rows.join("\n")).toBeGreaterThan(0);
+        expect(rows[prose + 1]).toBe("  Done after the question.");
+      },
+      TIMEOUT,
+    );
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a titled MCP choice lists each option with one number and reviews its title",
+    async () => {
+      const root = createRoot();
+      writeMcpFormProfile(root, {
+        type: "string",
+        title: "Team",
+        oneOf: [
+          { const: "design", title: "Design" },
+          { const: "documentation", title: "Documentation" },
+          { const: "operations", title: "Operations" },
+          { const: "acme-playground", title: "Acme Playground" },
+        ],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Team saved.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Choose a number or enter a value:", 60_000);
+      const menu = await session.captureFullScrollback();
+      expect(menu).toMatch(/^ {2}1\. Design$/m);
+      expect(menu).toMatch(/^ {2}4\. Acme Playground$/m);
+      expect(menu).not.toContain("[4]");
+
+      await session.sendText("4");
+      await session.waitForText("Current values:", TIMEOUT);
+      const review = await session.captureFullScrollback();
+      expect(review).toMatch(/^- Team: Acme Playground$/m);
+      expect(review).not.toContain("acme-playground");
+
+      await session.sendText("1");
+      await session.waitForText("Team saved.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain(
+        '"answer":"acme-playground"',
+      );
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a typed label that matches two titled choices asks again, and a number names its choice",
+    async () => {
+      const root = createRoot();
+      writeMcpFormProfile(root, {
+        type: "string",
+        title: "Team",
+        oneOf: [
+          { const: "a", title: "Decline" },
+          { const: "c", title: "Decline" },
+          { const: "d", title: "Decline (c)" },
+        ],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Team saved.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+      const tracePath = join(root.root, "fx-trace.log");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          FX_MODEL: MCP_MODEL,
+          NO_COLOR: undefined,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "mcp",
+        },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Choose a number or enter a value:", 60_000);
+      await session.sendText("Decline (c)");
+      await session.waitForText("That matches more than one choice. Type its number.", 15_000);
+      await session.sendText("3");
+      await session.waitForText("Current values:", TIMEOUT);
+      const review = await session.captureFullScrollback();
+      expect(review).toMatch(/^- Team: Decline \(c\)$/m);
+
+      await session.sendText("1");
+      await session.waitForText("Team saved.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"d"');
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("dropped an ambiguous typed choice answer");
+      expect(trace).not.toContain("Decline (c)");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a typed title shaped like an option index names its own choice",
+    async () => {
+      const root = createRoot();
+      writeMcpFormProfile(root, {
+        type: "string",
+        title: "Team",
+        oneOf: [
+          { const: "a", title: '{"option":1}' },
+          { const: "b", title: "Beta" },
+        ],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Team saved.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Choose a number or enter a value:", 60_000);
+      await session.sendText('{"option":1}');
+      await session.waitForText("Current values:", TIMEOUT);
+      const review = await session.captureFullScrollback();
+      expect(review).toContain('- Team: {"option":1}');
+      expect(review).not.toContain("- Team: Beta");
+
+      await session.sendText("1");
+      await session.waitForText("Team saved.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"a"');
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask in a terminal answers ask_user_question as unavailable and opens no choice prompt",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("question", "ask_user_question", {
+          questions: [{
+            question: "Pick one",
+            options: [{ label: "Alpha", description: "First" }, { label: "Beta", description: "Second" }],
+          }],
+        }),
+        fakeGatewayFinalText("Question unavailable handled.\n"),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Ask me a question."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Question unavailable handled.", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const screen = await session.captureFullScrollback();
+      expect(screen).not.toContain("Choose a number or enter a value:");
+      expect(screen).not.toContain("Pick one");
+      expect(gateway.requests[1]?.body).toContain("only available in the interactive shell");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "an MCP form answered mid-turn keeps its lines, and the next tool and the final reply stay visible",
+    async () => {
+      const root = createMcpFormRoot({ type: "string", title: "Release note" });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayToolCall("after_form", "shell", {
+          request: { action: "run", profile: "clean", yield_time_ms: 30_000, command: "printf after-form-output" },
+        }),
+        fakeGatewayFinalText("Form and shell complete.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Fill the form, then run a command."]),
+        cwd: root.workspace,
+        env: mcpFormEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Enter a value:", MCP_TIMEOUT);
+      await session.sendText("local-value");
+      await session.waitForText("Current values:", MCP_TIMEOUT);
+      await session.sendText("1");
+      await session.waitForText("Form and shell complete.", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("Enter a value: local-value");
+      expect(scrollback).toContain("Running printf after-form-output");
+      expect(scrollback).toContain("Form and shell complete.");
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a long MCP form prompt line keeps its full text at 120 columns",
+    async () => {
+      const question =
+        "Describe the release note for the ask presentation fix, keeping every word of this long prompt line " +
+        "visible across the wrapped rows until the tail LONG_PROMPT_TAIL is printed.";
+      const root = createMcpFormRoot({ type: "string", title: question });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Long prompt answered.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Answer the long prompt."]),
+        cwd: root.workspace,
+        env: mcpFormEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Enter a value:", MCP_TIMEOUT);
+      await session.sendText("local-value");
+      await session.waitForText("Current values:", MCP_TIMEOUT);
+      await session.sendText("1");
+      await session.waitForText("Long prompt answered.", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(withoutWhitespace(scrollback)).toContain(withoutWhitespace(question));
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "an approval prompt in terminal mode keeps its lines, and the next tool and the final reply stay visible",
+    async () => {
+      const root = createAskPermissionRoot();
+      writeFileSync(join(root.workspace, "approval-fixture.txt"), "approval fixture contents\n");
+      const marker = join(root.workspace, "approved-marker.txt");
+      const gateway = startFakeGateway([
+        fakeShellRun("approve_shell", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 }),
+        fakeGatewayToolCall("after_approval", "read_file", { path: "approval-fixture.txt" }),
+        fakeGatewayFinalText("Approval flow complete.\n"),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Touch the marker, then read the fixture."]),
+        cwd: root.workspace,
+        env: permissionAskEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("Approve? [y/N]", MCP_TIMEOUT);
+      await session.sendText("y");
+      await session.waitForText("Approval flow complete.", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toMatch(/^fx wants to run:\s*$/m);
+      expect(scrollback).toContain("Approve? [y/N] y");
+      expect(scrollback).toContain("Reading approval-fixture.txt");
+      expect(scrollback).toContain("Approval flow complete.");
+      expect(existsSync(marker)).toBe(true);
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a theme's text color is reset at exit after an approval prompt, with no frame after the prompt",
+    async () => {
+      const root = createAskPermissionRoot();
+      const themesDir = join(root.home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      writeFileSync(join(themesDir, "fgtest.json"), JSON.stringify({ type: "dark", colors: { foreground: "#c80df5" } }));
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission_mode: "ask", sandbox: "none", theme: "fgtest" }),
+      );
+      // The answer after the prompt is an error fx does not retry, so fx ask
+      // ends without drawing its live area again.
+      const gateway = startFakeGateway([
+        fakeShellRun("deny_shell", "echo hi"),
+        new Response(JSON.stringify({ error: { message: "stop after the prompt" } }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      ]);
+      gateways.push(gateway);
+
+      const rawPath = join(root.root, "pane-output.raw");
+      const ready = join(root.root, "capture-ready");
+      const fx = [FX_BIN, "ask", "--no-save", "Run echo hi."].map(shellQuote).join(" ");
+      // fx starts only once the pane's raw output goes to the file, so the
+      // file holds its first OSC 10.
+      const script = `while [ ! -e ${shellQuote(ready)} ]; do sleep 0.05; done; ${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
+        cwd: root.workspace,
+        env: { ...permissionAskEnv(root.home, gateway), COLORTERM: "truecolor", COLORFGBG: "15;0" },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      session.startPaneOutputCapture(rawPath);
+      writeFileSync(ready, "");
+
+      await session.waitForText("Approve? [y/N]", MCP_TIMEOUT);
+      await session.sendText("n");
+      await session.waitForText("__FX_EXIT_", MCP_TIMEOUT);
+      const raw = () => (existsSync(rawPath) ? readFileSync(rawPath, "latin1") : "");
+      expect(await waitForCondition(() => raw().includes("__FX_EXIT_"), 5_000)).toBe(true);
+
+      const output = raw();
+      const setColor = output.indexOf("\x1b]10;#c80df5\x1b\\");
+      const prompt = output.indexOf("Approve?");
+      const resetColor = output.lastIndexOf("\x1b]110\x1b\\");
+      expect(setColor).toBeGreaterThanOrEqual(0);
+      expect(prompt).toBeGreaterThan(setColor);
+      expect(resetColor).toBeGreaterThan(prompt);
+      expect(resetColor).toBeGreaterThan(output.lastIndexOf("\x1b]10;"));
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a blocked tool in terminal mode shows its guidance on its own line",
+    async () => {
+      const root = createAskPermissionRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("blocked_install", "install_skill", { source: "owner/repo@blocked-skill" }),
+        fakeGatewayFinalText("Blocked action handled.\n"),
+      ]);
+      gateways.push(gateway);
+
+      // With stdin from /dev/null the approval prompt is unavailable, so the call is refused with guidance.
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Install the blocked skill."], "/dev/null"),
+        cwd: root.workspace,
+        env: permissionAskEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      // A refused call ends the run with status 1, so no later reply prints.
+      await session.waitForText("__FX_EXIT_1__", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toMatch(
+        /^⚠ permission: fx ask: permission required for tool execution in noninteractive mode\s*$/m,
+      );
+      expect(scrollback).toContain("fx ask: rerun with --auto to review this exact action automatically");
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "Ctrl-C while an MCP form is open ends fx and turns autowrap back on",
+    async () => {
+      const root = createMcpFormRoot({ type: "string", title: "Release note" });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
+        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+        fakeGatewayFinalText("Form was not answered.\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+
+      // fx is the pane's own process, so the Ctrl-C reaches fx and no wrapper shell.
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: directCommand(["ask", "--auto", "--no-save", "Fill the form, then cancel it."]),
+        cwd: root.workspace,
+        env: mcpFormEnv(root.home, gateway),
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      const outputPath = join(root.root, "pane-output.bin");
+      session.startPaneOutputCapture(outputPath);
+
+      await session.waitForText("Enter a value:", MCP_TIMEOUT);
+      await session.sendKeys("C-c");
+      await session.waitForText("Pane is dead", MCP_TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toMatch(/^MCP server fixture requests Release note \(required\)\s*$/m);
+      expect(scrollback).toMatch(/^Reason: Choose the next step\s*$/m);
+      expect(scrollback).toMatch(/^Enter a value: \^C\s*$/m);
+      // fx ends by re-raising SIGINT, which a shell reports as exit 130. tmux 3.6 names the
+      // signal "2" in its dead-pane line and tmux 3.6a names it "int".
+      expect(session.paneStatus()).toEqual({ dead: true, status: null });
+      expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
+
+      // The restore sequence comes after the last autowrap change, and it turns autowrap on.
+      const output = await readOutputUntil(outputPath, "\x1b[?25h\x1b[?7h");
+      const lastAutowrapOff = output.lastIndexOf("\x1b[?7l");
+      expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
+      expect(output.slice(lastAutowrapOff)).toContain("\x1b[?25h\x1b[?7h");
+    },
+    MCP_TIMEOUT,
   );
 });
 
@@ -1612,7 +3226,7 @@ describe("fx ask shell startup files", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Check the secret.");
-        await session.waitForPane((pane) => pane.includes("SECRET_CHECK_DONE") && turnSettled(pane), TIMEOUT);
+        await session.waitForReplyAndTurnEnd("SECRET_CHECK_DONE", TIMEOUT);
         await session.sendText("/trace");
         await session.waitForText("Trace saved at", TIMEOUT);
       } finally {
@@ -1630,4 +3244,79 @@ describe("fx ask shell startup files", () => {
     },
     TIMEOUT,
   );
+});
+
+describe("fx ask web_fetch URLs", () => {
+  // Each URL shows as the one URL reader shows it in every line fx ask writes: no user info, no credential value,
+  // and none of a URL no reader reads the same way.
+  const calls = [
+    { id: "fetch_tail", url: "https://example.com/p?a&token=tok_test_A1&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+    { id: "fetch_fragment", url: "https://example.com/cb#access_token=tok_test_A2&state=x", shown: "https://example.com/cb#access_token=[redacted]&state=x" },
+    { id: "fetch_user", url: "https://user:tok_test_A3@docs.example.org/p", shown: "https://[redacted]@docs.example.org/p" },
+    { id: "fetch_port", url: "https://user:pw@host:tok_test_A4/x", shown: "[redacted URL]" },
+    { id: "fetch_bracket", url: "https://[user:tok_test_A5]foo?x=@host/", shown: "[redacted URL]" },
+    { id: "fetch_plain", url: "https://example.com/docs?q=zig", shown: "https://example.com/docs?q=zig" },
+    { id: "fetch_user_query", url: "https://user:tok_test_123@example.com/p?q=zig", shown: "https://[redacted]@example.com/p?q=zig" },
+    // A URL inside a query or fragment value shows by the same rule (FXC-3349).
+    { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+    { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/p#http://[redacted]@other.com/x" },
+    { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
+    // A url that is not a string shows none of it, and its error names no URL (FXC-3432).
+    { id: "fetch_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: "[redacted URL]", errorNamesUrl: false },
+    { id: "fetch_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: "[redacted URL]", errorNamesUrl: false },
+    // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
+    // `&` never show their secret (FXC-3429).
+    { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
+    { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
+    { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+    { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
+    { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+    { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
+  ];
+
+  function fetchGateway() {
+    return startFakeGateway([
+      fakeGatewaySse([
+        ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "web_fetch", input: { url: call.url } })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("FXC3024_ASK_DONE\n"),
+    ]);
+  }
+
+  function fetchRoot() {
+    const root = createRoot();
+    // A denied domain never reaches the network; web_fetch refuses the others before it sends anything.
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:example.com": "deny" } } }));
+    return root;
+  }
+
+  test("fx ask --json and --stream-events name no secret of a fetch's URL in stdout or stderr", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = fetchGateway();
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the pages."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      expect(result.stdout, mode).not.toContain("tok_test_");
+      expect(result.stderr, mode).not.toContain("tok_test_");
+      if (mode !== "--stream-events") continue;
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of calls) {
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
+        expect(start?.target, call.id).toBe(call.shown);
+        const end = events.find((event) => event.type === "tool_end" && event.call_id === call.id);
+        expect(end, call.id).toBeDefined();
+        if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(call.shown);
+      }
+    }
+  }, TIMEOUT * 2);
 });

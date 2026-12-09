@@ -4,6 +4,7 @@
 //! `--tool-placement` flag set it. fx resolves it once at startup, so a
 //! conversation's tools never change while it runs.
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 
 pub const Placement = enum {
@@ -31,6 +32,7 @@ pub const Tool = enum {
     web_fetch,
     web_search,
     shell,
+    monitor,
     install_skill,
     subagent,
     ask_user_question,
@@ -231,11 +233,15 @@ const fuzz_names = [_][]const u8{ "shell", "install_skill", "read_tool_result", 
 const fuzz_values = [_][]const u8{ "toolbox", "direct", "DIRECT", " Toolbox\n", "toolboxx", "", "\"direct\"", "true" };
 const fuzz_separators = [_][]const u8{ "=", " = ", "==", "" };
 
+/// The most bytes of an input that `fuzzParse` reads. A saved input past it
+/// reads as empty.
+const tool_placement_parse_buffer_bytes = 48;
+
 /// Byte triples pick a tool name, a separator, and a value, built into one
 /// `--tool-placement` value and a settings object; a first byte of 0xff
 /// takes the rest as both texts.
 fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [48]u8 = undefined;
+    var buffer: [tool_placement_parse_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var flag: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer flag.deinit();
@@ -252,9 +258,9 @@ fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
             const value = fuzz_values[bytes[index + 2] % fuzz_values.len];
             if (index == 0) try flag.writer.print("{s}{s}{s}", .{ name, fuzz_separators[bytes[index + 1] % fuzz_separators.len], value });
             if (index > 0) try object.writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, &object.writer);
+            try text_utils.writeJsonCompact(name, &object.writer);
             try object.writer.writeByte(':');
-            if (bytes[index + 1] % 2 == 0) try std.json.Stringify.value(value, .{}, &object.writer) else try object.writer.writeAll(value);
+            if (bytes[index + 1] % 2 == 0) try text_utils.writeJsonCompact(value, &object.writer) else try object.writer.writeAll(value);
         }
         try object.writer.writeByte('}');
     }
@@ -287,4 +293,8 @@ test "tool placement parsing reads a placement or an error from any text" {
             "\xff{\"shell\":\"toolbox\",\"shell\":\"direct\"}",
         }) ++ @import("fuzz_corpus").tool_placement_parse.*),
     });
+}
+
+test "every saved input of the tool_placement_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_placement_parse, tool_placement_parse_buffer_bytes);
 }

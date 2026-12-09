@@ -4,9 +4,11 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   realpathSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,38 +18,73 @@ import {
   buildEvalProcessEnv,
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
-  envWithoutFxHome,
+  DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
+  fxChildEnv,
   needsProcessSnapshot,
+  REPO_ROOT,
   runFx,
+  runTeardownSync,
 } from "../evals/eval-helpers";
+import { liveVercelChildEnv } from "../evals/live-vercel-runner";
+import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
+import { bunSpawnFx, bunSpawnFxSync, execFxSync, fxProcessEnv, spawnFx, spawnFxSync } from "./fx-spawn";
+import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   buildObservedCommand,
+  buildTmuxLaunchCommand,
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  lastComposerLine,
   localCreditsEnv,
+  MIRRORED_ENV_KEYS,
   paneExitMatches,
+  paneStatusFromTmux,
   parseSingleChildPid,
+  shellQuote,
+  startDynamicFakeGateway,
+  TMUX_NO_CONFIG,
+  TEST_TMUX_SERVER,
   TmuxSession,
+  tmux,
+  tmuxArgv,
   tmuxAvailable,
+  tmuxReportsServerGone,
+  tmuxShellCommand,
+  shellWord,
+  tmuxStatus,
+  turnSettled,
 } from "./tmux-helpers";
+import { directTmuxCalls } from "./tmux-call-scan";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
-const ISOLATED_KEYS = [
-  "AI_GATEWAY_API_KEY",
-  "VERCEL_OIDC_TOKEN",
-  "FX_TEST_GATEWAY_CHAT_URL",
-  "FX_TEST_GATEWAY_MODELS_URL",
-  "FX_TEST_GATEWAY_CREDITS_URL",
-  // A developer's terminal recording and the bridge of the fx session that
-  // started their tmux server must not reach a test's fx.
-  "FX_DEBUG_RECORD",
-  "FX_DEBUG_RECORD_SILENT_BANNER",
-  "FX_RECORD",
-  "FX_RECORD_INPUT",
-  "FX_MCP_CALL_SOCKET",
-  "FX_MCP_CALL_TOKEN",
-] as const;
+const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
+  "FX_TEST_SKIP_ONBOARDING",
+  "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
+]);
+const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
+  "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_DOCTOR_BEARER_UNSET",
+  "FX_TEST_HDR_MOD_UNSET",
+  "FX_TEST_HDR_SETTINGS_UNSET",
+  "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
+  "FX_TEST_MOD_HEADER_UNSET",
+  "FX_TEST_MOD_VAULT_UNSET",
+  "FX_TEST_SETTINGS_TEAM",
+  "FX_TEST_SHELL_PARITY_ALL_SHELLS",
+  "FX_TEST_SNAPSHOT_MARKER",
+  "FX_TEST_TERM",
+  "FX_TEST_VAULT_TOKEN",
+]);
+const tmuxFxTest = test.skipIf(!tmuxAvailable() || !existsSync(FX_BIN));
+const HELD_ENV_REPLY = "NO_HOLD_REACHED_FX";
+const HELD_ENV_WAIT_MS = 15_000;
+const HELD_ENV_TEST_TIMEOUT_MS = 60_000;
 
 test("pane exit matching requires the expected observed status", () => {
   expect(paneExitMatches({ dead: false, status: null }, 0)).toBe(false);
@@ -55,6 +92,137 @@ test("pane exit matching requires the expected observed status", () => {
   expect(paneExitMatches({ dead: true, status: 0 }, 0)).toBe(true);
   expect(paneExitMatches({ dead: true, status: 1 }, 0)).toBe(false);
   expect(paneExitMatches({ dead: true, status: 37 }, 37)).toBe(true);
+});
+
+test("only tmux's errors for a server that does not run count as a gone pane", () => {
+  // The messages tmux prints when the server was killed and when its socket
+  // was never made.
+  expect(tmuxReportsServerGone("no server running on /tmp/tmux-1000/fx-e2e")).toBe(true);
+  expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (No such file or directory)")).toBe(true);
+  expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (Connection refused)")).toBe(true);
+  expect(tmuxReportsServerGone("error connecting to /tmp/tmux-1000/fx-e2e (Permission denied)")).toBe(false);
+  expect(tmuxReportsServerGone("directory /tmp/fx-e2e/tmux-1000 has unsafe permissions")).toBe(false);
+  expect(tmuxReportsServerGone("protocol version mismatch (client 8, server 7)")).toBe(false);
+  expect(tmuxReportsServerGone("")).toBe(false);
+});
+
+test("a pane's status reads tmux's answer, and a tmux error that is not a gone server throws", () => {
+  const target = "fx-test-1:0.0";
+  const recorded = () => 7;
+  expect(paneStatusFromTmux(target, { output: "%3:0:\n" }, recorded)).toEqual({ dead: false, status: null });
+  expect(paneStatusFromTmux(target, { output: "%3:1:0\n" }, recorded)).toEqual({ dead: true, status: 0 });
+  // tmux marks the pane dead before it has the exit status.
+  expect(paneStatusFromTmux(target, { output: "%3:1:\n" }, recorded)).toEqual({ dead: true, status: 7 });
+  // The session is gone and the server still runs.
+  expect(paneStatusFromTmux(target, { output: "::\n" }, recorded)).toEqual({ dead: true, status: 7 });
+  expect(paneStatusFromTmux(target, { error: "no server running on /tmp/tmux-1000/fx" }, recorded))
+    .toEqual({ dead: true, status: 7 });
+  expect(() => paneStatusFromTmux(target, { error: "directory /tmp/fx/tmux-1000 has unsafe permissions" }, recorded))
+    .toThrow(`tmux could not report pane ${target}: directory /tmp/fx/tmux-1000 has unsafe permissions`);
+  expect(() => paneStatusFromTmux(target, { error: "spawnSync tmux ENOENT" }, recorded)).toThrow("spawnSync tmux ENOENT");
+});
+
+tmuxTest("a session that ended while its server still runs reads as dead with its exit status", async () => {
+  const socketName = `fx-pane-gone-${process.pid}-${Date.now().toString(36)}`;
+  const keeper = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+  try {
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    expect(keeper.isAlive()).toBe(true);
+    expect(ended.paneStatus()).toEqual({ dead: true, status: 3 });
+  } finally {
+    await ended.kill();
+    await keeper.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A wait that times out on an ended session says why its screen is empty: the
+// program's exit status and the last 2000 bytes of its stderr, cut by bytes.
+tmuxTest("every wait on an ended session names its exit status and the last 2000 bytes of its stderr", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-ended-note-"));
+  const stderrPath = join(dir, "stderr.log");
+  const payload = join(dir, "payload");
+  // 3000 bytes of three-byte characters and an 11-byte end, so the last 2000
+  // bytes start on a character: 663 of them, then the end. A cut by
+  // characters would keep all 1000 of them.
+  writeFileSync(payload, "€".repeat(1000) + "X_TAIL_END\n");
+  const expectedTail = "€".repeat(663) + "X_TAIL_END\n";
+  const waits: Record<string, (session: TmuxSession) => Promise<unknown>> = {
+    waitForPane: (session) => session.waitForPane(() => false, 200),
+    waitForStableGrid: (session) => session.waitForStableGrid(["never"], (grid) => grid, 200),
+    waitForStableComposer: (session) => session.waitForStableComposer(200, 50),
+    waitForStableScrollback: (session) => session.waitForStableScrollback(() => false, 200),
+    waitForCursor: (session) => session.waitForCursor(() => false, 200),
+  };
+  try {
+    for (const [name, wait] of Object.entries(waits)) {
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        cmd: `sh -c 'cat "$0" >&2; exit 134' ${shellQuote(payload)}`,
+        stderrPath,
+        startupWaitMs: 0,
+      });
+      try {
+        expect(await session.waitForSessionEnd()).toBe(true);
+        const message = await wait(session).then(() => "", (err: Error) => err.message);
+        expect(message, name).toContain("The tmux session has ended; its program's exit status: 134.");
+        expect(message.split("Its stderr (last 2000 bytes):\n")[1], name).toBe(expectedTail);
+      } finally {
+        await session.kill();
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A live session, and a session whose dead pane tmux keeps, show their pane,
+// so their timeouts add no ended-session note.
+tmuxTest("a wait on a live session or a kept dead pane adds no ended-session note", async () => {
+  const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+  const kept = await TmuxSession.create({ cmd: "sh -c 'exit 5'", startupWaitMs: 0, remainOnExit: true });
+  try {
+    const deadline = Date.now() + 5_000;
+    while (kept.isPaneAlive() && Date.now() < deadline) await Bun.sleep(25);
+    expect(kept.isPaneAlive()).toBe(false);
+    for (const session of [live, kept]) {
+      const message = await session.waitForPane(() => false, 200).then(() => "", (err: Error) => err.message);
+      expect(message).toContain("Timed out waiting for pane predicate");
+      expect(message).not.toContain("has ended");
+      const cursorMessage = await session.waitForCursor(() => false, 200).then(() => "", (err: Error) => err.message);
+      expect(cursorMessage).toContain("Timed out waiting for cursor predicate");
+      expect(cursorMessage).not.toContain("has ended");
+    }
+  } finally {
+    await kept.kill();
+    await live.kill();
+  }
+});
+
+// waitForCursor names an ended session in its timeout too, and a cursor read
+// that fails on a live session reaches the caller unchanged.
+tmuxTest("waitForCursor's timeout names an ended session, and a live session's read error passes through", async () => {
+  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 7'", startupWaitMs: 0 });
+  const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+  try {
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    // No time to read the cursor: the timeout itself must carry the note.
+    const timeoutMessage = await ended.waitForCursor(() => false, 0).then(() => "", (err: Error) => err.message);
+    expect(timeoutMessage).toContain("Timed out waiting for cursor predicate");
+    expect(timeoutMessage).toContain("The tmux session has ended; its program's exit status: 7.");
+
+    const readError = new Error("cursor read failed");
+    live.cursorPosition = () => {
+      throw readError;
+    };
+    expect(await live.waitForCursor(() => false, 200).then(() => null, (err: unknown) => err)).toBe(readError);
+  } finally {
+    await live.kill();
+    await ended.kill();
+  }
 });
 
 test("launched process PID parsing requires one direct child", () => {
@@ -108,6 +276,64 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or no server", async () => {
+  const socketName = `fx-roe-format-${process.pid}-${Date.now().toString(36)}`;
+  const first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  try {
+    expect(first.remainOnExitFormat().length).toBeGreaterThan(0);
+    // The server still runs, and tmux exits 0 for a target it cannot find.
+    await first.kill();
+    expect(() => first.remainOnExitFormat()).toThrow(`tmux found no pane ${first.name}:0.0`);
+    await second.kill();
+    expect(() => second.remainOnExitFormat()).toThrow(/no server running|error connecting/);
+  } finally {
+    await second.kill();
+    await first.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+tmuxTest("a test that times out does not leave its tmux server or pane process after Bun exits", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-tmux-timeout-"));
+  const socketName = `fx-timeout-${process.pid}-${Date.now().toString(36)}`;
+  const report = join(dir, "report.json");
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  writeFileSync(
+    join(dir, "timed-out.test.ts"),
+    [
+      `import { writeFileSync } from "node:fs";`,
+      `import { test } from "bun:test";`,
+      `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+      `test("body keeps waiting after its timeout", async () => {`,
+      `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${JSON.stringify(socketName)} });`,
+      `  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ name: session.name, pane: session.processPid() }));`,
+      `  await session.waitForPane(() => false, 30_000);`,
+      `}, 3_000);`,
+      `test("a later test ends the file", () => {});`,
+    ].join("\n"),
+  );
+  try {
+    // The child fails by design: its first test times out. Only its leftovers matter.
+    spawnSync(process.execPath, ["test", join(dir, "timed-out.test.ts")], {
+      cwd: import.meta.dir,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    const { name, pane } = JSON.parse(readFileSync(report, "utf8")) as { name: string; pane: number };
+    expect(tmuxStatus(["has-session", "-t", name], { stdio: "pipe", server: socketName })).not.toBe(0);
+    const paneState = spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8" }).stdout.trim();
+    expect(paneState === "" || paneState.startsWith("Z")).toBe(true);
+  } finally {
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("held gateway response disposes before it is requested", async () => {
   const held = heldFakeGatewayFinalText();
@@ -237,10 +463,10 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   const probePath = join(root, "probe.mjs");
   const resultPath = join(root, "result.json");
   const originalValues = new Map(
-    ISOLATED_KEYS.map((key) => [key, process.env[key]] as const),
+    DEFAULT_UNSET_ENV_KEYS.map((key) => [key, process.env[key]] as const),
   );
   const staleValues = Object.fromEntries(
-    ISOLATED_KEYS.map((key) => [key, `stale-${key.toLowerCase()}`]),
+    DEFAULT_UNSET_ENV_KEYS.map((key) => [key, `stale-${key.toLowerCase()}`]),
   );
   const seedEnv = {
     ...process.env,
@@ -249,20 +475,19 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
 
   let session: TmuxSession | undefined;
   try {
-    execFileSync(
-      "tmux",
-      ["-L", socketName, "new-session", "-d", "-s", "fx-stale-env-seed", "sleep 60"],
-      { env: seedEnv, stdio: "pipe" },
+    tmux(
+      [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-stale-env-seed", "sleep 60"],
+      { env: seedEnv, stdio: "pipe", server: socketName },
     );
 
-    for (const key of ISOLATED_KEYS) delete process.env[key];
+    for (const key of DEFAULT_UNSET_ENV_KEYS) delete process.env[key];
 
     const explicitCredential = "explicit-auth-sentinel";
     const explicitRecordInput = "explicit-record-input-sentinel";
     writeFileSync(
       probePath,
       `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
-        ISOLATED_KEYS.map((key) =>
+        DEFAULT_UNSET_ENV_KEYS.map((key) =>
           `  ${JSON.stringify(key)}: process.env[${JSON.stringify(key)}] ?? null,\n`
         ).join("") +
         "}));\nawait Bun.sleep(5_000);\n",
@@ -289,40 +514,46 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     // never a stale one.
     expect(observed.FX_RECORD_INPUT).toBe(explicitRecordInput);
     expect(observed.FX_TEST_GATEWAY_CREDITS_URL).toBe(localCreditsEnv({}).FX_TEST_GATEWAY_CREDITS_URL);
-    for (const key of ISOLATED_KEYS) {
+    for (const key of DEFAULT_UNSET_ENV_KEYS) {
       if (key === "AI_GATEWAY_API_KEY" || key === "FX_RECORD_INPUT" || key === "FX_TEST_GATEWAY_CREDITS_URL") continue;
-      expect(observed[key], `${key} reached the pane`).toBeNull();
+      if (TMUX_DEFAULT_TEST_SWITCHES.has(key)) {
+        expect(observed[key], `${key} should use tmux default`).toBe("1");
+      } else if (key === "TMUX" || key === "TMUX_PANE") {
+        // tmux sets these for the pane itself, naming the pane's own server.
+        continue;
+      } else {
+        expect(observed[key], `${key} reached the pane`).toBeNull();
+      }
     }
+    expect(observed.TMUX).toContain(`/${socketName},`);
+    expect(observed.TMUX_PANE).toMatch(/^%\d+$/);
 
-    const startCommand = execFileSync(
-      "tmux",
+    const startCommand = tmux(
       [
-        "-L",
-        socketName,
         "display-message",
         "-t",
         `${session.name}:0.0`,
         "-p",
         "#{pane_start_command}",
       ],
-      { encoding: "utf8" },
+      { encoding: "utf8", server: socketName },
     );
     expect(startCommand).not.toContain(explicitCredential);
     for (const value of Object.values(staleValues)) {
       expect(startCommand).not.toContain(value);
     }
-    const sessionEnvironment = execFileSync(
-      "tmux",
-      ["-L", socketName, "show-environment", "-t", session.name],
-      { encoding: "utf8" },
+    const sessionEnvironment = tmux(
+      ["show-environment", "-t", session.name],
+      { encoding: "utf8", server: socketName },
     );
     expect(sessionEnvironment).not.toContain("AI_GATEWAY_API_KEY=");
     expect(sessionEnvironment).not.toContain(explicitCredential);
   } finally {
     await session?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
     for (const [key, value] of originalValues) {
@@ -332,6 +563,161 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// A pane starts from its tmux server's environment, so a server that a
+// TmuxSession starts must hold FX_SOUND=0 even when the tests run with sound.
+// Every tmux call here names the test's own socket, and TMUX and TMUX_PANE
+// are cleared while it runs, so it never reaches a developer's tmux server.
+tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests run with FX_SOUND=max", async () => {
+  const socketName = `fx-sound-server-${process.pid}-${Date.now()}`;
+  const original = { FX_SOUND: process.env.FX_SOUND, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+  process.env.FX_SOUND = "max";
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 100, socketName });
+    const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
+    expect(global.trim()).toBe("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
+  const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
+  const settings = new Set<string>();
+  for (const match of text.matchAll(/"(FX_[A-Z0-9_]+)"/g)) {
+    if (!match[1]!.startsWith("FX_TEST_")) settings.add(match[1]!);
+  }
+  expect(settings).toContain("FX_PROVIDER_ORDER");
+  expect(settings).toContain("FX_SOUND");
+  // `fxChildEnv` and `TmuxSession` set FX_SOUND=0 themselves, so a test
+  // never plays sound unless it sets FX_SOUND.
+  settings.delete("FX_SOUND");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
+  // A pane would take an unset name back from this process.
+  expect(MIRRORED_ENV_KEYS.filter((name) => unset.has(name))).toEqual([]);
+});
+
+test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
+  const src = join(REPO_ROOT, "src");
+  const switches = new Set<string>();
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".zig")) continue;
+    const text = readFileSync(join(src, file), "utf8");
+    for (const match of text.matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
+      if (!UNIT_ONLY_TEST_ENV_KEYS.has(match[1]!)) switches.add(match[1]!);
+    }
+  }
+  expect(switches).toContain("FX_TEST_REPORT_DELIVERY_HELD");
+  expect(switches).toContain("FX_TEST_SHELL_QUIET_NOTICE_MS");
+  expect(switches).toContain("FX_TEST_MCP_IDLE_MS");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
+  expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
+});
+
+/// The phases of the `workspace_capture` items that the profile's sessions
+/// saved, from whole log lines only, so it can read a log fx still writes.
+function savedCapturePhases(home: string): string[] {
+  if (!existsSync(storeRoot(home))) return [];
+  return savedSessionIds(home).flatMap((id) => {
+    const log = join(storeRoot(home), id, "log.jsonl");
+    if (!existsSync(log)) return [];
+    return parseCompleteJsonlLines<any>(readFileSync(log, "utf8"))
+      .filter((line) => line.kind === "item" && line.type === "workspace_capture")
+      .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data).phase);
+  });
+}
+
+// fx reads its holds in release builds. A start capture that sees its hold
+// writes the marker, and a search that sees FX_TEST_GREP_RELEASE waits for a
+// file that never comes, so the reply after it never shows.
+tmuxFxTest("test holds in the tmux server's environment never reach fx", async () => {
+  const socketName = `fx-held-env-${process.pid}-${Date.now().toString(36)}`;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-held-env-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "fx.stderr");
+  const captureHeld = join(root, "capture-held");
+  // A start capture that saw its hold goes on at once after its marker.
+  const captureRelease = join(root, "capture-release");
+  const grepRelease = join(root, "grep-release");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
+  writeFileSync(join(workspace, "notes.txt"), "needle\n");
+  writeFileSync(captureRelease, "");
+  for (const args of [["init", "-q", "-b", "main"], ["add", "notes.txt"], ["commit", "-q", "-m", "first"]]) {
+    execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", ...args], {
+      cwd: workspace,
+      env: { HOME: home, GIT_CONFIG_NOSYSTEM: "1", PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      stdio: "pipe",
+    });
+  }
+  const gateway = startDynamicFakeGateway((body) =>
+    body.includes("held-env-grep")
+      ? fakeGatewayFinalText(HELD_ENV_REPLY)
+      : fakeGatewayToolCall("held-env-grep", "grep_files", { pattern: "needle" })
+  );
+
+  let session: TmuxSession | undefined;
+  try {
+    tmux(
+      [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-held-env-seed", "sleep 60"],
+      {
+        server: socketName,
+        env: {
+          ...process.env,
+          FX_TEST_WORKSPACE_CAPTURE_START_HELD: captureHeld,
+          FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: captureRelease,
+          FX_TEST_GREP_RELEASE: grepRelease,
+        },
+        stdio: "pipe",
+      },
+    );
+    session = await TmuxSession.create({
+      cwd: workspace,
+      socketName,
+      stderrPath,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-held-env-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Find the needle.");
+    const replied = await session.waitForText(HELD_ENV_REPLY, HELD_ENV_WAIT_MS).then(() => true, () => false);
+    // The saved start capture shows that the capture passed its hold point.
+    await session.waitForPane(() => savedCapturePhases(home).includes("start"), HELD_ENV_WAIT_MS);
+    expect(savedCapturePhases(home)).toContain("start");
+
+    expect({ replied, captureHeld: existsSync(captureHeld) }).toEqual({ replied: true, captureHeld: false });
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await session?.kill();
+    gateway.stop();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+    rmSync(root, { recursive: true, force: true });
+  }
+}, HELD_ENV_TEST_TIMEOUT_MS);
 
 tmuxTest("pane environment does not poison a shared tmux server", async () => {
   const socketName = `fx-pe-${process.pid}-${Date.now().toString(36)}`;
@@ -390,12 +776,74 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
     await second?.kill();
     await first?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
     if (originalRecord === undefined) delete process.env.FX_RECORD;
     else process.env.FX_RECORD = originalRecord;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("waitForReplyAndTurnEnd without a timeout waits as long as waitForText does", async () => {
+  const timeouts: Array<number | undefined> = [];
+  const stub = { waitForPane: async (_predicate: (pane: string) => boolean, timeoutMs?: number) => {
+    timeouts.push(timeoutMs);
+    return "";
+  } };
+  await TmuxSession.prototype.waitForReplyAndTurnEnd.call(stub as unknown as TmuxSession, "REPLY");
+  await TmuxSession.prototype.waitForText.call(stub as unknown as TmuxSession, "REPLY");
+  expect(timeouts[0]).toBeDefined();
+  expect(timeouts[0]).toBe(timeouts[1]);
+});
+
+tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's text", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-tmux-reply-turn-end-"));
+  const releasePath = join(root, "release");
+  const scriptPath = join(root, "pane.sh");
+  writeFileSync(scriptPath, [
+    "printf 'REPLY_TEXT_DONE\\nGenerating (1s)\\n'",
+    `while [ ! -e '${releasePath}' ]; do sleep 0.05; done`,
+    "clear",
+    "printf 'REPLY_TEXT_DONE\\n'",
+    "sleep 60",
+    "",
+  ].join("\n"));
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({ cmd: `/bin/sh ${scriptPath}`, startupWaitMs: 0 });
+    await session.waitForPane(
+      (pane) => pane.includes("REPLY_TEXT_DONE") && pane.includes("Generating ("),
+      10_000,
+    );
+    // The pane now shows the text and a live turn until the release file exists. A second
+    // capture means the helper's first check of that pane did not return, while a helper that
+    // checked only the text would return at the first one.
+    const capture = session.capturePane.bind(session);
+    let captures = 0;
+    let secondCapture!: () => void;
+    const sawSecondCapture = new Promise<void>((resolve) => { secondCapture = resolve; });
+    session.capturePane = async (...args: Parameters<TmuxSession["capturePane"]>) => {
+      const pane = await capture(...args);
+      captures += 1;
+      if (captures === 2) secondCapture();
+      return pane;
+    };
+    let settledPane: string | undefined;
+    const settled = session.waitForReplyAndTurnEnd("REPLY_TEXT_DONE", 10_000).then((pane) => {
+      settledPane = pane;
+    });
+    await Promise.race([sawSecondCapture, settled]);
+    expect(settledPane).toBeUndefined();
+
+    writeFileSync(releasePath, "");
+    await settled;
+    expect(settledPane).toContain("REPLY_TEXT_DONE");
+    expect(settledPane).not.toContain("Generating (");
+  } finally {
+    await session?.kill();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -426,10 +874,54 @@ tmuxTest("minimum history lines survive a fresh tmux server restart", async () =
     await session?.kill();
     await first?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
+  }
+});
+
+tmuxTest("a tmux server the harness starts ignores the developer's tmux config", async () => {
+  const socketName = `fx-no-config-${process.pid}-${Date.now().toString(36)}`;
+  const referenceSocket = `${socketName}-ref`;
+  const home = mkdtempSync(join(tmpdir(), "fx-tmux-hostile-home-"));
+  const hostileConfig = "set -g base-index 1\nset -g pane-base-index 1\nset -g remain-on-exit-format 'HOSTILE'\n";
+  writeFileSync(join(home, ".tmux.conf"), hostileConfig);
+  mkdirSync(join(home, ".config", "tmux"), { recursive: true });
+  writeFileSync(join(home, ".config", "tmux", "tmux.conf"), hostileConfig);
+  const savedHome = process.env.HOME;
+  const savedConfigHome = process.env.XDG_CONFIG_HOME;
+  const serverState = (socket: string, sessionName: string) => {
+    const onServer = (...args: string[]) => tmux(args, { encoding: "utf8", server: socket }).trim();
+    return {
+      indexes: onServer("display-message", "-p", "-t", sessionName, "#{window_index}.#{pane_index}"),
+      deadPaneFormat: onServer("show-options", "-gv", "remain-on-exit-format"),
+    };
+  };
+  let session: TmuxSession | undefined;
+  try {
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = join(home, ".config");
+    try {
+      session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedConfigHome;
+    }
+    // tmux's defaults, from a server that loads no config at all.
+    tmux(["-f", "/dev/null", "new-session", "-d", "-s", "reference", "sleep 30"], { server: referenceSocket });
+    expect(serverState(socketName, session.name)).toEqual(serverState(referenceSocket, "reference"));
+  } finally {
+    await session?.kill();
+    for (const socket of [socketName, referenceSocket]) {
+      try {
+        tmux(["kill-server"], { stdio: "pipe", server: socket });
+      } catch {}
+    }
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -469,8 +961,9 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
   } finally {
     for (const session of sessions) await session.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
     if (previous === undefined) delete process.env.FX_HOME;
@@ -479,25 +972,102 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
   }
 });
 
-test("envWithoutFxHome drops FX_HOME and keeps the rest", () => {
-  const env = { FX_HOME: "/Users/example/profile", HOME: "/Users/example", PATH: "/usr/bin" };
+test("fxChildEnv drops every name on the unset list and keeps the caller's own", () => {
+  const inherited: Record<string, string> = { PATH: "/usr/bin" };
+  for (const key of DEFAULT_UNSET_ENV_KEYS) inherited[key] = `stale-${key.toLowerCase()}`;
 
-  expect(envWithoutFxHome(env)).toEqual({ HOME: "/Users/example", PATH: "/usr/bin" });
-  expect(env.FX_HOME).toBe("/Users/example/profile");
+  // Every child is muted, unless the test sets FX_SOUND itself.
+  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
+  expect(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited })).toEqual({
+    PATH: "/usr/bin",
+    FX_SOUND: "0",
+    HOME: "/Users/example",
+    FX_HOME: "/Users/example/profile",
+    NO_COLOR: undefined,
+  });
+  expect(fxChildEnv({}, { inherited, keepCredentials: true })).toEqual({
+    PATH: "/usr/bin",
+    FX_SOUND: "0",
+    AI_GATEWAY_API_KEY: "stale-ai_gateway_api_key",
+    VERCEL_OIDC_TOKEN: "stale-vercel_oidc_token",
+    VERCEL_TOKEN: "stale-vercel_token",
+  });
+  expect(DEFAULT_UNSET_ENV_KEYS).toContain("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
+  expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
+  // A developer's routing and reviewer model stay out of a test's fx.
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
+  expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 
-test("buildEvalProcessEnv drops the inherited FX_HOME", () => {
-  const previous = process.env.FX_HOME;
+test("buildEvalProcessEnv drops inherited test switches while keeping credentials and explicit overrides", () => {
+  const prevFxHome = process.env.FX_HOME;
+  const prevBudget = process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS;
+  const prevQuiet = process.env.FX_TEST_SHELL_QUIET_NOTICE_MS;
+  const prevKey = process.env.AI_GATEWAY_API_KEY;
   process.env.FX_HOME = "/Users/example/profile";
+  process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS = "100";
+  process.env.FX_TEST_SHELL_QUIET_NOTICE_MS = "250";
+  process.env.AI_GATEWAY_API_KEY = "eval-credential-sentinel";
 
   try {
     const env = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model");
 
     expect(env).not.toHaveProperty("FX_HOME");
+    expect(env).not.toHaveProperty("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
+    expect(env).not.toHaveProperty("FX_TEST_SHELL_QUIET_NOTICE_MS");
+    expect(env.AI_GATEWAY_API_KEY).toBe("eval-credential-sentinel");
     expect(env.HOME).toBe("/tmp/fx-eval-home-test");
+    expect(env.FX_MODEL).toBe("selected/model");
+
+    const explicit = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model", {
+      FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+    });
+    expect(explicit.FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
   } finally {
-    if (previous === undefined) delete process.env.FX_HOME;
-    else process.env.FX_HOME = previous;
+    if (prevFxHome === undefined) delete process.env.FX_HOME;
+    else process.env.FX_HOME = prevFxHome;
+    if (prevBudget === undefined) delete process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS;
+    else process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS = prevBudget;
+    if (prevQuiet === undefined) delete process.env.FX_TEST_SHELL_QUIET_NOTICE_MS;
+    else process.env.FX_TEST_SHELL_QUIET_NOTICE_MS = prevQuiet;
+    if (prevKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+    else process.env.AI_GATEWAY_API_KEY = prevKey;
+  }
+});
+
+test("liveVercelChildEnv strips ambient fx test switches while keeping VERCEL_TOKEN and FX_SOUND=0", () => {
+  const previous = {
+    FX_HOME: process.env.FX_HOME,
+    FX_RECORD: process.env.FX_RECORD,
+    FX_DEBUG_RECORD: process.env.FX_DEBUG_RECORD,
+    FX_TEST_FAIL_ON_DURABLE_MUTATION: process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION,
+    FX_TEST_VERCEL_API_URL: process.env.FX_TEST_VERCEL_API_URL,
+  };
+  process.env.FX_HOME = "/Users/example/profile";
+  process.env.FX_RECORD = "/tmp/ambient.fxtape";
+  process.env.FX_DEBUG_RECORD = "1";
+  process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = "1";
+  process.env.FX_TEST_VERCEL_API_URL = "http://127.0.0.1:9999";
+
+  try {
+    const childEnv = liveVercelChildEnv("vca_test_token");
+    expect(childEnv).not.toHaveProperty("FX_HOME");
+    expect(childEnv).not.toHaveProperty("FX_RECORD");
+    expect(childEnv).not.toHaveProperty("FX_DEBUG_RECORD");
+    expect(childEnv).not.toHaveProperty("FX_TEST_FAIL_ON_DURABLE_MUTATION");
+    expect(childEnv).not.toHaveProperty("FX_TEST_VERCEL_API_URL");
+    expect(childEnv.VERCEL_TOKEN).toBe("vca_test_token");
+    expect(childEnv.FX_SOUND).toBe("0");
+
+    const probeEnv = { ...childEnv, VERCEL_TOKEN: "vca_probe" };
+    expect(probeEnv.VERCEL_TOKEN).toBe("vca_probe");
+    expect(probeEnv.FX_SOUND).toBe("0");
+    expect(probeEnv).not.toHaveProperty("FX_HOME");
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -517,19 +1087,23 @@ test.skipIf(!existsSync(FX_BIN))(
   "runFx passes FX_HOME to fx only when the test sets it",
   async () => {
     const previous = process.env.FX_HOME;
-    const home = createIsolatedTestHome();
-    const fxHome = createIsolatedTestHome();
-    writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
-    process.env.FX_HOME = fxHome;
-    const env = {
-      HOME: home,
-      AI_GATEWAY_API_KEY: undefined,
-      VERCEL_OIDC_TOKEN: undefined,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: "0",
-    };
+    let home: string | undefined;
+    let fxHome: string | undefined;
+    let bodyFailed = false;
 
     try {
+      home = createIsolatedTestHome();
+      fxHome = createIsolatedTestHome();
+      writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
+      process.env.FX_HOME = fxHome;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+      };
+
       const inherited = await runFx(["status", "--json"], { env });
       expect(inherited.code).toBe(0);
       expect(JSON.parse(inherited.stdout).update_channel).toBe("stable");
@@ -537,11 +1111,1658 @@ test.skipIf(!existsSync(FX_BIN))(
       const passed = await runFx(["status", "--json"], { env: { ...env, FX_HOME: fxHome } });
       expect(passed.code).toBe(0);
       expect(JSON.parse(passed.stdout).update_channel).toBe("dev");
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      if (previous === undefined) delete process.env.FX_HOME;
-      else process.env.FX_HOME = previous;
-      cleanupIsolatedTestHome(fxHome);
-      cleanupIsolatedTestHome(home);
+      runTeardownSync(
+        [
+          [
+            "restore FX_HOME",
+            () => {
+              if (previous === undefined) delete process.env.FX_HOME;
+              else process.env.FX_HOME = previous;
+            },
+          ],
+          ["cleanup fxHome", () => { if (fxHome) cleanupIsolatedTestHome(fxHome); }],
+          ["cleanup home", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ],
+        bodyFailed,
+      );
     }
   },
 );
+
+test("FXC-1250: turnSettled is false for every live turn row and true once settled or on post-turn rows", () => {
+  const unsettledPanes = [
+    "• Running (0s) (↑6 ↓5)\n\n┃",
+    "  Running (0s) (↑6 ↓5)\n\n┃",
+    "• Generating (12s) (↑50k ↓1.2k)\n\n┃",
+    "  Generating (0s)\n\n┃",
+    "Generating (1s)\n\n┃",
+    "• Thinking\n\n┃",
+    "  Thinking\n\n┃",
+    "• Thinking (3s)\n\n┃",
+    "  Thinking (10m15s) (↑10 ↓20)\n\n┃",
+    "• Compacting 66% (12s)\n\n┃",
+    "  Compacting 0% (0s)\n\n┃",
+    "• Stopping compaction (2s)\n\n┃",
+    "  Stopping compaction (2s)\n\n┃",
+    "• Gateway error · retrying (try 2) · 3s\n\n┃",
+    "  Gateway error · retrying (try 2) · 3s\n\n┃",
+    "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
+    "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
+    "• Loading skills (3s)\n\n┃",
+    "  Refreshing sign-in (12s)\n\n┃",
+    "• Starting (1m5s)\n\n┃",
+    "• Loading models (0s)\n\n┃",
+  ];
+  for (const pane of unsettledPanes) {
+    expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
+  }
+
+  const settledPanes = [
+    "● Ran ./command-output-controls.sh ✓\n\n  CONTROL_OUTPUT_DONE\n\n  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  ANSWER\n\n  (↑6 ↓5)\n\n┃",
+    "• waiting on 2 subagents (5s) · ctrl+x to view\n\n┃",
+    "• waiting on 3 subagents (12s) · ↓ to view\n\n┃",
+    "  waiting on 1 subagent (2s) · ↓ to view\n\n┃",
+    "● Running sleep 5\n\n  STARTED\n\n┃",
+    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "  Thinking about Running a test.\n\n┃",
+    "  Starting the server takes a moment.\n\n┃",
+  ];
+  for (const pane of settledPanes) {
+    expect(turnSettled(pane)).toBe(true);
+  }
+});
+
+// Exact JS replica of `wrappedStaticActivityLabel` (`src/ui/transcript/shimmer_runtime.zig`)
+// + `fitStatusLabel` (`src/ui/footer/render_input.zig`) so narrow-pane wrap tests match real panes.
+function wrapCut(text: string, maxWidth: number): string {
+  if (text.length <= maxWidth) return text;
+  const prefix = text.slice(0, maxWidth);
+  // A word that ends right at the width keeps its line, without the spaces after it.
+  if (text[maxWidth] === " ") {
+    const kept = prefix.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : prefix;
+  }
+  const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
+  if (lastSpace > 0) {
+    const cut = text.slice(0, lastSpace);
+    const kept = cut.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : cut;
+  }
+  return prefix;
+}
+
+function wrapStaticActivityRow(
+  label: string,
+  cols: number,
+  options: { shortLabel?: string; preserveTrailingContext?: boolean; blinkOff?: boolean } = {},
+): string {
+  const chosen = options.shortLabel && cols > 0 && label.length > cols ? options.shortLabel : label;
+  const maxRows = 3;
+  let rendered = chosen;
+  if (chosen.length > cols) {
+    const prefix = chosen.slice(0, 2); // "• " or "⚠ " (2 columns)
+    const indent = "  ";
+    let remaining = chosen.slice(2);
+    const lines: string[] = [];
+    for (let row = 0; remaining.length > 0 && row < maxRows; row += 1) {
+      const available = Math.max(cols - 2, 1);
+      const lastRow = row + 1 === maxRows;
+      if (lastRow && remaining.length > available) {
+        const marker = cols >= 3 ? "..." : ".".repeat(cols);
+        const contentWidth = Math.max(available - marker.length, 0);
+        if (options.preserveTrailingContext) {
+          lines.push((row === 0 ? prefix : indent) + marker + remaining.slice(remaining.length - contentWidth));
+        } else {
+          const chunk = wrapCut(remaining, contentWidth) || remaining.slice(0, 1);
+          lines.push((row === 0 ? prefix : indent) + chunk + marker);
+        }
+        remaining = "";
+      } else {
+        const chunk = wrapCut(remaining, available) || remaining.slice(0, 1);
+        lines.push((row === 0 ? prefix : indent) + chunk);
+        remaining = remaining.slice(chunk.length).replace(/^[ \t]+/, "");
+      }
+    }
+    rendered = lines.join("\n");
+  }
+  if (options.blinkOff && rendered.startsWith("•")) {
+    return ` ${rendered.slice(1)}`;
+  }
+  return rendered;
+}
+
+test("FXC-2117: turnSettled is false for every recovery.zig live row across blink forms and narrow wraps", () => {
+  const reasons = [
+    "Offline",
+    "Connection lost",
+    "Unreadable reply",
+    "Gateway error",
+    "Gateway refused the login",
+    "Rate limited",
+    "Conversation too long",
+    "Retrying",
+  ];
+  const clocks = ["1s", "1m 12s", "1h 02m"];
+
+  const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
+    { name: "waiting Offline", label: "⚠ Offline · retrying in 12s (try 2)" },
+    ...reasons.flatMap((reason) =>
+      clocks.map((clock) => ({
+        name: `waiting ${reason} (${clock})`,
+        label: `⚠ ${reason} · retrying in ${clock} (try 3)`,
+      }))
+    ),
+    {
+      name: "signInStatus polling",
+      label: "⚠ Sign-in expired · waiting 12s · trying again",
+      shortLabel: "⚠ Sign-in expired · waiting 12s",
+    },
+    {
+      name: "signInStatus waiting",
+      label: "⚠ Sign-in expired · waiting 1m 12s · next try in 4s",
+      shortLabel: "⚠ Sign-in expired · waiting 1m 12s",
+    },
+  ];
+
+  const retryingRows: Array<{ name: string; label: string }> = [
+    { name: "retrying compacting", label: "• Conversation too long · compacting, then retrying" },
+    { name: "retrying resuming", label: "• Resuming the interrupted request (try 2)" },
+    { name: "retrying after_sign_in", label: "• Signed in · retrying (try 2)" },
+    { name: "retrying after_user", label: "• Retrying (try 2)" },
+    { name: "retrying after_content_filter", label: "• Blocked by the content filter · retrying (1/3)" },
+    { name: "retrying server no_fast", label: "• Gateway error · retrying without Fast (try 2)" },
+    ...reasons.map((reason) => ({
+      name: `retrying ${reason}`,
+      label: `• ${reason} · retrying (try 2)`,
+    })),
+  ];
+
+  const failures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
+
+  for (const row of warningRows) {
+    for (const cols of [80, 40, 32]) {
+      const rendered = wrapStaticActivityRow(row.label, cols, {
+        shortLabel: row.shortLabel,
+        preserveTrailingContext: true,
+      });
+      if (turnSettled(`${rendered}\n\n┃`)) {
+        failures.push({ name: row.name, cols, blinkOff: false, rendered });
+      }
+    }
+  }
+
+  for (const row of retryingRows) {
+    for (const cols of [80, 40, 32]) {
+      for (const blinkOff of [false, true]) {
+        const rendered = wrapStaticActivityRow(row.label, cols, {
+          preserveTrailingContext: false,
+          blinkOff,
+        });
+        if (turnSettled(`${rendered}\n\n┃`)) {
+          failures.push({ name: row.name, cols, blinkOff, rendered });
+        }
+      }
+    }
+  }
+
+  expect(failures).toEqual([]);
+});
+
+test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
+  const stoppedRows: Array<{ name: string; label: string; shortLabel?: string }> = [
+    { name: "dailyLimitStatus <60s", label: "⚠ Daily limit reached · resets in under a minute" },
+    { name: "dailyLimitStatus h+min", label: "⚠ Daily limit reached · resets in 2 h 15 min", shortLabel: "⚠ Daily limit reached" },
+    { name: "dailyLimitStatus h", label: "⚠ Daily limit reached · resets in 2 h" },
+    { name: "dailyLimitStatus min", label: "⚠ Daily limit reached · resets in 15 min" },
+    { name: "dailyLimitStatus bare", label: "⚠ Daily limit reached" },
+    { name: "needStatus sign_in", label: "⚠ Sign-in expired" },
+    { name: "needStatus quota", label: "⚠ Out of credits" },
+    {
+      name: "needStatus content_filter",
+      label: "⚠ Blocked by the content filter · press Esc and rephrase",
+      shortLabel: "⚠ Blocked by content filter · Esc, then rephrase",
+    },
+    { name: "needStatus rejected", label: "⚠ The provider rejected this request · press Esc" },
+    {
+      name: "needStatus too_long",
+      label: "⚠ Still too long after compacting · press Esc and shorten your message",
+      shortLabel: "⚠ Still too long · Esc, then shorten it",
+    },
+  ];
+
+  const unexpectedUnsettled: Array<{ name: string; cols: number; rendered: string }> = [];
+  for (const row of stoppedRows) {
+    for (const cols of [80, 40, 32]) {
+      const rendered = wrapStaticActivityRow(row.label, cols, {
+        shortLabel: row.shortLabel,
+        preserveTrailingContext: true,
+      });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ name: row.name, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test("FXC-2117: turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
+  const nonLiveTexts = [
+    "⚠ Network interrupted · stopped after 1 attempt\n\n┃",
+    "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts\n\n┃",
+    "⚠ Connection lost · stopped after 3 attempts\n\n┃",
+    "⚠ Connection lost · stream closed · stopped after 2 attempts\n\n┃",
+    "⚠ Response ended early · stopped after 3 attempts\n\n┃",
+    "⚠ Response ended early · stream interrupted · stopped after 1 attempt\n\n┃",
+    "⚠ Gateway stream timed out · stopped after 2 attempts\n\n┃",
+    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts\n\n┃",
+    "⚠ Rate limited · stopped after 2 attempts\n\n┃",
+    "⚠ Rate limited · HTTP 429 · stopped after 3 attempts\n\n┃",
+    "⚠ Authentication expired · stopped after 1 attempt\n\n┃",
+    "⚠ Provider request limit reached · stopped after 1 attempt\n\n┃",
+    "⚠ Saved compaction · stopped after 1 attempt\n\n┃",
+    "⚠ blocked · content filter\n\n┃",
+    "⚠ blocked · content_filter: filtered · content filter\n\n┃",
+    "⚠ Response interrupted · partial output preserved\n\n┃",
+    "⚠ Tool state needs review · context preserved\n\n┃",
+    "⚠ Model response failed\n\n┃",
+    "⚠ Model response recovery ended\n\n┃",
+    "⚠ API access denied · HTTP 403 · Provider: wafer\n\n┃",
+    "⚠ Gateway error · HTTP 502\n\n┃",
+    "⚠ Your team has restricted access to this provider. Contact the owner of the account.\n\n┃",
+    "✓ Recovered · resumed after provider retry\n\n┃",
+    "  Blocked by the content filter. Change your request and send it again.\n\n┃",
+    "  Connection lost while inspecting the logs.\n\n┃",
+  ];
+  const unexpectedUnsettled = nonLiveTexts.filter((pane) => !turnSettled(pane));
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL line", () => {
+  expect(parseCompleteJsonlLines("")).toEqual([]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\n{"seq":2,"kind":"it')).toEqual([
+    { seq: 1, kind: "meta" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"item"}\r\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"it')).toEqual([
+    { seq: 1, kind: "meta" },
+  ]);
+  expect(parseCompleteJsonlLines("\n\n\r\n")).toEqual([]);
+  expect(parseCompleteJsonlLines<{ seq: number }>('{"seq":1}\r\n\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+  expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
+  expect(parseCompleteJsonlLines('\n{"seq":1,"kind":"meta"}\n\n{"seq":2,"kind":"item"}\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+});
+
+test("firstCompleteJsonlLine reads line 1 only once it is complete", () => {
+  expect(firstCompleteJsonlLine("")).toBeNull();
+  expect(firstCompleteJsonlLine('{"seq":1')).toBeNull();
+  // A blank CRLF line 1 yields null even when a record follows: the helper reads
+  // only line 1, and parseCompleteJsonlLines skips blank lines (today's rule).
+  expect(firstCompleteJsonlLine<{ seq: number }>("\r\n{\"seq\":2}\n")).toBeNull();
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq":2}\n')).toEqual({ seq: 1 });
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq')).toEqual({ seq: 1 });
+  expect(() => firstCompleteJsonlLine('{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines reads 3 complete lines as 3, and an empty text as none", () => {
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\n{"seq":2}\n{"seq":3}\n').map((line) => line.seq)).toEqual([1, 2, 3]);
+  expect(parseEndedJsonlLines("")).toEqual([]);
+});
+
+test("parseEndedJsonlLines throws on a torn last line and names its text", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":2}\n{"seq":3}\n{"seq":4,"ki')).toThrow(JSON.stringify('{"seq":4,"ki'));
+});
+
+test("parseEndedJsonlLines throws on a damaged complete line", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines throws on a blank line inside the log", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\r\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n   \n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  // The first and the last line before the final newline are checked too.
+  expect(() => parseEndedJsonlLines('\n{"seq":1}\n')).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines("\n")).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+});
+
+test("endedJsonlLineTexts gives each line of an ended log as text without its newline, and throws as parseEndedJsonlLines does", () => {
+  expect(endedJsonlLineTexts('{"seq":1}\n{"seq":2}\n')).toEqual(['{"seq":1}', '{"seq":2}']);
+  expect(endedJsonlLineTexts("")).toEqual([]);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n{"se')).toThrow(/^torn last line in a log fx ended: /);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+});
+
+test("endedLogLines reads a session's ended log strictly, and refuses a superseded turn as logLines does", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-ended-log-lines-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-ended": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"set","key":"title"}\n',
+      "s-torn": '{"seq":1,"kind":"session_created"}\n{"seq":2,"ki',
+      "s-blank": '{"seq":1,"kind":"session_created"}\n\n{"seq":2,"kind":"set"}\n',
+      "s-superseded": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"item","type":"superseded"}\n',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(sessionDir(home, id), { recursive: true });
+      writeFileSync(join(sessionDir(home, id), "log.jsonl"), text);
+    }
+    expect(endedLogLines(home, "s-ended").map((line) => line.seq)).toEqual([1, 2]);
+    expect(() => endedLogLines(home, "s-torn")).toThrow(/^torn last line in a log fx ended: /);
+    expect(logLines(home, "s-torn").map((line) => line.seq)).toEqual([1]);
+    expect(() => endedLogLines(home, "s-blank")).toThrow(/^blank line in a log fx ended: line 2$/);
+    expect(() => endedLogLines(home, "s-superseded")).toThrow();
+    expect(() => logLines(home, "s-superseded")).toThrow();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-root-session-ids-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-root": '{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-child": '{"seq":1,"kind":"session_created","role":"child"}\n',
+      "s-empty": "",
+      "s-half-written": '{"seq":1,"kind":"session_c',
+      "s-leading-blank": '\n{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-root-torn-tail": '{"seq":1,"kind":"session_created","role":"root"}\n{"seq":2,"kind":"it',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(join(storeRoot(home), id), { recursive: true });
+      writeFileSync(join(storeRoot(home), id, "log.jsonl"), text);
+    }
+    expect(rootSessionIds(home).sort()).toEqual(["s-leading-blank", "s-root", "s-root-torn-tail"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {
+  const widths = [200, 80, 60, 40, 32] as const;
+  const clocks = ["1s", "1m 12s", "1h 02m"] as const;
+  const causeText = "local did not send a first response within 500 ms; raise timeouts.first_response_ms";
+
+  const liveFailures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
+  for (const cols of widths) {
+    for (const blinkOff of [false, true]) {
+      const noEffort = wrapStaticActivityRow("• Retrying without the effort change", cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${noEffort}\n\n┃`)) {
+        liveFailures.push({ name: "without_effort_updates", cols, blinkOff, rendered: noEffort });
+      }
+
+      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying (try 1)`, cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${causeRetry}\n\n┃`)) {
+        liveFailures.push({ name: "retrying cause_text", cols, blinkOff, rendered: causeRetry });
+      }
+    }
+
+    for (const clock of clocks) {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · retrying in ${clock} (try 2)`, cols, {
+        preserveTrailingContext: true,
+      });
+      if (turnSettled(`${causeWait}\n\n┃`)) {
+        liveFailures.push({ name: `waiting cause_text (${clock})`, cols, blinkOff: false, rendered: causeWait });
+      }
+    }
+  }
+  expect(liveFailures).toEqual([]);
+
+  const terminalRows = [
+    `⚠ ${causeText} for this connection in settings`,
+    `⚠ Gateway stream timed out · ${causeText} for this connection in settings · stopped after 2 attempts`,
+    `✗ Request failed: ${causeText} for this connection in settings`,
+    "⚠ Provider unavailable · stopped after 3 attempts",
+  ];
+  const unexpectedUnsettled: Array<{ row: string; cols: number; rendered: string }> = [];
+  for (const row of terminalRows) {
+    for (const cols of widths) {
+      const rendered = wrapStaticActivityRow(row, cols, { preserveTrailingContext: true });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ row, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2279: turnSettled stays false on a live first-response timeout row at 200 and 60 columns and settles once the turn ends",
+  async () => {
+    let calls = 0;
+    const f = createConfiguredProviderFixture((body) => {
+      calls += 1;
+      return calls <= 3 ? neverAnswers() : completion(body.model, "FIRST_RESPONSE_RECOVERED");
+    });
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.providers.local.timeouts = { first_response_ms: 500 };
+      f.save();
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 30 });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+
+      const widePane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(widePane)).toBe(false);
+
+      await tui.resizeWindow(60, 30);
+      const narrowPane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(narrowPane)).toBe(false);
+
+      await tui.waitForReplyAndTurnEnd("FIRST_RESPONSE_RECOVERED", 30_000);
+      const settledPane = await tui.capturePane();
+      expect(turnSettled(settledPane)).toBe(true);
+      expect(calls).toBe(4);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  },
+  60_000,
+);
+
+test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting or retrying suffix text", () => {
+  const c2Pane200 = [
+    "𝒇x v0.0.18 · Run /help for commands",
+    "",
+    "┃ explain the status line",
+    "",
+    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2).",
+    "",
+    "  • local did not send a first response within 500 ms; raise timeouts.first_response_ms",
+    "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying in 1s (try 2)",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  const c2Pane32 = [
+    "  retrying (try 2).",
+    "",
+    "  • local did not send a first",
+    "    response within 500 ms; raise",
+    "    timeouts.first_response_ms",
+    "  • ollama did not send a first",
+    "    response within 120 s; raise",
+    "    timeouts.first_response_ms",
+    "    for this connection",
+    "    in settings",
+    "",
+    "  ──────────────────────────────",
+    "  local did not send a first res",
+    "  ponse within 500 ms; raise tim",
+    "  eouts.first_response_ms · retr",
+    "  ying in 1s (try 2)",
+    "",
+    "  ──────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  expect({
+    wide: turnSettled(c2Pane200),
+    narrow: turnSettled(c2Pane32),
+  }).toEqual({
+    wide: true,
+    narrow: true,
+  });
+});
+
+// Connection names are `[A-Za-z][A-Za-z0-9_-]*`, 1 to 64 bytes (src/core/config/configured_provider.zig).
+const CAUSE_ROW_CONNECTION_NAMES = [1, 5, 9, 16, 17, 48, 57, 64].map((length) =>
+  ("local-ollama_node" + "abcdefghij".repeat(5)).slice(0, length)
+);
+const CAUSE_ROW_BOUNDS = ["500 ms", "1234 ms", "120 s"] as const;
+const CAUSE_ROW_WIDTHS = [200, 120, 80, 60, 40, 32] as const;
+const STEERING_BANNERS = [
+  "",
+  "\n\n┋ follow-up steer",
+  "\n\n┋ follow-up steer that wraps\n┋ onto a second line…",
+  // No blank line before the banner, and a bare rail line.
+  "\n┋ follow-up steer",
+  "\n\n┋",
+] as const;
+
+function expiredWaitCause(name: string, bound: string): string {
+  return `${name} did not send a first response within ${bound}; raise timeouts.first_response_ms`;
+}
+
+test("FXC-2321: turnSettled stays false on live cause_text rows for every connection name length, bound, width, blink form, and steering banner", () => {
+  const settled: Array<{ pane: string }> = [];
+  let checked = 0;
+  for (const name of CAUSE_ROW_CONNECTION_NAMES) {
+    for (const bound of CAUSE_ROW_BOUNDS) {
+      const cause = expiredWaitCause(name, bound);
+      for (const cols of CAUSE_ROW_WIDTHS) {
+        const rows = [
+          ...["1s", "1m 12s", "1h 02m"].map((clock) =>
+            wrapStaticActivityRow(`⚠ ${cause} · retrying in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
+          ),
+          ...[false, true].map((blinkOff) =>
+            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
+          ),
+        ];
+        for (const row of rows) {
+          for (const banner of STEERING_BANNERS) {
+            const pane = `┃ hello\n\n${row}${banner}\n\n┃`;
+            checked += 1;
+            if (turnSettled(pane)) settled.push({ pane });
+          }
+        }
+      }
+    }
+  }
+  expect(checked).toBe(CAUSE_ROW_CONNECTION_NAMES.length * CAUSE_ROW_BOUNDS.length * CAUSE_ROW_WIDTHS.length * 5 * STEERING_BANNERS.length);
+  expect(settled).toEqual([]);
+});
+
+test("FXC-2321: turnSettled stays true on terminal cause_text rows and on a finished turn under a steering banner", () => {
+  const unsettled: Array<{ pane: string }> = [];
+  for (const name of CAUSE_ROW_CONNECTION_NAMES) {
+    for (const bound of CAUSE_ROW_BOUNDS) {
+      const cause = expiredWaitCause(name, bound);
+      const terminalRows = [
+        `⚠ ${cause} for this connection in settings`,
+        `⚠ Gateway stream timed out · ${cause} for this connection in settings · stopped after 2 attempts`,
+        `✗ Request failed: ${cause} for this connection in settings`,
+      ];
+      for (const cols of CAUSE_ROW_WIDTHS) {
+        for (const terminalRow of terminalRows) {
+          const row = wrapStaticActivityRow(terminalRow, cols, { preserveTrailingContext: true });
+          for (const banner of STEERING_BANNERS) {
+            const pane = `┃ hello\n\n${row}${banner}\n\n┃`;
+            if (!turnSettled(pane)) unsettled.push({ pane });
+          }
+        }
+      }
+    }
+  }
+  for (const banner of STEERING_BANNERS) {
+    const pane = `┃ hello\n\n  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2)\n\n  QUOTE_DONE\n\n  0s (↑6 ↓3)${banner}\n\n┃`;
+    if (!turnSettled(pane)) unsettled.push({ pane });
+  }
+  expect(unsettled).toEqual([]);
+});
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
+  async () => {
+    const cases = [
+      // Each width breaks the cause row inside its words. A word that ends
+      // right at the width stays on its row.
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· retrying in\s+\d+s\s+\(try \d+\)/ },
+      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
+      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
+    ];
+    const results: Array<{ name: string; liveSettled: boolean; doneSettled: boolean }> = [];
+    for (const c of cases) {
+      let released = false;
+      const f = createConfiguredProviderFixture((body) => (released ? completion(body.model, "CAUSE_ROW_RECOVERED") : neverAnswers()));
+      let tui: TmuxSession | null = null;
+      try {
+        const providers = f.settings.providers as Record<string, unknown>;
+        providers[c.name] = { ...f.settings.providers.local, timeouts: { first_response_ms: c.firstResponseMs } };
+        (f.settings.models as Record<string, string>)[c.name] = "local-model";
+        f.settings.provider = c.name;
+        f.save();
+        tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: c.width, height: 30 });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("hello");
+        await tui.sendKeys("Enter");
+        const livePane = await tui.waitForPane((pane) => c.row.test(pane), 30_000);
+        const liveSettled = turnSettled(livePane);
+        released = true;
+        await tui.waitForReplyAndTurnEnd("CAUSE_ROW_RECOVERED", 60_000);
+        results.push({ name: c.name, liveSettled, doneSettled: turnSettled(await tui.capturePane()) });
+      } finally {
+        released = true;
+        await tui?.kill();
+        f.close();
+      }
+    }
+    expect(results).toEqual(cases.map((c) => ({ name: c.name, liveSettled: false, doneSettled: true })));
+  },
+  180_000,
+);
+
+test("lastComposerLine returns the final unindented composer line or undefined", () => {
+  expect(lastComposerLine("")).toBeUndefined();
+  expect(lastComposerLine("• Ready\n  status\n❯ prompt\n")).toBeUndefined();
+  expect(lastComposerLine("┃ SWITCH_USER HIDDEN_FAIL_PROMPT\n\n  reply\n\n┃   ")).toBe("┃");
+  expect(lastComposerLine("┃ first   \r\n  body\r\n┃ second   \r\n")).toBe("┃ second");
+  expect(lastComposerLine("  ┃ item\n  ┃ second")).toBeUndefined();
+  expect(lastComposerLine("┃ search\n  ┃ item")).toBe("┃ search");
+});
+
+test("shellQuote wraps a plain path in single quotes", () => {
+  expect(shellQuote("/Users/example/fx")).toBe("'/Users/example/fx'");
+});
+
+test("shellQuote keeps a path with spaces as one shell word", () => {
+  expect(shellQuote("/tmp/fx space/bin/fx")).toBe("'/tmp/fx space/bin/fx'");
+});
+
+test("shellQuote closes, escapes, and reopens the quotes around a single quote", () => {
+  expect(shellQuote("/tmp/it's/fx")).toBe("'/tmp/it'\\''s/fx'");
+});
+
+test("shellQuote of an empty string is an empty quoted word", () => {
+  expect(shellQuote("")).toBe("''");
+});
+
+test("shellQuote reaches /bin/sh unchanged for spaces, quotes, and expansions", () => {
+  const hostile = "/tmp/fx space 'quote' (1) [a] $HOME `id` $(id) *";
+  const printed = execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(hostile)}`], { encoding: "utf8" });
+  expect(printed).toBe(hostile);
+});
+
+tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_BIN)", async () => {
+  const socketName = `fx-default-cmd-${process.pid}-${Date.now().toString(36)}`;
+  const home = mkdtempSync(join(tmpdir(), "fx-default-cmd-home-"));
+  const env = { FX_HOME: join(home, "profile") };
+  const sessions: TmuxSession[] = [];
+  // The start command names its own session in the exit-status path, so the
+  // name is masked before the default launch and the explicit launch compare.
+  const startCommand = (session: TmuxSession) =>
+    tmux(
+      [...TMUX_NO_CONFIG, "display-message", "-p", "-t", session.name, "#{pane_start_command}"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], server: socketName },
+    ).trim().replaceAll(session.name, "SESSION");
+  try {
+    const defaulted = await TmuxSession.create({ startupWaitMs: 0, socketName, env });
+    sessions.push(defaulted);
+    const explicit = await TmuxSession.create({ cmd: shellQuote(FX_BIN), startupWaitMs: 0, socketName, env });
+    sessions.push(explicit);
+    expect(startCommand(defaulted)).toBe(startCommand(explicit));
+    expect(readFileSync(join(tmpdir(), `${defaulted.name}.launch.sh`), "utf8")).toBe(
+      readFileSync(join(tmpdir(), `${explicit.name}.launch.sh`), "utf8"),
+    );
+  } finally {
+    for (const session of sessions) await session.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large workflow_dispatch environment without writing credentials to disk", () => {
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+
+  const secret = "explicit-credential-sentinel";
+  const built = buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-refused-taYC9i/workspace",
+    env: fxChildEnv(
+      {
+        HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
+        AI_GATEWAY_API_KEY: secret,
+        GEMINI_API_KEY: "AIza-fake-gemini-key",
+        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
+      },
+      { inherited: bigEnv },
+    ),
+    stderrPath: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/plain-stderr.log",
+    exitStatusPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.exit-status",
+    launchScriptPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.launch.sh",
+  });
+
+  // tmux's imsg command buffer is 16,384 bytes (MAX_IMSGSIZE); keeping the
+  // non-credential env in launchScript keeps tmuxCommand well below 2 KiB.
+  expect(Buffer.byteLength(built.tmuxCommand, "utf8")).toBeLessThan(2048);
+  expect(built.tmuxCommand).not.toContain(secret);
+  expect(built.launchScript).not.toContain(secret);
+  expect(built.sessionEnvArgs).toEqual(["-e", `AI_GATEWAY_API_KEY=${secret}`]);
+  expect(built.launchScript).toContain("RUNNER_VAR_119=");
+  expect(built.launchScript).toContain("FX_TEST_GEMINI_BASE_URL=http://127.0.0.1:51167");
+});
+
+// A pane's launch with `env`, with `inherited` as this process's environment.
+function launchWith(env: Record<string, string | undefined>, inherited: Record<string, string | undefined>) {
+  return buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/tmp/fx-env-rule",
+    env,
+    exitStatusPath: "/tmp/fx-env-rule.exit-status",
+    launchScriptPath: "/tmp/fx-env-rule.launch.sh",
+    inheritedEnv: inherited,
+  });
+}
+
+test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environment", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const copies: Record<string, Record<string, string | undefined>> = {
+    spread: { ...inherited },
+    assign: Object.assign({}, inherited),
+    clone: structuredClone(inherited),
+    spreadWithOwnValues: { ...inherited, HOME: "/Users/example", FX_AUTO_UPGRADE: "0" },
+  };
+  for (const [form, env] of Object.entries(copies)) {
+    expect(() => launchWith(env, inherited), form).toThrow(
+      "TmuxSession env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+    );
+  }
+});
+
+test("TmuxSession's and runFx's refusals advise the test's own names first, and an fx-spawn door's advises fxChildEnv first", async () => {
+  const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+  const message = (refuse: () => unknown) => {
+    try {
+      refuse();
+    } catch (err) {
+      return String(err);
+    }
+    throw new Error("expected a refusal");
+  };
+  const tmux = message(() => launchWith({ ...inherited }, inherited));
+  expect(tmux).toContain("Set only the names the test needs: the pane's launch script in the temp directory");
+  expect(tmux.indexOf("Set only the names")).toBeLessThan(tmux.indexOf("fxChildEnv(...)"));
+  const door = message(() => fxProcessEnv("spawnFx", { env: { ...inherited } }, inherited));
+  expect(door).toContain("Build it with fxChildEnv(...), or set only the names the test needs.");
+  // runFx builds fx's environment itself, so fxChildEnv(...) there would
+  // replace runFx's own names, such as NO_COLOR.
+  const run = await runFx(["--version"], { env: { ...process.env } }).then(
+    () => {
+      throw new Error("expected a refusal");
+    },
+    (err: unknown) => String(err),
+  );
+  expect(run).toContain("runFx env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.");
+  expect(run).toContain("Pass only the names the test sets; runFx builds the rest.");
+  expect(run).not.toContain("fxChildEnv");
+});
+
+test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
+  const own = { FX_DEBUG_RECORD: "1", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "auto" };
+  const inherited = { PATH: "/usr/bin", ...own, FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ HOME: "/Users/example", ...own }, inherited);
+  for (const [key, value] of Object.entries(own)) {
+    expect(built.launchScript).toContain(shellQuote(`${key}=${value}`));
+  }
+});
+
+test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_TEST_RUNNER_CANARY")}`);
+  expect(built.launchScript).toContain(shellQuote("FOO=1"));
+});
+
+test("buildTmuxLaunchCommand takes a test's own FX_MODEL over the runner's", () => {
+  const inherited = { FX_MODEL: "runner/model", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_MODEL: "test/model" }, inherited);
+  expect(built.launchScript).toContain(shellQuote("FX_MODEL=test/model"));
+});
+
+test("buildTmuxLaunchCommand passes a credential at the runner's value", () => {
+  const inherited = { AI_GATEWAY_API_KEY: "runner-key", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ AI_GATEWAY_API_KEY: "runner-key" }, inherited);
+  expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=runner-key"]);
+});
+
+test("buildTmuxLaunchCommand takes an explicit unset of a runner's name", () => {
+  const inherited = { FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_DEBUG_RECORD: undefined }, inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+});
+
+test("TmuxSession.create refuses a copy of process.env before it starts tmux", async () => {
+  const socketName = `fx-env-copy-${process.pid}-${Date.now()}`;
+  try {
+    await expect(
+      TmuxSession.create({ cmd: "true", socketName, startupWaitMs: 0, env: { ...process.env } }),
+    ).rejects.toThrow("FX_TEST_RUNNER_CANARY");
+    expect(tmuxStatus(["list-sessions"], { server: socketName })).not.toBe(0);
+  } finally {
+    tmuxStatus(["kill-server"], { server: socketName });
+  }
+});
+
+test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChildEnv drops it", () => {
+  const helpers = join(import.meta.dirname, "tmux-helpers.ts");
+  const child = spawnSync(
+    process.execPath,
+    ["--eval", `await import(${JSON.stringify(helpers)}); console.log(process.env.FX_TEST_RUNNER_CANARY ?? "unset");`],
+    { env: fxChildEnv(), encoding: "utf8" },
+  );
+  expect(child.stdout.trim(), child.stderr).toBe("1");
+  expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");
+  expect(fxChildEnv()).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+});
+
+test("each fx-spawn door and runFx refuse a copy of process.env before they start fx", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-door-copy-"));
+  const bin = join(dir, "fx");
+  const ran = join(dir, "ran");
+  writeFileSync(bin, `#!/bin/sh\ntouch ${shellQuote(ran)}\n`, { mode: 0o755 });
+  const copy = { ...process.env };
+  const refused = (door: string) => `${door} env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.`;
+  try {
+    expect(() => spawnFx(["--version"], { bin, env: copy })).toThrow(refused("spawnFx"));
+    expect(() => spawnFxSync(["--version"], { bin, env: copy })).toThrow(refused("spawnFxSync"));
+    expect(() => execFxSync(["--version"], { bin, env: copy })).toThrow(refused("execFxSync"));
+    expect(() => bunSpawnFx(["--version"], { bin, env: copy })).toThrow(refused("bunSpawnFx"));
+    expect(() => bunSpawnFxSync(["--version"], { bin, env: copy })).toThrow(refused("bunSpawnFxSync"));
+    await expect(runFx(["--version"], { env: copy })).rejects.toThrow(refused("runFx"));
+    expect(spawnSync(bin).status).toBe(0);
+    expect(existsSync(ran)).toBe(true);
+    rmSync(ran);
+    expect(() => spawnFxSync(["--version"], { bin, env: copy })).toThrow(refused("spawnFxSync"));
+    expect(existsSync(ran)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fxProcessEnv gives fx fxChildEnv() without an env, and a test's env as it built it", () => {
+  const inherited = {
+    PATH: "/usr/bin",
+    AI_GATEWAY_API_KEY: "runner-key",
+    FX_MODEL: "runner/model",
+    FX_TEST_RUNNER_CANARY: "1",
+  };
+  const built = fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited });
+  expect(fxProcessEnv("spawnFx", { env: built }, inherited)).toBe(built);
+  const own = { PATH: "/usr/bin", FX_MODEL: "runner/model" };
+  expect(fxProcessEnv("spawnFx", { env: own }, inherited)).toBe(own);
+  expect(() => fxProcessEnv("spawnFx", { env: { ...inherited, HOME: "/tmp/fx-home" } }, inherited)).toThrow(
+    "spawnFx env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+  );
+
+  const plain = fxProcessEnv("spawnFx", {}, inherited);
+  expect(plain).toEqual(fxChildEnv({}, { inherited }));
+  expect(plain).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+  expect(plain).not.toHaveProperty("AI_GATEWAY_API_KEY");
+  expect(plain.FX_SOUND).toBe("0");
+  const withKey = fxProcessEnv("spawnFx", { keepCredentials: true }, inherited);
+  expect(withKey.AI_GATEWAY_API_KEY).toBe("runner-key");
+  expect(withKey).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+});
+
+test.skipIf(!existsSync(FX_BIN))("each fx-spawn door starts FX_BIN with the env it builds", async () => {
+  const version = (await runFx(["--version"])).stdout.trim();
+  expect(version).not.toBe("");
+  expect(execFxSync(["--version"], { encoding: "utf8" }).trim()).toBe(version);
+  expect(spawnFxSync(["--version"], { env: fxChildEnv(), encoding: "utf8" }).stdout.trim()).toBe(version);
+  expect(bunSpawnFxSync(["--version"]).stdout.toString().trim()).toBe(version);
+  const bun = bunSpawnFx(["--version"], { stdout: "pipe" });
+  expect(await new Response(bun.stdout).text()).toBe(`${version}\n`);
+  expect(await bun.exited).toBe(0);
+  const node = spawnFx(["--version"], { stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  node.stdout!.on("data", (chunk: Buffer) => (out += chunk.toString()));
+  expect(await new Promise((resolve) => node.on("close", resolve))).toBe(0);
+  expect(out.trim()).toBe(version);
+});
+
+tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-tmux-large-env-"));
+  const probePath = join(root, "probe.mjs");
+  const resultPath = join(root, "result.json");
+  const stderrPath = join(root, "stderr.log");
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+  bigEnv.FX_TEST_GREP_RELEASE = "stale-hold-value";
+
+  const secret = "large-env-credential-sentinel";
+  writeFileSync(
+    probePath,
+    `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
+      `  HOME: process.env.HOME ?? null,\n` +
+      `  AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY ?? null,\n` +
+      `  RUNNER_VAR_119: process.env.RUNNER_VAR_119 ?? null,\n` +
+      `  GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME ?? null,\n` +
+      `  FX_TEST_GREP_RELEASE: process.env.FX_TEST_GREP_RELEASE ?? null,\n` +
+      `}));\nawait Bun.sleep(5_000);\n`,
+  );
+
+  let session: TmuxSession | undefined;
+  let launchScriptPath = "";
+  let exitStatusPath = "";
+  try {
+    session = await TmuxSession.create({
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
+      cwd: root,
+      stderrPath,
+      isolated: true,
+      startupWaitMs: 100,
+      env: fxChildEnv(
+        {
+          HOME: root,
+          AI_GATEWAY_API_KEY: secret,
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        },
+        { inherited: bigEnv },
+      ),
+    });
+    launchScriptPath = join(tmpdir(), `${session.name}.launch.sh`);
+    exitStatusPath = join(tmpdir(), `${session.name}.exit-status`);
+    expect(existsSync(launchScriptPath)).toBe(true);
+    expect(readFileSync(launchScriptPath, "utf8")).not.toContain(secret);
+
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(resultPath) && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    expect(existsSync(resultPath)).toBe(true);
+    expect(JSON.parse(readFileSync(resultPath, "utf8"))).toEqual({
+      HOME: root,
+      AI_GATEWAY_API_KEY: secret,
+      RUNNER_VAR_119: bigEnv.RUNNER_VAR_119,
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      FX_TEST_GREP_RELEASE: null,
+    });
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await session?.kill();
+    if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+    if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("TmuxSession.create without stderrPath runs trailing statements in compound semicolon commands", async () => {
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({
+      cmd: `printf 'FIRST_PART\\n'; echo "SECOND_PART $?"; sleep 5`,
+      isolated: true,
+      startupWaitMs: 100,
+    });
+    await session.waitForText("SECOND_PART 0", 5_000);
+    const pane = await session.capturePane();
+    expect(pane).toContain("FIRST_PART");
+    expect(pane).toContain("SECOND_PART 0");
+  } finally {
+    await session?.kill();
+  }
+});
+
+// A reply the test controls with its `resolve` and `reject`.
+function controlledReply() {
+  let resolve!: (response: Response) => void;
+  let reject!: (error: Error) => void;
+  const reply = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { reply, resolve, reject };
+}
+
+test("untilStopped gives the reply when it settles first, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  expect(pending.size).toBe(1);
+  held.resolve(new Response("the answer", { status: 200 }));
+  const response = await raced;
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("the answer");
+  expect(pending.size).toBe(0);
+});
+
+test("untilStopped passes on a reply that rejects before a stop, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  held.reject(new Error("handler failed"));
+  await expect(raced).rejects.toThrow("handler failed");
+  expect(pending.size).toBe(0);
+});
+
+test("endPending ends each held reply with its own 503 that carries the reason", async () => {
+  const pending = new Set<() => void>();
+  const raced = [1, 2, 3, 4].map(() => untilStopped(pending, new Promise<Response>(() => {}), "fake gateway stopped"));
+  expect(pending.size).toBe(4);
+  endPending(pending);
+  expect(pending.size).toBe(0);
+  const responses = await Promise.all(raced);
+  expect(new Set(responses).size).toBe(4);
+  for (const response of responses) {
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe("fake gateway stopped");
+  }
+});
+
+test("endPending leaves a settled reply alone, is safe to call twice, and a late settle changes nothing", async () => {
+  const pending = new Set<() => void>();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const done = controlledReply();
+    const answered = untilStopped(pending, done.reply, "stopped");
+    done.resolve(new Response("early", { status: 200 }));
+    expect((await answered).status).toBe(200);
+
+    const late = controlledReply();
+    const stopped = untilStopped(pending, late.reply, "stopped");
+    const lateReject = controlledReply();
+    const stoppedToo = untilStopped(pending, lateReject.reply, "stopped");
+    expect(pending.size).toBe(2);
+    endPending(pending);
+    endPending(pending);
+    expect(pending.size).toBe(0);
+    expect((await stopped).status).toBe(503);
+    expect((await stoppedToo).status).toBe(503);
+
+    late.resolve(new Response("too late", { status: 200 }));
+    lateReject.reject(new Error("too late"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(pending.size).toBe(0);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("the fake gateway's stop ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const gateway = startDynamicFakeGateway(() => {
+    arrived.resolve();
+    return new Promise<Response>(() => {});
+  });
+  let stopped = false;
+  try {
+    const call = fetch(gateway.chatUrl, { method: "POST", body: "{}" }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(gateway.requestCount()).toBe(1);
+    expect(gateway.heldReplyCount()).toBe(1);
+    gateway.stop();
+    gateway.stop();
+    stopped = true;
+    expect(gateway.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(gateway.chatUrl, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!stopped) gateway.stop();
+  }
+});
+
+test("the custom provider fixture's close ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const f = createConfiguredProviderFixture(() => {
+    arrived.resolve();
+    return neverAnswers();
+  });
+  let closed = false;
+  try {
+    const url = `${f.settings.providers.local.base_url}/chat/completions`;
+    const call = fetch(url, { method: "POST", body: JSON.stringify({ model: "local-model" }) }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(f.requests.length).toBe(1);
+    expect(f.heldReplyCount()).toBe(1);
+    f.close();
+    f.close();
+    closed = true;
+    expect(f.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(url, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!closed) f.close();
+  }
+});
+
+// The code on each line of a TypeScript source, with its comments taken out
+// and the text inside its strings blanked: block comments, also across
+// lines, and line comments go; the text of a string, a template literal, or a
+// regex literal becomes spaces, so a word or a comment marker in one is never
+// read as code. A template literal, and the code in its `${...}`, may span
+// lines and nest, and that code stays code. A `/` starts a regex literal
+// where a value can start: at the start of the code, after an operator or an
+// opening bracket, or after a keyword such as `return` or `else`. After
+// `x++`, `x--`, or a non-null `x!` a value ends, so a `/` there divides, and
+// a keyword after a `.` is a property name. A regex right after a control
+// statement's `)`, as in `if (x) /re/`, is read as a division: telling that
+// `)` from a call's needs a parser, and no file this scan reads has one.
+function codeLines(text: string): string[] {
+  let inBlock = false;
+  // The last code before here, across lines, to tell a regex from a division.
+  let last = "";
+  // Open template literals, and the brace depth of the code in each `${...}`.
+  const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
+  const regexMayStart = () => {
+    const before = last.trimEnd();
+    if (before === "") return true;
+    if (/(\+\+|--)$/.test(before) || /[\w$)\]]!$/.test(before)) return false;
+    return /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /(?<![.\w$])(return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(before);
+  };
+  return text.split("\n").map((line) => {
+    let code = "";
+    let quote: "'" | "\"" | null = null;
+    for (let i = 0; i < line.length; i += 1) {
+      const c = line[i]!;
+      const next = line[i + 1];
+      const frame = frames.at(-1);
+      if (inBlock) {
+        if (c === "*" && next === "/") {
+          inBlock = false;
+          i += 1;
+          // The comment parts the code around it, as a space would.
+          code += " ";
+        }
+        continue;
+      }
+      if (quote !== null) {
+        if (c === "\\" && next !== undefined) {
+          code += "  ";
+          i += 1;
+        } else if (c === quote) {
+          code += c;
+          quote = null;
+        } else {
+          code += " ";
+        }
+        continue;
+      }
+      if (frame?.kind === "template") {
+        if (c === "\\" && next !== undefined) {
+          code += "  ";
+          i += 1;
+        } else if (c === "`") {
+          code += c;
+          frames.pop();
+        } else if (c === "$" && next === "{") {
+          code += "${";
+          i += 1;
+          frames.push({ kind: "expr", depth: 0 });
+        } else {
+          code += " ";
+        }
+        last = code;
+        continue;
+      }
+      if (c === "/" && next === "*") {
+        inBlock = true;
+        i += 1;
+        continue;
+      }
+      if (c === "/" && next === "/") break;
+      if (c === "/" && regexMayStart()) {
+        // A regex literal, to its closing slash outside a [...] class.
+        let inClass = false;
+        let end = i + 1;
+        for (; end < line.length; end += 1) {
+          const r = line[end]!;
+          if (r === "\\") end += 1;
+          else if (r === "[") inClass = true;
+          else if (r === "]") inClass = false;
+          else if (r === "/" && !inClass) break;
+        }
+        code += "/" + " ".repeat(Math.max(0, Math.min(end, line.length) - i - 1)) + (end < line.length ? "/" : "");
+        i = end;
+        last = code;
+        continue;
+      }
+      code += c;
+      if (c === "'" || c === "\"") quote = c;
+      else if (c === "`") frames.push({ kind: "template" });
+      else if (frame?.kind === "expr" && c === "{") frame.depth += 1;
+      else if (frame?.kind === "expr" && c === "}") {
+        if (frame.depth === 0) frames.pop();
+        else frame.depth -= 1;
+      }
+      if (c.trim() !== "") last = code;
+    }
+    if (code.trim() !== "") last = code;
+    return code;
+  });
+}
+
+// What is wrong with how one source file's test servers end the replies they
+// hold through `untilStopped`, and how many such servers it has. Each
+// `endPending(set)` must come right after its own `.stop(true)`: on its line
+// after any earlier `endPending`, or, when it is the line's first, on the
+// nearest code line above. It belongs to the nearest server of that set above
+// it, or to the first one when it comes before them all, as an `afterAll` can,
+// and every server must own one. A call whose set this cannot read, and an
+// import of `untilStopped` under another name, are problems too.
+function heldReplyProblems(relative: string, text: string): { problems: string[]; servers: number } {
+  const lines = codeLines(text);
+  const problems: string[] = [];
+  const sites: Array<{ name: string; line: number }> = [];
+  const ends: Array<{ name: string; line: number }> = [];
+  let calls = 0;
+  lines.forEach((line, index) => {
+    if (/\buntilStopped\s+as\b/.test(line)) problems.push(`${relative}:${index + 1}: imports untilStopped under another name`);
+    calls += [...line.matchAll(/\buntilStopped\s*\(/g)].length;
+    for (const match of line.matchAll(/\buntilStopped\s*\(\s*([\w.]+)\s*,/g)) sites.push({ name: match[1]!, line: index });
+    let after = 0;
+    for (const match of line.matchAll(/\bendPending\s*\(\s*([\w.]+)\s*\)/g)) {
+      let stopped = line.slice(after, match.index).includes(".stop(true)");
+      if (!stopped && after === 0) {
+        let above = index - 1;
+        while (above >= 0 && lines[above]!.trim() === "") above -= 1;
+        // Only the code after the line's last endPending: a stop before it
+        // is that endPending's own.
+        const aboveLine = lines[above] ?? "";
+        const aboveEnds = [...aboveLine.matchAll(/\bendPending\s*\(\s*[\w.]+\s*\)/g)];
+        const lastEnd = aboveEnds.at(-1);
+        const free = lastEnd === undefined ? aboveLine : aboveLine.slice(lastEnd.index! + lastEnd[0].length);
+        stopped = free.includes(".stop(true)");
+      }
+      after = match.index! + match[0].length;
+      if (stopped) ends.push({ name: match[1]!, line: index });
+      else problems.push(`${relative}:${index + 1}: endPending(${match[1]}) does not follow its own .stop(true)`);
+    }
+  });
+  if (calls > sites.length) {
+    problems.push(`${relative}: ${calls - sites.length} untilStopped call(s) whose pending set this check cannot read`);
+  }
+  const owned = new Set<{ name: string; line: number }>();
+  for (const end of ends) {
+    const own = sites.filter((site) => site.name === end.name && site.line <= end.line).at(-1)
+      ?? sites.find((site) => site.name === end.name);
+    if (own) owned.add(own);
+  }
+  for (const site of sites) {
+    if (!owned.has(site)) problems.push(`${relative}:${site.line + 1}: the server that holds replies in ${site.name} never ends them after a stop`);
+  }
+  return { problems, servers: sites.length };
+}
+
+// One fake source file for heldReplyProblems, from its lines.
+const heldSource = (...lines: string[]) => lines.join("\n");
+const serverWith = (set: string) => `const server = Bun.serve({ fetch: (req) => untilStopped(${set}, handle(req), "stopped") });`;
+
+test("heldReplyProblems accepts a server whose stop ends its set, also with comments, a same-line stop, and an afterAll above it", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "// the held replies go nowhere now", "", "endPending(pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true); endPending(pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("state.pending"), "server.stop(true);", "endPending(state.pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource("afterAll(() => {", "  for (const s of servers) s.stop(true);", "  endPending(pending);", "});", serverWith("pending"))).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource("/* untilStopped(pending, a, b) was here", "   and is gone */", "// untilStopped(pending, a, b)")).servers).toBe(0);
+});
+
+test("heldReplyProblems pairs each server with its own end, so a missing end hides behind no extra one", () => {
+  const twoServers = (firstEnds: number, secondEnds: number) => heldSource(
+    serverWith("pending"),
+    ...Array.from({ length: firstEnds }, () => "server.stop(true); endPending(pending);"),
+    serverWith("pending"),
+    ...Array.from({ length: secondEnds }, () => "server.stop(true); endPending(pending);"),
+  );
+  expect(heldReplyProblems("a.ts", twoServers(1, 1))).toEqual({ problems: [], servers: 2 });
+  expect(heldReplyProblems("a.ts", twoServers(0, 2)).problems).toEqual(["a.ts:1: the server that holds replies in pending never ends them after a stop"]);
+});
+
+test("heldReplyProblems finds a server that never ends its set, and an end with no stop of its own", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("state.pending"), "server.stop(true);")).problems).toEqual(["a.ts:1: the server that holds replies in state.pending never ends them after a stop"]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "endPending(pending);", "server.stop(true);")).problems).toEqual([
+    "a.ts:2: endPending(pending) does not follow its own .stop(true)",
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  // Two ends after one stop on one line: only the first has a stop of its own.
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "server.stop(true); endPending(a); endPending(b);")).problems).toEqual([
+    "a.ts:3: endPending(b) does not follow its own .stop(true)",
+    "a.ts:2: the server that holds replies in b never ends them after a stop",
+  ]);
+  // A stop that is only in a comment is no stop.
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(); // not .stop(true)", "endPending(pending);")).problems).toEqual([
+    "a.ts:3: endPending(pending) does not follow its own .stop(true)",
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  // A server after an inline comment is still a server.
+  expect(heldReplyProblems("a.ts", heldSource(`/* held */ ${serverWith("pending")}`)).problems).toEqual(["a.ts:1: the server that holds replies in pending never ends them after a stop"]);
+});
+
+test("heldReplyProblems reads a comment marker inside a string or a template literal as code", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const marker = "/* open";', serverWith("pending"))).problems).toEqual([
+    "a.ts:2: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource("const text = `a /* b", "c`;", serverWith("pending"))).problems).toEqual([
+    "a.ts:3: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource('const url = "http://127.0.0.1"; ' + serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // The words in a string are not code: neither a stop nor an end.
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), 'log("server.stop(true); endPending(pending);");')).problems).toEqual([
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+});
+
+test("heldReplyProblems reads a regex literal as one token, also with quotes, backticks, or comment markers in it", () => {
+  for (const regex of ['/"/', "/'/", "/`/", "/[/*]/", "/^\\/dev\\//"]) {
+    expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), `const r = ${regex}; // endPending(pending)`, "server.stop(true);")).problems).toEqual([
+      "a.ts:1: the server that holds replies in pending never ends them after a stop",
+    ]);
+    expect(heldReplyProblems("a.ts", heldSource(`const r = ${regex};`, serverWith("pending"), "server.stop(true);", "endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+  }
+  // A slash after a value is a division, not a regex.
+  expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // A regex after `else` or `do`.
+  for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
+    expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+  // A division after a name, a non-null assertion, an increment or a
+  // decrement, or a property named like a keyword, one form to a line: a slash read as a
+  // regex would end at the comment and leave its endPending as code.
+  for (const division of ["total / 2", "count! / 2", "fn()! / 2", "arr[0]! / 2", "i++ / 2", "i-- / 2", "a.of / 2"]) {
+    expect(heldReplyProblems("a.ts", heldSource(`const x = ${division}; // endPending(pending)`, serverWith("pending"))).problems, division).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+});
+
+test("heldReplyProblems gives each stop to one endPending, also across lines", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "server.stop(true); endPending(a);", "endPending(b);")).problems).toEqual([
+    "a.ts:4: endPending(b) does not follow its own .stop(true)",
+    "a.ts:2: the server that holds replies in b never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "first.stop(true); endPending(a); second.stop(true);", "endPending(b);")).problems).toEqual([]);
+});
+
+test("heldReplyProblems keeps the code on both sides of a block comment apart", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const f = (r) => { return/* held */untilStopped(pending, handle(r), "stopped"); };'))).toEqual({
+    problems: ["a.ts:1: the server that holds replies in pending never ends them after a stop"],
+    servers: 1,
+  });
+  expect(heldReplyProblems("a.ts", heldSource('import { untilStopped/* alias */as hold } from "./fixtures/held-replies";')).problems).toEqual([
+    "a.ts:1: imports untilStopped under another name",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "return/* done */endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+});
+
+test("heldReplyProblems fails a call whose set it cannot read and an import under another name", () => {
+  expect(heldReplyProblems("a.ts", heldSource("Bun.serve({ fetch: (req) => untilStopped(", "  pending, handle(req), \"stopped\") });", "server.stop(true);", "endPending(pending);")).problems).toEqual([
+    "a.ts: 1 untilStopped call(s) whose pending set this check cannot read",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource("Bun.serve({ fetch: (req) => untilStopped (pending, handle(req), \"stopped\") });")).problems).toEqual([
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource('import { untilStopped as hold } from "./fixtures/held-replies";')).problems).toEqual([
+    "a.ts:1: imports untilStopped under another name",
+  ]);
+});
+
+// Every test server that holds its replies through `untilStopped` must end them
+// with `endPending` once it stops, or a reply a failed test held stays parked
+// (RULES.md R3.9). Most such servers live inside one test, where no runtime
+// test reaches them, so this checks their wiring in the source with
+// heldReplyProblems. A call through a name that does not say untilStopped,
+// such as a local alias, is not checked.
+test("every test server that holds replies through untilStopped ends them after its stop", () => {
+  const testsRoot = join(REPO_ROOT, "tests");
+  const skip = new Set([
+    join(testsRoot, "e2e", "fixtures", "held-replies.ts"),
+    // The helpers' own unit tests, which hold replies with no server.
+    join(testsRoot, "e2e", "tmux-helpers.test.ts"),
+  ]);
+  const problems: string[] = [];
+  let servers = 0;
+  for (const relative of new Bun.Glob("**/*.ts").scanSync({ cwd: testsRoot })) {
+    if (relative.split("/").includes("node_modules")) continue;
+    const path = join(testsRoot, relative);
+    if (skip.has(path)) continue;
+    const text = readFileSync(path, "utf8");
+    if (!/\buntilStopped\b/.test(text)) continue;
+    const found = heldReplyProblems(relative, text);
+    problems.push(...found.problems);
+    servers += found.servers;
+  }
+  expect(problems).toEqual([]);
+  expect(servers).toBeGreaterThanOrEqual(18);
+});
+
+// Every tmux command a test runs names a server of the test's own, never the
+// default server or the one TMUX names, so a test never touches the
+// developer's tmux (FXC-3256).
+test("a test's tmux commands name a server of its own and never tmux's default", () => {
+  expect(TEST_TMUX_SERVER).toBe(`fx-e2e-${process.pid}`);
+  expect(tmuxArgv(["list-sessions"])).toEqual(["tmux", "-L", TEST_TMUX_SERVER, "list-sessions"]);
+  expect(tmuxArgv(["list-sessions"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "list-sessions"]);
+  expect(tmuxShellCommand(["list-sessions"], "fx own")).toBe("tmux -L 'fx own' 'list-sessions'");
+  for (const server of ["default", ""]) {
+    expect(() => tmuxArgv(["kill-server"], server)).toThrow("a test's tmux server needs a name of its own");
+    expect(() => tmuxShellCommand(["kill-server"], server)).toThrow("a test's tmux server needs a name of its own");
+    expect(() => tmux(["kill-server"], { server })).toThrow("a test's tmux server needs a name of its own");
+  }
+});
+
+tmuxTest("a TmuxSession never reaches the tmux server that TMUX names", async () => {
+  // A server of the test's own stands in for the developer's.
+  const standIn = `fx-stand-in-${process.pid}-${Date.now()}`;
+  const savedTmux = process.env.TMUX;
+  const savedPane = process.env.TMUX_PANE;
+  let session: TmuxSession | undefined;
+  try {
+    tmux([...TMUX_NO_CONFIG, "new-session", "-d", "-s", "developer", "sleep 60"], { server: standIn, stdio: "pipe" });
+    const socketPath = tmux(["display-message", "-p", "#{socket_path}"], { server: standIn, encoding: "utf8" }).trim();
+    const serverPid = tmux(["display-message", "-p", "#{pid}"], { server: standIn, encoding: "utf8" }).trim();
+    process.env.TMUX = `${socketPath},${serverPid},0`;
+    process.env.TMUX_PANE = "%0";
+
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+
+    expect(session.server).toBe(TEST_TMUX_SERVER);
+    expect(tmuxStatus(["has-session", "-t", session.name], { stdio: "pipe" })).toBe(0);
+    expect(tmux(["list-sessions", "-F", "#{session_name}"], { server: standIn, encoding: "utf8" }).trim()).toBe("developer");
+  } finally {
+    if (savedTmux === undefined) delete process.env.TMUX;
+    else process.env.TMUX = savedTmux;
+    if (savedPane === undefined) delete process.env.TMUX_PANE;
+    else process.env.TMUX_PANE = savedPane;
+    await session?.kill();
+    tmuxStatus(["kill-server"], { server: standIn, stdio: "pipe" });
+  }
+});
+
+test("the tmux call scan finds each form of a tmux command a test runs itself", () => {
+  const found = directTmuxCalls;
+  for (const source of [
+    'execFileSync("tmux", ["kill-server"]);',
+    'spawnSync("tmux", ["has-session", "-t", name]);',
+    'execSync(`tmux capture-pane -t ${name} -p`);',
+    'Bun.spawn(["tmux", "attach-session", "-t", name]);',
+    'const script = ["exec tmux send-keys -t x -H 1b"];',
+    'run("a && tmux wait-for done");',
+    'TMUX_TMPDIR="$dir" tmux kill-server',
+    "tmux -L x list-sessions",
+    // By path, with no command, after a pipe, command, or env, and by an
+    // alias or a prefix tmux takes.
+    'execFileSync("/usr/bin/tmux", ["list-sessions"]);',
+    'Bun.spawn(["/opt/homebrew/bin/tmux", "ls"]);',
+    'Bun.spawn(["tmux"]);',
+    'run("printf x | tmux load-buffer -");',
+    'run("command tmux ls");',
+    'run("env TMUX_TMPDIR=/tmp/x tmux kill-ser");',
+    "`tmux capturep -p -t ${name}`",
+    // The forms the #4499 deep review found missed: an option that is a
+    // digit, attached, or in a cluster, and tmux after a wrapper.
+    'execSync("tmux -2 kill-server");',
+    'execSync("tmux -Ldefault kill-server");',
+    'execSync("tmux -uS /tmp/tmux-1000/default kill-server");',
+    'execSync("env -u TMUX tmux kill-server");',
+    "TMUX_TMPDIR=/tmp/x tmux kill-server",
+    'Bun.spawn(["env", "-u", "TMUX", "tmux", "kill-server"]);',
+    "timeout 10 tmux ls",
+  ]) {
+    expect(found(source), source).toEqual([1]);
+  }
+  expect(found('first();\nexecFileSync(\n  "tmux",\n  ["send-keys", "-t", name],\n);')).toEqual([2]);
+  for (const source of [
+    // A version query reaches no server, in each form.
+    'execFileSync("tmux", ["-V"], { stdio: "ignore" });',
+    'execSync("tmux -V");',
+    'Bun.spawnSync(["tmux", "-V"]);',
+    // The helpers name the test's own server.
+    'tmux(["kill-server"], { server: socketName });',
+    // A TERM value, a test's name, and prose.
+    'expect(hasSemanticSymbol(text, "tmux", "linux")).toBe(true);',
+    'test("tmux path-source Vision approval names the image", () => {});',
+    "// `tmux capture-pane` reads the whole pane.",
+    'throw new Error("tmux session did not exit");',
+    'throw new Error("tmux has no clipboard here");',
+    'const term = "tmux-256color";',
+    '"2. resize the window to 70x24",',
+  ]) {
+    expect(found(source), source).toEqual([]);
+  }
+});
+
+test("the tmux call scan catches the cases the tmux-door rule catches", () => {
+  // scripts/tests/test_check_boundaries.py runs the same cases through the
+  // tmux-door rule of scripts/check_boundaries.py.
+  const cases = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/tmux_scan_cases.json"), "utf8")) as {
+    shell: { catch: string[]; pass: string[] };
+    argv: { catch: string[][]; pass: string[][] };
+  };
+  const shell = (text: string) => `run(${JSON.stringify(text)});`;
+  const argv = (words: string[]) => `Bun.spawn(${JSON.stringify(words)});`;
+  for (const source of [...cases.shell.catch.map(shell), ...cases.argv.catch.map(argv)]) {
+    expect(directTmuxCalls(source), source).toEqual([1]);
+  }
+  for (const source of [...cases.shell.pass.map(shell), ...cases.argv.pass.map(argv)]) {
+    expect(directTmuxCalls(source), source).toEqual([]);
+  }
+});
+
+// The files that run tmux themselves: the helpers and their own tests, which
+// check the commands the helpers build, and the CI runner, which names only
+// the sockets under each file's own TMUX_TMPDIR.
+const TMUX_DOORS = new Set(["tests/e2e/tmux-helpers.ts", "tests/e2e/tmux-helpers.test.ts", "tests/e2e/ci-run-files.sh"]);
+
+test("the helpers refuse a server that is not the caller's own, however a call names it", () => {
+  for (const server of ["", "default", "../tmux-1000/default", "/tmp/tmux-1000/default"]) {
+    expect(() => tmuxArgv(["list-sessions"], server), server).toThrow("needs a name of its own");
+  }
+  for (const args of [
+    ["-L", "default", "list-sessions"],
+    ["-S", "/tmp/tmux-1000/default", "list-sessions"],
+    ["-f", "/dev/null", "-Ldefault", "list-sessions"],
+    ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
+    // A value option at the end of a cluster takes the next word, so the
+    // option after it is still read (#4499 deep review).
+    ["-uf", "/dev/null", "-L", "default", "list-sessions"],
+    ["-2", "-L", "default", "list-sessions"],
+  ]) {
+    expect(() => tmuxArgv(args), args.join(" ")).toThrow("server option");
+    expect(() => tmux(args, { stdio: "pipe" }), args.join(" ")).toThrow("server option");
+  }
+  // A value attached to its option is the value, even one with an L or S in it.
+  expect(tmuxArgv(["-fList.conf", "list-sessions"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-fList.conf", "list-sessions"]);
+  expect(tmuxArgv(["-f", "-S", "new-session"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-f", "-S", "new-session"]);
+  // An option after the command is the command's own, such as capture-pane's
+  // start line.
+  expect(tmuxArgv(["capture-pane", "-p", "-S", "-"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "capture-pane", "-p", "-S", "-"]);
+  expect(tmuxArgv(["-f", "/dev/null", "new-session", "-d"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-f", "/dev/null", "new-session", "-d"]);
+});
+
+test("a tmux shell command takes its whole command as words, and only its command's own words may be shell text", () => {
+  // tmuxShell() gave only the start of a command, so text after it could
+  // name another server (FXC-3282).
+  expect(tmuxShellCommand(["wait-for", "-S", "done"], "fx-own")).toBe("tmux -L 'fx-own' 'wait-for' '-S' 'done'");
+  expect(tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], "fx-own")).toBe(
+    `tmux -L 'fx-own' 'send-keys' '-t' "$target" '-H' "$@"`,
+  );
+  expect(tmuxShellCommand(["-f", "/dev/null", "new-session", "-d"], "fx-own")).toBe("tmux -L 'fx-own' '-f' '/dev/null' 'new-session' '-d'");
+  for (const args of [
+    ["-L", "default", "list-sessions"],
+    ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
+    [shellWord("-L default list-sessions")],
+    [shellWord("list-sessions")],
+    ["-f", "/dev/null", shellWord("-L default list-sessions")],
+    ["-uf", "/dev/null", shellWord("-L default list-sessions")],
+    ["-f", shellWord("$conf"), "list-sessions"],
+    ["--", shellWord("-L default list-sessions")],
+    [],
+  ]) {
+    expect(() => tmuxShellCommand(args), JSON.stringify(args)).toThrow();
+  }
+  // The shell runs the command on the helper's server: the words reach tmux
+  // as written.
+  const shown = execFileSync("/bin/sh", ["-c", `printf '%s\\n' ${tmuxShellCommand(["display-message", "-p", "#{pane_width}x#{pane_height}"], "fx own").slice("tmux ".length)}`], {
+    encoding: "utf8",
+  });
+  expect(shown.split("\n")).toEqual(["-L", "fx own", "display-message", "-p", "#{pane_width}x#{pane_height}", ""]);
+});
+
+test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.ts", () => {
+  const found: string[] = [];
+  const walk = (folder: string) => {
+    for (const name of readdirSync(join(REPO_ROOT, folder))) {
+      if (name === "node_modules") continue;
+      const path = `${folder}/${name}`;
+      if (statSync(join(REPO_ROOT, path)).isDirectory()) walk(path);
+      else if (/\.(?:[cm]?[jt]s|tsx|sh)$/.test(name) && !TMUX_DOORS.has(path)) {
+        for (const line of directTmuxCalls(readFileSync(join(REPO_ROOT, path), "utf8"))) found.push(`${path}:${line}`);
+      }
+    }
+  };
+  walk("tests");
+  walk("benchmarks");
+  expect(found).toEqual([]);
+});

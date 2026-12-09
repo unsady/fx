@@ -19,6 +19,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
+const session_codec = @import("../session/session_codec.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -40,19 +41,21 @@ pub const Seed = struct {
     fast_process_override: ?bool = null,
     provider_process_override: ?model_provider.ProviderId = null,
     permission_mode: types.PermissionMode = .ask,
+    /// The first instance's turn settings, a copy that owns its lists.
     turn_settings: worker_runtime.AgentTurnSettings = .{},
-    provider_order: [][]u8 = &.{},
-    provider_strict: bool = false,
     agent_effort: types.ReasoningEffort = .auto,
     /// `experimental.workspace_capture`, read once at startup (D98).
     workspace_capture: bool = false,
     profile_name: ?[]u8 = null,
+    /// What the launch's flags chose, which each instance's sessions save as
+    /// the first's do. Owns its model.
+    launch_choices: session_codec.RunChoices = .{},
 
     pub fn deinit(self: *Seed, alloc: Allocator) void {
         alloc.free(self.configured_model);
         alloc.free(self.selected_model);
-        for (self.provider_order) |name| alloc.free(name);
-        alloc.free(self.provider_order);
+        if (self.launch_choices.pair) |pair| alloc.free(pair.model);
+        self.turn_settings.deinit(alloc);
         if (self.profile_name) |name| alloc.free(name);
         self.* = .{};
     }
@@ -94,25 +97,26 @@ pub const Seed = struct {
         self.provider_process_override = provider_process_override;
     }
 
+    /// Keeps a copy of what the launch's flags chose, in place of the one
+    /// before.
+    pub fn captureLaunchChoices(self: *Seed, alloc: Allocator, choices: session_codec.RunChoices) !void {
+        const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try alloc.dupe(u8, value.model) } else null;
+        if (self.launch_choices.pair) |old| alloc.free(old.model);
+        self.launch_choices = choices;
+        self.launch_choices.pair = pair;
+        // The note borrows the flag's text and is shown once, at startup.
+        self.launch_choices.model_not_kept = null;
+    }
+
     /// The first instance's turn settings, permission mode, and effort once
-    /// the bootstrap set them. Copies the provider order.
-    pub fn captureAgent(self: *Seed, alloc: Allocator, agent: *const agents.Agent, mode: types.PermissionMode) !void {
-        const order = try alloc.alloc([]u8, agent.worker.agent_turn_settings.provider_order.len);
-        var filled: usize = 0;
-        errdefer {
-            for (order[0..filled]) |name| alloc.free(name);
-            alloc.free(order);
-        }
-        for (agent.worker.agent_turn_settings.provider_order, 0..) |name, index| {
-            order[index] = try alloc.dupe(u8, name);
-            filled += 1;
-        }
-        for (self.provider_order) |name| alloc.free(name);
-        alloc.free(self.provider_order);
-        self.provider_order = order;
-        self.provider_strict = agent.worker.agent_turn_settings.provider_strict;
-        self.turn_settings = agent.worker.agent_turn_settings;
-        self.turn_settings.provider_order = &.{};
+    /// the bootstrap set them. Keeps its own copy of the settings' lists.
+    pub fn captureAgent(self: *Seed, alloc: Allocator, agent: *agents.Agent, mode: types.PermissionMode) !void {
+        var settings = try agent.worker.turnSettingsCopy(alloc);
+        // The first instance's mark names its own effort without the launch
+        // flag; each instance marks its own launch effort (`launchWith`).
+        settings.effort_if_unlisted = null;
+        self.turn_settings.deinit(alloc);
+        self.turn_settings = settings;
         self.agent_effort = agent.effort;
         self.workspace_capture = agent.session_persistence.workspace_capture;
         self.permission_mode = mode;
@@ -264,16 +268,15 @@ pub fn Runtime(comptime App: type) type {
 
         fn resumeInContext(resumed: ResumeInContext, app: *App, agent: *agents.Agent) anyerror!void {
             try SessionRuntime.resumeSessionById(app, agent, resumed.session_id);
-            AgentsRuntime.releaseHiddenResumeFlow(app, resumed.child, "hidden_resumed_instance");
         }
 
         fn launchWith(app: *App, profile_name: ?[]const u8, resume_id: ?[]const u8) !*ChildAgent {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
             const child = try AgentsRuntime.addInstance(app);
-            errdefer AgentsRuntime.dropHosted(app, child);
+            errdefer _ = AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
-            app_session_runtime.Persistence.initInto(&agent.session_persistence);
+            app_session_runtime.initPersistence(&agent.session_persistence);
             agent.session_persistence.workspace_capture = seed.workspace_capture;
             const name = profile_name orelse seed.profile_name;
             if (name) |value| try app.applyInstanceProfile(agent, value);
@@ -293,12 +296,12 @@ pub fn Runtime(comptime App: type) type {
                 seed.fast_process_override,
                 seed.provider_process_override,
             );
-            agent.worker.agent_turn_settings = seed.turn_settings;
-            agent.worker.agent_turn_settings.provider_order = &.{};
-            try agent.worker.setProviderRouting(std.heap.c_allocator, constNames(seed.provider_order), seed.provider_strict);
+            try SessionRuntime.adoptLaunchChoices(app, agent, seed.launch_choices);
+            // Worker-owned memory uses the C allocator, matching worker deinit.
+            agent.worker.adoptTurnSettings(std.heap.c_allocator, try seed.turn_settings.clone(std.heap.c_allocator));
             // Its screen starts in its worker's fast mode, so a change made on
             // it reaches the worker.
-            child.screen.fast_mode = agent.worker.agent_turn_settings.fast_mode;
+            child.screen.fast_mode = agent.worker.fastMode();
             // `--effort` wins over the profile's, as it does for the first.
             agent.effort = if (seed.effort_process_override) |effort|
                 effort
@@ -306,7 +309,13 @@ pub fn Runtime(comptime App: type) type {
                 agent.profile.profile.effort orelse seed.agent_effort
             else
                 seed.agent_effort;
-            agent.worker.agent_turn_settings.effort = agent.effort;
+            if (seed.effort_process_override) |launch_effort| {
+                // Its first turn checks the run's --effort against its model,
+                // and runs at the instance's own effort, its profile's or the
+                // saved one, when the model does not list it.
+                const own = (if (name != null) agent.profile.profile.effort else null) orelse seed.effort;
+                agent.worker.syncQueuedPromptLaunchEffort(launch_effort, own);
+            } else agent.worker.syncQueuedPromptEffort(agent.effort);
             agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode);
             try SessionRuntime.initializePersistence(app, agent, resume_id != null);
             if (resume_id) |id| {
@@ -316,7 +325,8 @@ pub fn Runtime(comptime App: type) type {
                 try SessionRuntime.beginInstanceSession(app, agent);
                 SessionRuntime.enableSessionStores(app, agent);
                 // A fresh session starts in its profile's model; `--model`,
-                // `--provider`, or `FX_MODEL` still wins for this run.
+                // `--provider`, or `FX_MODEL` still wins for this run, and the
+                // session keeps a flag's (`launch_choices`).
                 try SessionRuntime.applyProcessModelOverride(app, agent);
             }
             try AgentsRuntime.nameInstance(app, child, SessionRuntime.activeSessionId(agent));
@@ -606,10 +616,6 @@ pub fn Runtime(comptime App: type) type {
                 defer app.alloc.free(body);
                 app.writeDomainNotice(.{ .topic = "instances", .tone = .@"error", .body = body }, true) catch {};
             };
-        }
-
-        fn constNames(names: []const []u8) []const []const u8 {
-            return @ptrCast(names);
         }
     };
 }

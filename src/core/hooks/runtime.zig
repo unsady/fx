@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const definitions = @import("definitions.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -42,10 +43,10 @@ const RegisteredAttentionRequiredHandler = RegisteredSideEffectHandler(definitio
 
 pub const Runtime = struct {
     alloc: Allocator,
-    pre_tool_use_handlers: std.ArrayList(RegisteredPreToolUseHandler) = .empty,
-    stop_handlers: std.ArrayList(RegisteredStopHandler) = .empty,
-    post_turn_end_handlers: std.ArrayList(RegisteredPostTurnEndHandler) = .empty,
-    attention_required_handlers: std.ArrayList(RegisteredAttentionRequiredHandler) = .empty,
+    pre_tool_use_handlers: collections.List(RegisteredPreToolUseHandler) = .empty,
+    stop_handlers: collections.List(RegisteredStopHandler) = .empty,
+    post_turn_end_handlers: collections.List(RegisteredPostTurnEndHandler) = .empty,
+    attention_required_handlers: collections.List(RegisteredAttentionRequiredHandler) = .empty,
     frozen: bool = false,
 
     pub fn init(alloc: Allocator) Runtime {
@@ -1242,10 +1243,14 @@ test "a frozen view is safe to copy across concurrent invocations" {
     const view = runtime.freeze();
     var failed = std.atomic.Value(bool).init(false);
 
-    const first = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
-    const second = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
-    first.join();
-    second.join();
+    // Both runs join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const first = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
+        defer first.join();
+        const second = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
+        defer second.join();
+    }
 
     try std.testing.expect(!failed.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), handler.calls.load(.seq_cst));

@@ -22,8 +22,9 @@ import {
   terminalFixtureShell,
   TmuxSession,
   tmuxAvailable,
-  turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const sessions: TmuxSession[] = [];
@@ -38,6 +39,7 @@ afterEach(async () => {
 
 function createFixture(prefix: string) {
   const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const tracePath = join(root, "trace.log");
@@ -55,7 +57,6 @@ function createFixture(prefix: string) {
   );
   writeFileSync(tracePath, "");
   writeFileSync(stderrPath, "");
-  roots.push(root);
   return {
     root,
     home,
@@ -68,7 +69,7 @@ function createFixture(prefix: string) {
 async function launch(
   fixture: ReturnType<typeof createFixture>,
   gateway: ReturnType<typeof startFakeGateway>,
-  cmd = FX_BIN,
+  cmd = shellQuote(FX_BIN),
 ) {
   const session = await TmuxSession.create({
     isolated: true,
@@ -186,7 +187,7 @@ function askEnv(
 
 /** Pids of processes whose command line contains `fragment`. */
 function processesMatching(fragment: string, options: { exact?: boolean } = {}): number[] {
-  const listing = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const listing = execFileSync("ps", ["-ww", "-axo", "pid=,command="], { encoding: "utf8" });
   return listing.split("\n").flatMap((line) => {
     const match = line.trim().match(/^(\d+)\s+(.*)$/);
     if (!match) return [];
@@ -383,7 +384,7 @@ test.skipIf(!tmuxAvailable())(
     const row = async (prefix: string) =>
       (await session.capturePaneGrid()).map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
     await session.waitForText("CHECK_SHELL>", TIMEOUT);
-    await session.sendText(`${FX_BIN} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the script and check on it.");
 
@@ -402,7 +403,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The turn ends with the command still running.
     releaseFinal();
-    await session.waitForPane((pane) => pane.includes("CHECK_VERB_DONE") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("CHECK_VERB_DONE", TIMEOUT);
     await session.waitForText("● Waited for python3 · 2 calls", TIMEOUT);
     await session.sendText("/quit");
     await session.waitForText("CHECK_SHELL>", TIMEOUT);
@@ -410,7 +411,7 @@ test.skipIf(!tmuxAvailable())(
     // The resumed row says the same.
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
-    await session.sendText(`clear; ${FX_BIN} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.sendText(`clear; ${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
     expect(await row("● Waited for ")).toBe("● Waited for python3 · 2 calls");
@@ -474,7 +475,7 @@ test.skipIf(!tmuxAvailable())(
 
     // Every frame the terminal drew: once the row says the command ran, it
     // never says it waits for it again while a later check runs.
-    const replay = execFileSync(FX_BIN, ["replay", tapePath, "--frames"], {
+    const replay = execFxSync(["replay", tapePath, "--frames"], {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });
@@ -532,7 +533,7 @@ test.skipIf(!tmuxAvailable())(
 
     await active.sendText("Start the command and return control while it remains active.");
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("PHASE_ONE_READY") && turnSettled(pane), TIMEOUT);
+    await active.waitForReplyAndTurnEnd("PHASE_ONE_READY", TIMEOUT);
     expect(sessionId.length).toBeGreaterThan(0);
     expect(toolResultEnvelope(
       gateway.requests[1]!.body,
@@ -559,19 +560,28 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = createFixture("fx-shell-force-stop-");
     const pidPath = join(fixture.workspace, "stubborn.pid");
+    // The redirect creates the file empty before printf writes, so the pid
+    // goes to a temporary file named for this shell that a rename puts in
+    // place whole.
+    const pidTempPath = `${pidPath}.$$.tmp`;
     let sessionId = "";
     const gateway = startFakeGateway([
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
         request: {
           action: "run",
-          command: `printf '%s' "$$" > ${JSON.stringify(pidPath)}; trap '' TERM; while :; do sleep 1; done`,
+          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidTempPath)} && mv ${JSON.stringify(pidTempPath)} ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
           profile: "clean",
           yield_time_ms: 0,
         },
       }),
-      (body) => {
+      async (body) => {
         sessionId = findSessionId(JSON.parse(body)) ?? "";
         if (!sessionId) return new Response("missing session id", { status: 500 });
+        // The run returns before its shell starts. Stop only once the shell
+        // ignores TERM, so the stop must force it; a stop before the start is
+        // "a force stop that lands before its command starts reports it
+        // stopped" in src/core/execution/managed_execution.zig.
+        await waitForFile(pidPath);
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
             action: "stop",
@@ -627,7 +637,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf first > ${JSON.stringify(firstMarker)}; sleep 30`,
+          command: `printf first > ${JSON.stringify(`${firstMarker}.tmp`)} && mv ${JSON.stringify(`${firstMarker}.tmp`)} ${JSON.stringify(firstMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -636,7 +646,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf second > ${JSON.stringify(secondMarker)}; sleep 30`,
+          command: `printf second > ${JSON.stringify(`${secondMarker}.tmp`)} && mv ${JSON.stringify(`${secondMarker}.tmp`)} ${JSON.stringify(secondMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -648,10 +658,10 @@ test.skipIf(!tmuxAvailable())(
 
     await active.sendText("Run the first captured command.");
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("FIRST_REUSED_CALL_DONE") && turnSettled(pane), TIMEOUT);
+    await active.waitForReplyAndTurnEnd("FIRST_REUSED_CALL_DONE", TIMEOUT);
     await active.sendText("Run the second captured command.");
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("SECOND_REUSED_CALL_DONE") && turnSettled(pane), TIMEOUT);
+    await active.waitForReplyAndTurnEnd("SECOND_REUSED_CALL_DONE", TIMEOUT);
 
     const firstSessionId = findSessionId(JSON.parse(gateway.requests[1]!.body));
     const secondSessionId = findSessionId(JSON.parse(gateway.requests[3]!.body));
@@ -847,7 +857,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForPane((pane) => pane.includes("WIDTH_FLOW_DONE") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
     // The 126-column activity cap used to freeze these phrases with trailing
@@ -920,7 +930,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForPane((pane) => pane.includes("FULL_WIDTH_FLOW_DONE") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("FULL_WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
     // The main view shows the launch command's steps in short form. The
@@ -1036,17 +1046,17 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(session);
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
-    await session.sendText(`${FX_BIN} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForPane((pane) => pane.includes("RESUME_WIDTH_DONE") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("RESUME_WIDTH_DONE", TIMEOUT);
     await session.sendText("/quit");
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
 
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
 
-    await session.sendText(`${FX_BIN} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
 
@@ -1294,7 +1304,7 @@ test.skipIf(!tmuxAvailable())(
 
     const first = await launch(fixture, gateway);
     await first.sendText("Start the managed TTY.");
-    await first.waitForPane((pane) => pane.includes("SHELL_TTY_RESUME_STARTED") && turnSettled(pane), TIMEOUT);
+    await first.waitForReplyAndTurnEnd("SHELL_TTY_RESUME_STARTED", TIMEOUT);
     expect(sessionId).toMatch(/^shell-[A-Za-z0-9_-]{22}$/);
     const shellPid = await waitForRecordedPid(fixture.home, sessionId);
     expect(processAlive(shellPid)).toBe(true);
@@ -1309,7 +1319,7 @@ test.skipIf(!tmuxAvailable())(
     const resumed = await launch(
       fixture,
       gateway,
-      `${FX_BIN} --resume last`,
+      `${shellQuote(FX_BIN)} --resume last`,
     );
     await resumed.sendText("Use the earlier managed TTY.");
     await resumed.waitForText("SHELL_TTY_RESUME_OK", TIMEOUT);
@@ -1460,7 +1470,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
   const gateway = startFakeGateway([
     ttyRun(
       "shell_tty_signal_run",
-      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
+      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.$$.tmp`)} && mv ${JSON.stringify(`${pidFile}.$$.tmp`)} ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
       { yield_time_ms: 0 },
     ),
     async (body) => {
@@ -1524,3 +1534,56 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
   );
   expect(records.every((record) => record.lifecycle === "lost")).toBe(true);
 }, 150_000);
+
+test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
+  const fixture = createFixture("fx-session-id-tty-");
+  const ttyGateway = startFakeGateway([
+    ttyRun("shell_tty_sid", "printf 'TTY_SID=%s TTY_PARENT=%s\\n' \"$FX_SESSION_ID\" \"${FX_PARENT_SESSION_ID-unset}\""),
+    fakeGatewayFinalText("TTY_SID_DONE"),
+  ]);
+  gateways.push(ttyGateway);
+
+  const saved = await runFx(["ask", "--json", "Check TTY session id."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, ttyGateway), FX_SESSION_ID: "outer-inherited-session" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(saved.code).toBe(0);
+  const [savedSessionId] = rootSessionIds(fixture.home);
+  expect(savedSessionId).toBeDefined();
+  const ttyOutput = toolResultEnvelope(ttyGateway.requests[1]!.body, "shell_tty_sid");
+  expect(ttyOutput).toContain(`TTY_SID=${savedSessionId} TTY_PARENT=outer-inherited-session`);
+  expect(ttyOutput).not.toContain("TTY_SID=outer-inherited-session");
+
+  const unsavedGateway = startFakeGateway([
+    fakeGatewayToolCall("shell_unsaved_clean", "shell", {
+      request: {
+        action: "run",
+        command: "printf 'UNSAVED_CLEAN=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        profile: "clean",
+      },
+    }),
+    fakeGatewayToolCall("shell_unsaved_user", "shell", {
+      request: {
+        action: "run",
+        command: "printf 'UNSAVED_USER=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        profile: "user",
+      },
+    }),
+    fakeGatewayFinalText("UNSAVED_SID_DONE"),
+  ]);
+  gateways.push(unsavedGateway);
+
+  const unsaved = await runFx(["ask", "--no-save", "--json", "Check unsaved session id."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, unsavedGateway), FX_SESSION_ID: "outer-inherited-session" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(unsaved.code).toBe(0);
+  expect(toolResultEnvelope(unsavedGateway.requests[1]!.body, "shell_unsaved_clean")).toContain(
+    "UNSAVED_CLEAN=unset/outer-inherited-session",
+  );
+  expect(toolResultEnvelope(unsavedGateway.requests[2]!.body, "shell_unsaved_user")).toContain(
+    "UNSAVED_USER=unset/outer-inherited-session",
+  );
+}, TIMEOUT);

@@ -5,6 +5,7 @@ pub const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
 const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
+const wait = @import("../wait/wait.zig");
 
 /// A compaction's own clock, which starts at zero whatever started it. The
 /// turn clock holds still meanwhile (`syncWaitingClock`), so the turn goes on
@@ -57,7 +58,10 @@ pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]con
     return out.buffered();
 }
 
-fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
+/// What a finished compaction says to the person, the same in the terminal
+/// app and over ACP.
+pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
+    if (feedback.stopped_by_hook) return "";
     if (feedback.scheduled) return "Context will be compacted before your next message.";
     if (feedback.publication == .uncertain)
         return "Compaction could not confirm saved context. Reopen the session before retrying.";
@@ -66,7 +70,7 @@ fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
     if (feedback.outcome == .failed) {
         if (feedback.err) |err| {
             switch (err) {
-                error.CompactionAuthenticationRejected => return "Compaction was not started. Check authentication and try /compact again.",
+                error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return "Compaction was not started. Check authentication and try /compact again.",
                 error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
                 else => {},
             }
@@ -97,6 +101,20 @@ test "compaction feedback distinguishes authentication and capacity from other s
         "Compaction was not started. Try /compact again.",
         compactionFeedbackLabel(compaction_activity.failure(error.OutOfMemory, .preparation, false)),
     );
+    // The compactor refuses a credential its provider does not take, which
+    // another try cannot change (`compactor.compact`).
+    try std.testing.expectEqualStrings(
+        "Compaction was not started. Check authentication and try /compact again.",
+        compactionFeedbackLabel(compaction_activity.failure(error.ContextCompactionUnavailable, .summary, false)),
+    );
+}
+
+test "a compaction stopped by a PreCompact hook has no label, and a plain no-op keeps its own" {
+    try std.testing.expectEqualStrings("", compactionFeedbackLabel(.{ .outcome = .no_op, .stopped_by_hook = true }));
+    try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(.{ .outcome = .no_op }));
+    // The compactor found no turns to compact (`compactor.compact`), the same
+    // as a compaction that chose none.
+    try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(compaction_activity.failure(error.NothingToCompact, .summary, false)));
 }
 
 const ActivityPart = struct {
@@ -138,6 +156,22 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     return out.buffered();
 }
 
+/// The activity row for a wait the person can feel, such as
+/// `• Loading skills (2s)`: the wait's fixed words and its seconds, with the
+/// thinking row's bullet and blink. Borrows `buf` or a static label.
+pub fn waitProjection(buf: []u8, shown: wait.Wait, now_ms: i64) ActivityProjection {
+    const label = writeWaitLabel(buf, shown, now_ms) catch "•";
+    return .{ .turn_thinking = .{ .label = label, .tone = .live } };
+}
+
+fn writeWaitLabel(buf: []u8, shown: wait.Wait, now_ms: i64) ![]const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    try out.print("• {s} (", .{shown.name.words()});
+    try writeElapsed(&out, wait.seconds(shown, now_ms));
+    try out.writeByte(')');
+    return out.buffered();
+}
+
 pub const activity_blink_half_period_ms: i64 = 500;
 /// One displayed second of an activity clock spans exactly one on/off blink
 /// period, so the marker relights when the seconds digit advances.
@@ -145,6 +179,8 @@ pub const activity_clock_ms_per_second: i64 = 2 * activity_blink_half_period_ms;
 comptime {
     // The turn and compaction clocks count seconds in `turn_clock.zig`.
     std.debug.assert(activity_clock_ms_per_second == std.time.ms_per_s);
+    // A wait row repaints only on its beat, which is the blink's.
+    std.debug.assert(wait.row_edge_ms == activity_blink_half_period_ms);
 }
 
 fn turnMarks(stream: StreamState) turn_clock.Marks {

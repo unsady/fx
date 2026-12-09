@@ -1,0 +1,1007 @@
+// Opening a saved session from the session picker (`fx -r`, `/resume`) runs
+// off the UI thread: the selected row shows it opening, a second Enter opens
+// nothing extra, Esc drops the open and keeps the picker, and other keys
+// stay responsive (`tests/tla/session_picker/SessionOpen.tla`). The open
+// is held with FX_TEST_SESSION_OPEN_HELD and FX_TEST_SESSION_OPEN_RELEASE
+// (`src/core/session/session_open_test_controls.zig`), once the session is open
+// and its writer lock is taken, and its finalize with
+// FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
+import { expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { bunSpawnFx } from "./fx-spawn";
+import { stdoutFrames } from "./render-lab/tape";
+import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewaySse,
+  fakeShellRun,
+  hasEmptyComposer,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+  tmuxRawPasteFlags,
+} from "./tmux-helpers";
+
+const TIMEOUT = 30_000;
+// `tests/fixtures/v1-sessions` "plain": the second is the newer, so it lists
+// first and is selected when the picker opens.
+const NEWER = "CONV_FIRST 2";
+const OLDER = "CONV_FIRST 1";
+const OPENING = "Opening…";
+// fx's loading marker, the `•` of `• Thinking`, blinks before the label.
+const MARKER_ON = "• Opening…";
+
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+function rowOf(pane: string, title: string): string {
+  return stripAnsi(pane).split("\n").find((line) => line.includes(title)) ?? "";
+}
+
+async function waitForFile(path: string, timeout = TIMEOUT): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`Timed out waiting for ${path}`);
+}
+
+async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT): Promise<string> {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    if (trace.includes(text)) return trace;
+    await Bun.sleep(10);
+  }
+  throw new Error(`Timed out waiting for trace text ${text}`);
+}
+
+/// The terminal turns light, as a real one reports it: tmux answers fx's
+/// background query from the pane's style, after the theme notification.
+function turnTerminalLight(session: TmuxSession): void {
+  session.run(["set-option", "-p", "-t", session.name, "window-style", "bg=#ffffff"]);
+  const buffer = `${session.name}-theme-light`;
+  session.run(["load-buffer", "-b", buffer, "-"], { input: Buffer.from("\x1b[?997;2n"), stdio: ["pipe", "pipe", "pipe"] });
+  session.run(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
+}
+
+function setup() {
+  // macOS temp folders are links (/var to /private/var); fx keys sessions by the resolved workspace.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-open-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  const v1Ids = copyV1Fixture(home, "plain", 2, workspace);
+  const held = join(root, "held");
+  const release = join(root, "release");
+  const stderrPath = join(root, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(root, "trace.log");
+  const gateway = startFakeGateway([]);
+  const env = {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-tui-resume-open-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_TEST_SESSION_OPEN_HELD: held,
+    FX_TEST_SESSION_OPEN_RELEASE: release,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "frame_commit,session",
+  };
+  return { root, home, workspace, v1Ids, held, release, stderrPath, tracePath, gateway, env };
+}
+
+async function openPicker(fixture: ReturnType<typeof setup>): Promise<TmuxSession> {
+  const active = await TmuxSession.create({
+    cmd: `"${FX_BIN}" -r`,
+    cwd: fixture.workspace,
+    env: fixture.env,
+    stderrPath: fixture.stderrPath,
+    width: 100,
+    height: 30,
+  });
+  await active.waitForPane((pane) => pane.includes("Sessions 2") && pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+  return active;
+}
+
+function framesWritten(tracePath: string): number {
+  if (!existsSync(tracePath)) return 0;
+  return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[frame_commit] wire_frame")).length;
+}
+
+async function waitForFrameAfter(tracePath: string, seen: number, timeout = TIMEOUT): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (framesWritten(tracePath) > seen) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`no frame after the ${seen} written`);
+}
+
+/// The frames fx writes over one second once nothing on screen changes: none,
+/// since the opening row's marker stopped with its open.
+async function framesWhileIdle(tracePath: string): Promise<number> {
+  // The screen's last change, such as the switch's second frame, lands first.
+  const settleBy = Date.now() + TIMEOUT;
+  let seen = framesWritten(tracePath);
+  let quietSince = Date.now();
+  while (Date.now() - quietSince < 500 && Date.now() < settleBy) {
+    await Bun.sleep(50);
+    const now = framesWritten(tracePath);
+    if (now !== seen) {
+      seen = now;
+      quietSince = Date.now();
+    }
+  }
+  // An observation window, not a wait for state: no signal marks "no frame".
+  await Bun.sleep(1_000);
+  return framesWritten(tracePath) - seen;
+}
+
+async function waitForResumed(active: TmuxSession, title: string): Promise<string> {
+  return active.waitForPane((pane) => {
+    const text = stripAnsi(pane);
+    return !text.includes("enter resume") && text.includes(title) && hasEmptyComposer(text);
+  }, TIMEOUT);
+}
+
+test.skipIf(!tmuxAvailable())(
+  "Enter on a slow session shows Opening… on its row, a second Enter opens nothing extra, and keys stay responsive",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      // The worker holds the session open; the UI thread is free.
+      await waitForFile(`${fixture.held}.1`);
+      const opening = await active.waitForPane((pane) => rowOf(pane, NEWER).includes(MARKER_ON), TIMEOUT);
+      expect(rowOf(opening, OLDER)).not.toContain("Opening");
+      expect(rowOf(opening, OLDER)).toMatch(/\bturns?\b/);
+      // The marker blinks: its off half leaves the label where it was.
+      const dark = await active.waitForPane((pane) => {
+        const row = rowOf(pane, NEWER);
+        return row.includes(OPENING) && !row.includes("•");
+      }, TIMEOUT);
+      expect(rowOf(dark, NEWER).indexOf(OPENING)).toBe(rowOf(opening, NEWER).indexOf(OPENING));
+      // The blink is frames: they keep coming while the row opens, though
+      // nothing else on screen changes.
+      const blinking = framesWritten(fixture.tracePath);
+      await waitForFrameAfter(fixture.tracePath, blinking);
+
+      await active.sendKeys("Enter");
+      // Keys still reach the picker: the search filters the rows at once,
+      // and the opening row keeps its mark when it shows again.
+      // The search also matches workspace path words, which the temp folder's
+      // random name fills, so it types what only the older title holds.
+      const search = "FIRST 1";
+      await active.sendLiteral(search);
+      await active.waitForPane((pane) => rowOf(pane, OLDER).length > 0 && rowOf(pane, NEWER).length === 0, TIMEOUT);
+      for (let typed = 0; typed < search.length; typed++) await active.sendKeys("BSpace");
+      await active.waitForPane((pane) => rowOf(pane, OLDER).length > 0 && rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+
+      writeFileSync(fixture.release, "");
+      await waitForResumed(active, NEWER);
+      expect(await framesWhileIdle(fixture.tracePath)).toBe(0);
+      // The second Enter started no second open.
+      expect(existsSync(`${fixture.held}.2`)).toBe(false);
+      expect(rootSessionIds(fixture.home)).toHaveLength(1);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Esc while a session opens drops the open and keeps the picker, which then opens it again",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForFile(`${fixture.held}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+
+      await active.sendKeys("Escape");
+      const kept = await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("enter resume") && !text.includes("Opening") && rowOf(pane, NEWER).length > 0;
+      }, TIMEOUT);
+      expect(rowOf(kept, NEWER)).toMatch(/\bturns?\b/);
+      expect(await framesWhileIdle(fixture.tracePath)).toBe(0);
+
+      // The dropped open let the session's writer lock go: a new open
+      // takes it and reaches the hold again.
+      await active.sendKeys("Enter");
+      await waitForFile(`${fixture.held}.2`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+      writeFileSync(`${fixture.release}.2`, "");
+      await waitForResumed(active, NEWER);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a converting open says what it left out in the session it opens, never in the open one, even after Esc",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // A conversion leaves out a file that is not a file or folder, and
+      // says so (D56, D62).
+      for (const id of fixture.v1Ids) {
+        const terminal = join(fixture.home, ".fx", "sessions", id, "terminal");
+        mkdirSync(terminal, { recursive: true });
+        symlinkSync("/etc/hosts", join(terminal, "badlink"));
+      }
+      const leftOut = "converted without terminal/badlink";
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForFile(`${fixture.held}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("enter resume") && !text.includes("Opening");
+      }, TIMEOUT);
+      // The worker converted the session; the open one shows nothing of it.
+      expect(stripAnsi(await active.captureFullScrollback())).not.toContain(leftOut);
+
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await waitForFile(`${fixture.held}.2`);
+      await active.waitForPane((pane) => rowOf(pane, OLDER).includes(OPENING), TIMEOUT);
+      writeFileSync(`${fixture.release}.2`, "");
+      await waitForResumed(active, OLDER);
+      const opened = await active.waitForPane((pane) => stripAnsi(pane).includes(leftOut), TIMEOUT);
+      expect(stripAnsi(opened).split(leftOut)).toHaveLength(2);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a theme change while the open finalizes waits for the install",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // The read runs through; the worker's finalize of the replayed
+      // transcript, which reads the theme, is held.
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "frame_commit,session,theme",
+      });
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForFile(`${finalizeHeld}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+
+      turnTerminalLight(active);
+      const held = await waitForTrace(fixture.tracePath, "theme_update_held reason=session_picker_open");
+      expect(held).not.toContain("theme_update_settled");
+
+      writeFileSync(finalizeRelease, "");
+      await waitForResumed(active, NEWER);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      expect(settled.indexOf("event=picker_open_installed")).toBeGreaterThanOrEqual(0);
+      expect(settled.indexOf("event=picker_open_installed")).toBeLessThan(settled.indexOf("theme_update_settled"));
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an open abandoned on a hidden instance lets a theme change on the shown one apply once its finalize ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "frame_commit,session,theme",
+      });
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForFile(`${finalizeHeld}.1`);
+      // Esc gives the open up while its worker finalizes; a finalize does
+      // not stop midway, so the worker runs on.
+      await active.sendKeys("Escape");
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+
+      // Instance 2 shows; the first one, never polled while hidden, keeps
+      // the abandoned open.
+      await active.sendHexBytes(["18"]);
+      await active.waitForPane((pane) => pane.includes("Agents 2"), TIMEOUT);
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      writeFileSync(finalizeRelease, "");
+      turnTerminalLight(active);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      // No poll of the hidden instance freed the open first.
+      expect(settled).not.toContain("event=picker_open_dropped");
+      // The redraw in the new theme still shows instance 2.
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Ctrl+X while a row opens closes the picker, so a theme change on the instance it shows applies",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "frame_commit,session,theme",
+      });
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForFile(`${finalizeHeld}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+
+      // No Esc: the agents list opens over the picker, which closes and
+      // drops the open, as two Esc presses do.
+      await active.sendHexBytes(["18"]);
+      await active.waitForPane((pane) => pane.includes("Agents 2") && !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      writeFileSync(finalizeRelease, "");
+      turnTerminalLight(active);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      // No poll of the hidden instance freed the open first.
+      expect(settled).not.toContain("event=picker_open_dropped");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// The gateway refuses a request, as it does a team without a gateway tool:
+/// the subagent waits on a card the person answers.
+function refused(): Response {
+  return new Response(
+    JSON.stringify({
+      error: { type: "invalid_request_error", message: "Gateway-executed tool(s) are not available for this team: gateway.exa_search." },
+    }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  );
+}
+
+/// The digit of the card's choice named `label`.
+function cardDigit(pane: string, label: string): string {
+  const row = stripAnsi(pane).split("\n").find((line) => line.includes(label));
+  const digit = row ? /([1-9])/.exec(row) : null;
+  if (!digit) throw new Error(`no choice "${label}" in:\n${pane}`);
+  return digit[1]!;
+}
+
+type WaitCardRun = {
+  active: TmuxSession;
+  fixture: ReturnType<typeof setup>;
+  finalizeRelease: string;
+};
+
+/// Main starts subagent "payer", whose first request waits until a row of
+/// `/resume` opens on main and its finalize is held. The answer `childAnswer`
+/// gives makes payer wait for the person: its card is lent to main's screen,
+/// over the picker. `choice` names the card's choice to press, if any, and
+/// `answer` checks what follows.
+async function withWaitCardOverOpeningRow(
+  childAnswer: () => Response,
+  choice: string | null,
+  answer: (run: WaitCardRun) => Promise<void>,
+  prepare: (home: string) => Record<string, string | undefined> = () => ({}),
+  query = "",
+): Promise<void> {
+  const fixture = setup();
+  fixture.gateway.stop();
+  let releaseChild!: () => void;
+  const childWaits = new Promise<void>((resolve) => {
+    releaseChild = resolve;
+  });
+  let childRequests = 0;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes("WAIT_CARD_MAIN")) {
+      childRequests += 1;
+      if (childRequests > 1) return fakeGatewayFinalText("WAIT_CARD_CHILD_DONE");
+      await childWaits;
+      return childAnswer();
+    }
+    if (body.includes('"call_wait_card"')) return fakeGatewayFinalText("WAIT_CARD_MAIN_DONE");
+    return fakeGatewaySse([
+      {
+        type: "tool-call",
+        toolCallId: "call_wait_card",
+        toolName: "subagent",
+        input: { request: { action: "message", agent: "payer", message: "WAIT_CARD_CHILD" } },
+      },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  });
+  let active: TmuxSession | null = null;
+  let passed = false;
+  try {
+    writeFileSync(fixture.release, "");
+    const finalizeHeld = join(fixture.root, "finalize-held");
+    const finalizeRelease = join(fixture.root, "finalize-release");
+    Object.assign(fixture.env, {
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+      FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+      FX_TRACE_SCOPES: "frame_commit,session,theme,host,input",
+      ...prepare(fixture.home),
+    });
+    active = await TmuxSession.create({
+      cmd: FX_BIN,
+      cwd: fixture.workspace,
+      env: fixture.env,
+      stderrPath: fixture.stderrPath,
+      width: 110,
+      height: 32,
+    });
+    await active.waitForComposer(TIMEOUT);
+    await active.sendText("WAIT_CARD_MAIN");
+    await active.waitForText("WAIT_CARD_MAIN_DONE", TIMEOUT);
+    await active.sendText("/resume");
+    await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+    if (query) {
+      await active.sendLiteral(query);
+      await active.waitForPane((pane) => pane.includes(NEWER) && !pane.includes(OLDER), TIMEOUT);
+    }
+    await active.sendKeys("Enter");
+    await waitForFile(`${finalizeHeld}.1`);
+    // The search box holds the query too, so look for the row itself.
+    await active.waitForPane((pane) => stripAnsi(pane).split("\n").some((line) => line.includes(NEWER) && line.includes(OPENING)), TIMEOUT);
+
+    releaseChild();
+    await waitForTrace(fixture.tracePath, "wait_card_lent");
+    if (choice !== null) {
+      const card = await active.waitForPane((pane) => stripAnsi(pane).includes(choice), TIMEOUT);
+      await active.sendKeys(cardDigit(card, choice));
+    }
+    await answer({ active, fixture, finalizeRelease });
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    passed = true;
+  } finally {
+    releaseChild();
+    if (active) await active.kill();
+    gateway.stop();
+    if (passed) rmSync(fixture.root, { recursive: true, force: true });
+    else console.error(`retained resume-open artifacts at ${fixture.root}`);
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "opening a subagent's screen from its wait card while a row opens closes the picker, so a theme change applies",
+  async () => {
+    await withWaitCardOverOpeningRow(refused, "Open payer's screen", async ({ active, fixture, finalizeRelease }) => {
+      await waitForTrace(fixture.tracePath, "agent_switched");
+      // Leaving main closes its picker and drops the open, as Ctrl+X does,
+      // and the search typed in it never becomes main's draft (R3.8).
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
+      await waitForTrace(fixture.tracePath, `menu closed and its query cleared reason=agent_switched menu=sessions query_bytes=${NEWER.length}`);
+
+      writeFileSync(finalizeRelease, "");
+      turnTerminalLight(active);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      // No poll of hidden main freed the open first.
+      expect(settled).not.toContain("event=picker_open_dropped");
+    }, undefined, NEWER);
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a subagent's sign-in wait while a row opens closes the picker its sign-in opens over",
+  async () => {
+    const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
+    try {
+      // The wait opens the sign-in on the instance on screen by itself, as
+      // the card's Sign in does.
+      await withWaitCardOverOpeningRow(
+        unauthorized,
+        null,
+        async ({ active, fixture }) => {
+          await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
+          await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+        },
+        (home) => {
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token");
+          return {
+            AI_GATEWAY_API_KEY: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          };
+        },
+      );
+    } finally {
+      issuer.stop();
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "fx --resume of a v1 session shows a left-out file name's escape bytes as text",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const name = "bad\x1b[31m\x1b]999;owned\x07link";
+      const terminal = join(fixture.home, ".fx", "sessions", fixture.v1Ids[1]!, "terminal");
+      mkdirSync(terminal, { recursive: true });
+      symlinkSync("/etc/hosts", join(terminal, name));
+      const tapePath = join(fixture.root, "resume.fxtape");
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --resume ${fixture.v1Ids[1]}`,
+        cwd: fixture.workspace,
+        env: { ...fixture.env, FX_TEST_SESSION_OPEN_HELD: undefined, FX_TEST_SESSION_OPEN_RELEASE: undefined, FX_RECORD: tapePath },
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForPane((pane) => stripAnsi(pane).includes("converted without terminal/bad\\x1b[31m\\x1b]999;owned\\x07link"), TIMEOUT);
+      const wire = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      expect(wire).toContain("converted without terminal/bad\\x1b[31m");
+      expect(wire).not.toContain("bad\x1b[31m");
+      expect(wire).not.toContain("\x1b]999;owned");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "quitting while a session opens exits at once and leaves the session to open again",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForFile(`${fixture.held}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+      // The open holds the session's lock; Ctrl+C twice still exits at once.
+      await active.sendKeys("C-c");
+      await active.waitForPane((pane) => pane.includes("press ctrl+c again to exit"), TIMEOUT);
+      const quitAt = Date.now();
+      await active.sendKeys("C-c");
+      expect(await active.waitForSessionEnd(10_000)).toBe(true);
+      expect(Date.now() - quitAt).toBeLessThan(5_000);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      // Nothing of the dropped open holds the session: the next fx opens it.
+      rmSync(`${fixture.held}.1`, { force: true });
+      writeFileSync(fixture.release, "");
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForResumed(active, NEWER);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// A session saved by `fx ask` in `first`, and the picker opened in `other`
+/// (D112). A prompt that holds FOLDER_PWD runs `pwd` in the shell, and one
+/// that holds FOLDER_TOUCH writes a file, which ask mode asks about.
+async function setupTwoFolders() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-folder-")));
+  const home = join(root, "home");
+  const first = join(root, "projA");
+  const other = join(root, "projB");
+  for (const folder of [home, first, other]) mkdirSync(folder, { recursive: true });
+  const stderrPath = join(root, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("FOLDER_TOUCH")) {
+      return body.includes("touch_1") ? fakeGatewayFinalText("TOUCH_DONE") : fakeShellRun("touch_1", "touch folder-ask-marker.txt");
+    }
+    if (!body.includes("FOLDER_PWD")) return fakeGatewayFinalText("FOLDER_STARTED");
+    return body.includes("pwd_1") ? fakeGatewayFinalText("PWD_DONE") : fakeShellRun("pwd_1", "pwd");
+  });
+  const env = {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-tui-resume-folder-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_PERMISSION_MODE: "full-access",
+  };
+  const created = bunSpawnFx(["ask", "--json", "FOLDER_START"], {
+    cwd: first,
+    env: fxChildEnv(env),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr] = await Promise.all([new Response(created.stdout).text(), new Response(created.stderr).text()]);
+  expect(await created.exited, stderr).toBe(0);
+  const id: string = JSON.parse(stdout).session_id;
+  return { root, home, first, other, stderrPath, gateway, env, id };
+}
+
+/// The folder each saved session works in, as `fx sessions --all --json` lists it.
+async function sessionFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders>>): Promise<string[][]> {
+  const listed = bunSpawnFx(["sessions", "--all", "--json"], {
+    cwd: fixture.other,
+    env: fxChildEnv(fixture.env),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const stdout = await new Response(listed.stdout).text();
+  expect(await listed.exited).toBe(0);
+  return (JSON.parse(stdout).sessions as Array<{ id: string; workspace_root: string }>).map((session) => [session.id, session.workspace_root]);
+}
+
+/// `fx -r` in the other folder, with `flags` before it, and the picker on
+/// every folder's sessions with the session's row selected.
+async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders>>, flags = ""): Promise<TmuxSession> {
+  const active = await TmuxSession.create({
+    cmd: `"${FX_BIN}"${flags ? ` ${flags}` : ""} -r`,
+    cwd: fixture.other,
+    env: fixture.env,
+    stderrPath: fixture.stderrPath,
+    width: 200,
+    height: 30,
+  });
+  await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+  await active.sendKeys("Tab");
+  await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+  return active;
+}
+
+const folderQuestion = (folder: string) => `This session works in ${folder}. Restart fx there?`;
+
+test.skipIf(!tmuxAvailable())(
+  "a session from another folder asks where to work, and n opens it here with the line that says it moved (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPickerOnAllFolders(fixture);
+      await active.sendKeys("Enter");
+      const asked = await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      expect(stripAnsi(asked)).toContain("enter restart there     n open here     esc back");
+      // Nothing moved the session while the person chooses.
+      expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
+
+      await active.sendLiteral("n");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        // The line wraps where the folder paths are long, as macOS's temp
+        // folders are, so its rows are joined before it is read.
+        const joined = text.replace(/\n +/g, "");
+        return joined.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.other]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "the folder restart keeps the launch's --ask, so a write still asks though full access is set (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // FX_PERMISSION_MODE gives full access; the launch flag narrows it to ask.
+      active = await openPickerOnAllFolders(fixture, "--ask");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("FOLDER_STARTED") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("FOLDER_TOUCH");
+      await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      const touchRequest = fixture.gateway.requests.find((request) => request.body.includes("FOLDER_TOUCH"));
+      expect(touchRequest?.body).toContain("Runtime context: permission mode is ask.");
+      expect(touchRequest?.body).toContain(`workspace_root: ${fixture.first}`);
+      // 3 refuses the command, and the turn ends without it.
+      await active.sendKeys("3");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("TOUCH_DONE") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a full-access profile narrowed to ask stays in ask across the folder restart, so a write still asks (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    const profileDir = join(fixture.home, ".fx", "agents", "wide");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Full access", permission_mode: "full-access" }));
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --profile wide`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)) && stripAnsi(pane).includes("full access"), TIMEOUT);
+      await active.sendText("/permissions ask");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("FOLDER_STARTED") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("FOLDER_TOUCH");
+      await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      // 3 refuses the command, and the turn ends without it.
+      await active.sendKeys("3");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("TOUCH_DONE") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Esc on the folder question goes back to the list, and Enter on it restarts fx in the session's folder (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPickerOnAllFolders(fixture);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume") && text.includes("FOLDER_START");
+      }, TIMEOUT);
+      // Tab changes the scope, which goes back to the list too.
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("[Current workspace]");
+      }, TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("[All workspaces]") && stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      // fx starts again in the session's folder, and the session opens there unmoved.
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("FOLDER_STARTED") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("FOLDER_PWD");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      const afterShell = fixture.gateway.requests.find((request) => request.body.includes("FOLDER_PWD") && request.body.includes("pwd_1"));
+      expect(afterShell?.body).toContain(fixture.first);
+      expect(afterShell?.body).not.toContain(fixture.other);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
