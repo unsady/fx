@@ -94,7 +94,11 @@ pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, re
     const metadata = definition.metadata_for(request.model);
     const request_fields: request_fragment.Fragment = if (metadata) |known| known.request orelse .{} else .{};
     var catalog_level: CatalogLevel = .{};
-    const level = effort_fields(metadata, request.provider_options.reasoning) orelse
+    // Levels the settings declare are the model's only ones; models.dev's
+    // stand in only for a model the settings give none.
+    const level = if (declares_efforts(metadata))
+        effort_fields(metadata, request.provider_options.reasoning)
+    else
         catalog_level.fields(definition, request.provider_options.reasoning);
     return switch (definition.protocol) {
         .@"openai-chat-completions" => codec.build_request(alloc, request, .{
