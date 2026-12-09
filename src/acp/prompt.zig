@@ -64,7 +64,6 @@ const turn_capture = @import("../core/workspace/turn_capture.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
 const result_store = @import("../core/session/result_store.zig");
-const token_estimate = @import("../core/shared/token_estimate.zig");
 const session_runtime = @import("../core/session/session.zig");
 const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
@@ -5264,111 +5263,6 @@ fn commitContextCompaction(
     }
     session.session_rt.commitCompactedHistory(ctx.alloc, prepared);
     prepared_owned = false;
-}
-
-/// `libfx/compact`: compacts the session's context in place. The log gets the
-/// same `compacted` line an automatic compaction writes, so the session keeps
-/// its id and the next prompt reads the compacted history. The caller has
-/// already refused the call while a prompt runs.
-pub fn handleCompact(state: *server.ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
-    const invalid: jsonrpc.RpcError = .{ .code = ErrorCode.invalid_params, .message = "Invalid libfx compact params" };
-    const raw = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, invalid);
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return state.writer.writeError(alloc, msg.id, invalid);
-    defer parsed.deinit();
-    const session_id = if (parsed.value == .object) parsed.value.object.get("sessionId") orelse return state.writer.writeError(alloc, msg.id, invalid) else return state.writer.writeError(alloc, msg.id, invalid);
-    if (session_id != .string) return state.writer.writeError(alloc, msg.id, invalid);
-    const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.resource_not_found, .message = "Session not found" });
-    if (!std.mem.eql(u8, session.session_id, session_id.string)) return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.resource_not_found, .message = "Session not found" });
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var ctx = AcpContext{ .alloc = alloc, .state = state, .session_id = session.session_id, .user_turn_id = nextPromptTurnId() };
-    defer ctx.deinitPublishedToolCalls();
-    var sign_in = try TurnSignIn.capture(alloc, state, session);
-    defer sign_in.deinit(alloc);
-    const deps = agentRuntimeDeps(&ctx);
-    const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
-    const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
-    const settings = &session.turn_settings;
-    const provider_options = turn_config.requestProviderOptions(
-        model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode),
-        settings.gatewayRouting(session.provider),
-    );
-    var summary_model: agent_runtime.CompactorCaller = .{
-        .stream_provider = deps.agent_stream_provider,
-        .provider = session.provider,
-        .model = session.model,
-        .api_key = sign_in.api_key,
-        .credential_source = sign_in.credential_source,
-        .account_id = sign_in.account_id,
-        .gateway_team = sign_in.gateway_team,
-        .session_id = session.session_id,
-        .agent_trace = .{ .kind = .main },
-        .retry_count = state.cfg.gateway_retry_count,
-        .provider_options = provider_options,
-        .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
-        .capabilities_context = deps.ctx,
-        .capabilities_fn = deps.available_model_capabilities,
-        .renewal_deps = &deps,
-    };
-    defer summary_model.deinit();
-
-    const history = try session.session_rt.snapshotHistory(alloc);
-    defer types.freeHistoryTurnSlice(alloc, history);
-    const tokens_before = try contextTokens(arena, history);
-    session.cancel_flag.store(false, .seq_cst);
-    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
-    const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
-    const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
-        .activity_origin = .manual,
-        .compactor = .{
-            .history = history,
-            .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, settings.auto_compact_percent, session.model),
-            .caller = summary_model.caller(),
-            .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
-            .cancel_flag = &session.cancel_flag,
-            .trace_ctx = .{ .turn_id = ctx.user_turn_id },
-            .toolbox_menu = toolbox_menu,
-            .toolbox_name = toolbox.call_name,
-            .fold_every_turn = refold != null,
-        },
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NothingToCompact => null,
-        else => {
-            const message = try alloc.print("Compaction failed: {s}", .{@errorName(err)});
-            defer alloc.free(message);
-            return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = message });
-        },
-    };
-    if (result) |outcome| {
-        var owned = outcome;
-        owned.deinit();
-    } else {
-        const none = try alloc.print("{{\"compacted\":false,\"tokensBefore\":{d},\"tokensAfter\":{d}}}", .{ tokens_before, tokens_before });
-        defer alloc.free(none);
-        return state.writer.writeResponse(alloc, msg.id, none);
-    }
-    session.context_used.store(0, .release);
-
-    const after = try session.session_rt.snapshotHistory(alloc);
-    defer types.freeHistoryTurnSlice(alloc, after);
-    const response = try alloc.print("{{\"compacted\":true,\"tokensBefore\":{d},\"tokensAfter\":{d}}}", .{ tokens_before, try contextTokens(arena, after) });
-    defer alloc.free(response);
-    try state.writer.writeResponse(alloc, msg.id, response);
-}
-
-/// Estimated tokens of the conversation the model reads from `history`.
-fn contextTokens(arena: Allocator, history: []const HistoryTurn) !usize {
-    var messages: std.ArrayList(ChatMessage) = .empty;
-    try session_runtime.appendActiveContextHistoryChatMessages(arena, &messages, history, 0);
-    var total: usize = 0;
-    for (messages.items) |item| total += token_estimate.textTokens(item.content orelse "");
-    return total;
 }
 
 /// Whether the host asked the running turn to stop at its next safe point: a
