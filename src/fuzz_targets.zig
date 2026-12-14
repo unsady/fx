@@ -49,6 +49,7 @@ test {
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
+    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
@@ -60,11 +61,13 @@ test {
     _ = @import("core/images/image_route.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/features/tools.zig");
+    _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_presentation.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
+    _ = @import("core/mcp/tool_words.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/output/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
@@ -150,4 +153,5 @@ test {
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/zstd_decompress.zig");
+    _ = @import("core/regex/regex_fuzz.zig");
 }

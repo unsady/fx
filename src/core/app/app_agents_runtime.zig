@@ -28,6 +28,7 @@ const app_worker_runtime = @import("app_worker_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
+const continuation = @import("../continuation/continuation.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -1295,21 +1296,27 @@ pub fn Runtime(comptime App: type) type {
 
         /// Runs `body` for every hidden agent with a prompt waiting to start, each in its own context, so the
         /// prompt goes on while another agent is on screen. While a scrollback handoff is pending it waits for a
-        /// later pass, as `tickChildren` does. A closed first instance has no prompt.
+        /// later pass and says so, as `tickChildren` does. A closed first instance has no prompt.
         pub fn visitHiddenWaitingPrompts(
             app: *App,
             context: anytype,
             comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
         ) !void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
-            if (app.shell.sessionScrollbackHandoffPending()) return;
+            const handoff_pending = app.shell.sessionScrollbackHandoffPending();
+            var deferred: usize = 0;
             if (firstOpen(app) and app.agent_on_screen != null and app.main_agent.submission.pending != null) {
-                try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
+                if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen or child.agent.submission.pending == null) continue;
+                if (handoff_pending) {
+                    deferred += 1;
+                    continue;
+                }
                 try visit(app, child, context, body);
             }
+            if (deferred > 0) debug_trace.eventf("host", "hidden_tick_deferred", .{}, "reason=scrollback_handoff_pending agents={d}", .{deferred});
         }
 
         /// The first instance's worker queue outlives it: every instance's
@@ -1456,15 +1463,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Opens the work in the parent's log for the turn `prepareOwnTurn`
-        /// admitted, once the user's text is queued for it. A submit that
-        /// queues nothing, such as an empty Enter or a refused image, opens
-        /// none, so no work waits for a turn that never comes.
-        pub fn openOwnTurnWork(app: *App) void {
+        /// admitted, once the user's text is queued for it as turn
+        /// `prompt_turn_id`. A submit that queues nothing, such as an empty
+        /// Enter or a refused image, opens none, so no work waits for a turn
+        /// that never comes.
+        pub fn openOwnTurnWork(app: *App, prompt_turn_id: ?u64) void {
             const child = app.agent_on_screen orelse return;
             const run = if (child.agent.child_run) |*value| value else return;
             if (run.inFlight() or run.turn_work_id.len > 0) return;
             const host = hostOf(app, child) orelse return;
-            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
+            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| run.turn_work_id = work_id;
         }
 
         /// Installs a run admitted for a turn the user starts on `child`'s
@@ -3459,7 +3467,7 @@ pub fn Runtime(comptime App: type) type {
             // open is dropped before it leaves the screen, or that open would
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
             // SwitchAway, OpenFromCard, ThemeNotWedged).
-            if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            if (comptime @hasDecl(App, "closeComposerMenusOf")) app.closeComposerMenusOf(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
             // A `/model <name>` waiting for the catalog was for the agent
             // leaving; its notice goes on that agent's screen, still shown.
             // Only here: shutdown's own `attach` drops nothing.
@@ -3585,10 +3593,10 @@ pub fn Runtime(comptime App: type) type {
             return if (app.agent_on_screen == child) &app.pacer else &child.screen.pacer;
         }
 
-        /// The app's subagents in the order they started, for `/trace`.
-        /// Main loop only. `alloc` owns each row's `status`. A crash report
-        /// (`crash_report`) never waits on a subagent's worker.
-        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow), crash_report: bool) !void {
+        /// The app's subagents in the order they started, for `/trace` and a
+        /// crash report. Main loop only. `alloc` owns each row's `status`.
+        /// Neither waits on a subagent's worker.
+        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow)) !void {
             for (app.child_agents.items) |child| {
                 const agent = &child.agent;
                 if (agent.role != .subagent) continue;
@@ -3598,7 +3606,7 @@ pub fn Runtime(comptime App: type) type {
                     .name = child.name,
                     .profile = if (child.profile.len > 0) child.profile else profiles.main_name,
                     .title = agent.session_title.items,
-                    .state = try traceState(app, child, alloc, crash_report),
+                    .state = try traceState(app, child, alloc),
                     .model = model,
                     .effort = effortLabel(app, agent, model),
                     .status = try statusText(app, child, alloc),
@@ -3607,12 +3615,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// What `child`'s trace row says it is doing. A crash report reads its
-        /// worker in one try of the worker lock, and says `unavailable` while
-        /// another thread holds it, so the save never waits on a worker
-        /// (`RULES.md` R2.3).
-        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator, crash_report: bool) ![]const u8 {
-            if (!crash_report) return @tagName(stateOf(app, child));
+        /// What `child`'s trace row says it is doing. It reads the worker in
+        /// one try of the worker lock, and says `unavailable` while another
+        /// thread holds it, so a trace never waits on a worker (`RULES.md`
+        /// R2.1, R2.3).
+        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator) ![]const u8 {
             const worker = (try child.agent.worker.trySnapshotState(alloc)) orelse return "unavailable";
             defer worker.deinit(alloc);
             return @tagName(stateRead(app, child, .{ .snapshot = &worker }));
@@ -4167,6 +4174,11 @@ pub fn Runtime(comptime App: type) type {
             try installChildRun(app, child, post.run.?);
             post.run = null;
             const start: Start = .{ .post = post, .child = child };
+            // The slot learns the turn of the work's prompt as it is built,
+            // before the child's worker can take it, so a stop of the work
+            // stops that turn and no other (R2.4).
+            child.agent.prompt_turn_note = .{ .context = post.turn, .note_fn = notePromptNamed };
+            defer child.agent.prompt_turn_note = null;
             visit(app, child, start, startInContext) catch |err| {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
@@ -4180,6 +4192,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         const Start = struct { post: *Post, child: *ChildAgent };
+
+        fn notePromptNamed(raw: *anyopaque, prompt_turn_id: u64) void {
+            const turn: *subagent_execution.TurnContext = @ptrCast(@alignCast(raw));
+            turn.hostedPromptNamed(prompt_turn_id);
+        }
 
         /// Opens the child's session, with the same recovery as a run's
         /// open, and attaches it to the child's agent in context, which saves
@@ -4214,7 +4231,7 @@ pub fn Runtime(comptime App: type) type {
             defer agent.prompt_work_id = null;
             if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                 if (post.continues_yielded) {
-                    try continueChildYieldedTurn(app, agent, start.child);
+                    try continueChildStoppedTurn(app, agent, start.child);
                     return;
                 }
             }
@@ -4222,23 +4239,30 @@ pub fn Runtime(comptime App: type) type {
             if (!try app.enqueueParentMessage(agent, post.message)) return error.PromptNotAdmitted;
         }
 
-        fn continueChildYieldedTurn(app: *App, agent: *agents.Agent, child: *ChildAgent) !void {
+        /// Continues the child's turn that fx's restart or close stopped, as
+        /// the root's turn goes on after either: after a close the model
+        /// reads fx's resume notice once. A crashed turn does not go on here;
+        /// its work stays interrupted and owes its report
+        /// (`tests/tla/recovery/ChildResume.tla`).
+        fn continueChildStoppedTurn(app: *App, agent: *agents.Agent, child: *ChildAgent) !void {
             const SessionRuntime = app_session_runtime.Runtime(App);
             const work_id = child.agent.child_run.?.work_id;
             const v2 = agent.session_persistence.v2 orelse {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
-                return error.YieldedTurnMissing;
+                return error.StoppedTurnMissing;
             };
-            SessionRuntime.noteInterruptedRequest(agent, v2);
-            const resumed = agent.session_persistence.pending_request_resume;
-            const yielded = agent.session_persistence.pending_resume_yielded;
-            agent.session_persistence.pending_request_resume = null;
-            agent.session_persistence.pending_resume_yielded = false;
-            if (!yielded or resumed == null) {
+            const found = (v2.interruptedRequest() catch |err| {
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
+                return err;
+            }) orelse {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
-                return error.YieldedTurnMissing;
-            }
-            SessionRuntime.continueStoppedTurn(app, agent, resumed.?, .yielded) catch |err| {
+                return error.StoppedTurnMissing;
+            };
+            const stop: continuation.Stop = if (found.yielded) .yielded else if (found.closed) .interrupted else {
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=crashed", .{ child.id, work_id });
+                return error.StoppedTurnMissing;
+            };
+            SessionRuntime.continueStoppedTurn(app, agent, .{ .record = found.record, .crashes = found.crashes }, stop) catch |err| {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
                 return err;
             };
@@ -4721,7 +4745,8 @@ pub fn Runtime(comptime App: type) type {
         fn endAndFollowUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             const handed_off = run.handed_off;
             endUserWork(alloc, host, run, outcome, reply);
-            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker)) |work_id| {
+            const next_turn_id = worker.handOffPromptTurnId();
+            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
                 run.turn_work_id = work_id;
             };
         }
@@ -4783,10 +4808,13 @@ pub fn Runtime(comptime App: type) type {
                     var arena_state = std.heap.ArenaAllocator.init(app.alloc);
                     defer arena_state.deinit();
                     const arena = arena_state.allocator();
+                    // The start carries the names of the MCP tool it runs,
+                    // so the label names it in words as the child's rows do.
                     const call: types.ToolCall = .{
                         .id = started.id.call_id,
                         .name = started.tool_name,
                         .arguments_json = started.arguments_json orelse "{}",
+                        .mcp_tool = started.mcp_tool,
                     };
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.

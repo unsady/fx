@@ -731,6 +731,7 @@ fn commitPreparedPartiallyForTest(
         .committed_cursor_row = transition.materialized.cursor_row,
         .committed_cursor_col = transition.materialized.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(transition.materialized.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 }
@@ -1020,6 +1021,7 @@ fn enterRendererDerivedSemanticRecovery(
         .committed_cursor_row = attempt_prepared.cursor.cursor_row,
         .committed_cursor_col = attempt_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(attempt_prepared.cursor.cursor_row, accepted_semantic_rows),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -1587,6 +1589,7 @@ fn consumeUnacceptedSemanticRecoveryRetry(
         .committed_cursor_row = runtime.layout.content_bottom,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(runtime.layout.content_bottom, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     const recovery = runtime.transcriptCommitDiagnostic();
@@ -1596,6 +1599,21 @@ fn consumeUnacceptedSemanticRecoveryRetry(
     );
     try std.testing.expectEqual(@as(u32, 3), recovery.visual_offset);
     try std.testing.expectEqual(@as(u16, 1), recovery.remaining_inline_rows);
+}
+
+/// The cut fx names for a frame the terminal took up to the scroll after
+/// its document append (`terminal_diff.FrameCut`): `scrolled_rows` rows
+/// moved up whole, and no row was written in part. Every partial write
+/// fx commits names a cut; only a shadow that failed to feed names none.
+fn scrollCutForTest(cursor_row: u16, scrolled_rows: u16) render_engine.terminal_diff.FrameCut {
+    return .{
+        .cursor_row = cursor_row,
+        .phase = .after_document_append,
+        .first_row_off_frame = 1,
+        .band_kept_by_paint = true,
+        .scrolled_rows = scrolled_rows,
+        .top_kept_by_frame = true,
+    };
 }
 
 fn enterResizeReflowRecovery(
@@ -1680,6 +1698,7 @@ fn enterResizeReflowRecoveryWithAcceptedRows(
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = shadow_state,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(2, accepted_rows) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -1769,6 +1788,7 @@ fn consumeRendererRecoveryAttempt(
         .committed_cursor_row = transition.cursor_row,
         .committed_cursor_col = transition.cursor_col,
         .shadow_state = shadow_state,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(transition.cursor_row, committed_inline_rows) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     return .{
@@ -1922,56 +1942,6 @@ fn semanticNoticePaletteB() Styles {
     };
 }
 
-test "semantic notice append and replacement preserve ownership identity and timestamp" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
-    defer runtime.deinit(alloc);
-    runtime.setCommandOutputRenderPolicy(semanticNoticePaletteA());
-
-    const entry_id = try runtime.appendReplaceableSemanticNotice(alloc, .{
-        .topic = "build",
-        .tone = .warning,
-        .body = "first body",
-    });
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expect(runtime.notebook.entries.items[0] == .semantic_notice);
-    try std.testing.expect(runtime.notebook.entries.items[0].semantic_notice.pending_replacement);
-    const created_at_ms = runtime.notebook.entries.items[0].createdAtMs();
-    try std.testing.expectEqualStrings("build", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqualStrings("first body", runtime.notebook.entries.items[0].semantic_notice.body);
-
-    try std.testing.expect(try runtime.replaceSemanticNotice(alloc, entry_id, .{
-        .topic = "deploy",
-        .tone = .success,
-        .body = "replacement body with /tmp/output/path",
-        .visibility = .full_only,
-    }));
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-    try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-    try std.testing.expectEqualStrings("deploy", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqual(types.NoticeTone.success, runtime.notebook.entries.items[0].semantic_notice.tone);
-    try std.testing.expectEqualStrings("replacement body with /tmp/output/path", runtime.notebook.entries.items[0].semantic_notice.body);
-    try std.testing.expectEqual(types.NoticeVisibility.full_only, runtime.notebook.entries.items[0].semantic_notice.visibility);
-    try std.testing.expectEqualStrings("", runtime.notebook.transcript.items);
-    // The finished replacement clears the pending-replacement pin, making
-    // the entry immutable history: a second in-place replacement is refused.
-    try std.testing.expect(!runtime.notebook.entries.items[0].semantic_notice.pending_replacement);
-    try std.testing.expectError(
-        error.MissingNoticeReplacementPin,
-        runtime.replaceSemanticNotice(alloc, entry_id, .{
-            .topic = "again",
-            .tone = .information,
-            .body = "must not apply",
-        }),
-    );
-    try std.testing.expect(!(try runtime.replaceSemanticNotice(alloc, entry_id + 1, .{
-        .topic = "missing",
-        .tone = .information,
-        .body = "unchanged",
-    })));
-}
-
 fn checkSemanticNoticeAppendAllocationFailures(alloc: Allocator) !void {
     var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
     defer runtime.deinit(alloc);
@@ -1990,48 +1960,6 @@ test "semantic notice append is allocator safe" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         checkSemanticNoticeAppendAllocationFailures,
-        .{},
-    );
-}
-
-fn checkSemanticNoticeReplacementAllocationFailures(alloc: Allocator) !void {
-    const base = std.testing.allocator;
-    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(32, 16, 12) };
-    defer runtime.deinit(base);
-    const entry_id = try runtime.appendReplaceableSemanticNotice(base, .{
-        .topic = "before",
-        .tone = .information,
-        .body = "stable body",
-    });
-    const created_at_ms = runtime.notebook.entries.items[0].createdAtMs();
-    const next_entry_id = runtime.notebook.next_entry_id;
-
-    const replaced = runtime.replaceSemanticNotice(alloc, entry_id, .{
-        .topic = "after",
-        .tone = .cancelled,
-        .body = "replacement body",
-    }) catch |err| {
-        try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-        try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-        try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-        try std.testing.expectEqualStrings("before", runtime.notebook.entries.items[0].semantic_notice.topic);
-        try std.testing.expectEqualStrings("stable body", runtime.notebook.entries.items[0].semantic_notice.body);
-        try std.testing.expectEqual(next_entry_id, runtime.notebook.next_entry_id);
-        return err;
-    };
-    try std.testing.expect(replaced);
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expectEqual(entry_id, runtime.notebook.entries.items[0].id());
-    try std.testing.expectEqual(created_at_ms, runtime.notebook.entries.items[0].createdAtMs());
-    try std.testing.expectEqualStrings("after", runtime.notebook.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqualStrings("replacement body", runtime.notebook.entries.items[0].semantic_notice.body);
-    try std.testing.expectEqual(next_entry_id, runtime.notebook.next_entry_id);
-}
-
-test "semantic notice replacement is atomic across allocation failures" {
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkSemanticNoticeReplacementAllocationFailures,
         .{},
     );
 }
@@ -3493,6 +3421,7 @@ test "uncommitted stable-origin append retries from the materialized source endp
         .committed_cursor_row = stable_prepared.cursor.cursor_row,
         .committed_cursor_col = stable_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(stable_prepared.cursor.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -3697,6 +3626,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -3747,6 +3677,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -3893,6 +3824,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4059,6 +3991,7 @@ test "stable origin projection rebase measured history is not semantic debt" {
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -5563,6 +5496,7 @@ test "partial transcript transition records exact recovery debt" {
         .committed_cursor_row = 3,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(3, 2),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -5828,6 +5762,7 @@ test "recovery consumes resize reflow before semantic debt across partial result
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(2, 2),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -6037,6 +5972,7 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6135,6 +6071,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = old_transition.cursor_row,
         .committed_cursor_col = old_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(old_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6204,6 +6141,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = replacement_transition.cursor_row,
         .committed_cursor_col = replacement_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(replacement_transition.cursor_row, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -6255,6 +6193,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6426,6 +6365,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -6480,6 +6420,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -6648,6 +6589,76 @@ test "recovery projection paints wrapped partial blank tail from acknowledged en
         &transition,
         "klmno",
     );
+}
+
+/// A recovery that owes one semantic row and whose screen top is on its
+/// progress, as "recovery projection paints wrapped partial blank tail
+/// from acknowledged endpoint" sets it up, then its next frame's source.
+fn enterOneRowRecoveryForTest(runtime: *TranscriptRuntime, alloc: Allocator) !TranscriptPreparationSource {
+    const flow = "abcdefghijklmno\nalpha\n\n";
+    _ = try enterRendererDerivedSemanticRecovery(runtime, alloc, flow, 3, 1, null);
+    runtime.layout = transcriptTestLayout(5, 10, 6);
+    const receipt = &runtime.transcript_commit_state.recovering;
+    try std.testing.expect(receipt.accepted_visual_offset > 0);
+    try std.testing.expectEqual(@as(?u32, receipt.accepted_visual_offset), runtime.transcriptCommitDiagnostic().screen_top);
+    return testSource(alloc, flow, runtime.layout.cols);
+}
+
+test "a recovery whose screen top is on its progress scrolls no row while rows are owed behind it" {
+    // A scroll writes the screen's rows to scrollback after its history, so
+    // with rows owed between the history and the progress, the top row on
+    // the progress is not the row scrollback is owed next.
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(5, 10, 6),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var source = try enterOneRowRecoveryForTest(&runtime, alloc);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const receipt = &runtime.transcript_commit_state.recovering;
+    receipt.accepted_history_visual_offset = receipt.accepted_visual_offset - 1;
+
+    // A gap that owes nothing, as footer displacement leaves, still lets
+    // the row scroll from the progress.
+    receipt.history_catchup_pending = false;
+    const gap = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 1), gap.semantic_rows);
+    try std.testing.expectEqual(receipt.accepted_visual_offset, gap.source_visual_offset);
+
+    // Rows owed behind the progress: none scrolls, and the frame owes them
+    // behind the live view.
+    receipt.history_catchup_pending = true;
+    const owed = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 0), owed.semantic_rows);
+    try std.testing.expect(owed.history_behind_live_view);
+}
+
+test "a recovery from rows owed behind the live view keeps its view at the frame's target" {
+    // No scroll writes rows owed behind the live view, so the progress need
+    // not fit the area: the view stays at the frame's target, which does.
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(5, 10, 6),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var source = try enterOneRowRecoveryForTest(&runtime, alloc);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const receipt = &runtime.transcript_commit_state.recovering;
+
+    const progress = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(receipt.accepted_visual_offset, progress.source_visual_offset);
+    try std.testing.expect(progress.source_visual_offset != progress.target_visual_offset);
+
+    receipt.history_behind_live_view = true;
+    const behind = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 0), behind.semantic_rows);
+    try std.testing.expectEqual(behind.target_visual_offset, behind.source_visual_offset);
 }
 
 test "recovery projection moves cursor for zero-row trailing newline growth" {
@@ -7034,6 +7045,7 @@ test "committed deferred shrink installs target geometry before recovery stabili
         .committed_cursor_row = 8,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(8, 5),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqualDeep(stable_layout, runtime.committed_frame_layout);
@@ -7188,6 +7200,7 @@ test "recovery forward area movement stabilizes at acknowledged semantic endpoin
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -7237,6 +7250,7 @@ test "recovery forward area movement stabilizes at acknowledged semantic endpoin
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -11287,7 +11301,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancelling(alloc, &metrics);
+    try runtime.writeTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -11296,7 +11310,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") != null);
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelled") == null);
     }
-    try runtime.finishTurnCancelling(alloc, &metrics);
+    try runtime.finishTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -11308,9 +11322,9 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
     var later: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
     defer later.deinit(alloc);
     var later_metrics = Metrics{};
-    try later.writeTurnCancelling(alloc, &later_metrics);
+    try later.writeTurnCancelling(alloc, &later_metrics, .ask);
     try later.writeTranscript(alloc, &later_metrics, "LATER_LINE\n", true);
-    try later.finishTurnCancelling(alloc, &later_metrics);
+    try later.finishTurnCancelling(alloc, &later_metrics, .ask);
     var source = try later.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
@@ -11337,7 +11351,7 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
 
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
     // Esc writes the turn's end at once; the calls it stopped settle after.
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     try runtime.writeNotice(alloc, &metrics, call_line("FAILED_CALL_LINE"), true);
     try runtime.writeNotice(alloc, &metrics, call_line("STOPPED_CALL_LINE"), true);
 
@@ -11350,7 +11364,7 @@ test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above
     defer appended.deinit(alloc);
     var appended_metrics = Metrics{};
     try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
-    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true, .ask);
     _ = try appended.appendSemanticNotice(alloc, call_line("FAILED_CALL_LINE"));
     _ = try appended.appendSemanticNotice(alloc, call_line("STOPPED_CALL_LINE"));
     var inline_appended = try appended.prepareTranscriptSource(alloc, null);
@@ -11388,7 +11402,7 @@ test "a Ctrl+O line that a later command writes stays below the stopped turn's C
     var metrics = Metrics{};
 
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     // After the turn ended, `/skills` reports a skill it skipped. The
     // warning shows only in Ctrl+O, and it is not the stopped turn's.
     try runtime.writeNotice(alloc, &metrics, .{ .topic = "skills", .tone = .warning, .body = "SKILLS_WARNING", .visibility = .full_only }, true);
@@ -11418,7 +11432,7 @@ test "a stopped turn's call line that settles after a command's notices still go
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true, .ask);
     // A command runs while the stopped call is still being cut off.
     try runtime.writeNotice(alloc, &metrics, inline_notice, true);
     try runtime.writeNotice(alloc, &metrics, warning, true);
@@ -11428,7 +11442,7 @@ test "a stopped turn's call line that settles after a command's notices still go
     defer appended.deinit(alloc);
     var appended_metrics = Metrics{};
     try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
-    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true, .ask);
     _ = try appended.appendSemanticNotice(alloc, inline_notice);
     _ = try appended.appendSemanticNotice(alloc, warning);
     _ = try appended.appendSemanticNotice(alloc, call_line);
@@ -16893,92 +16907,6 @@ test "rebase receipt with publication entries also releases no retained scroll r
     try std.testing.expectEqual(true, facts.recovery_rebase);
     try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
     try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
-}
-
-test "pending replacement notice holds release until the finished replacement settles" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{
-        .layout = transcriptTestLayout(24, 10, 4),
-        .owned_top_row = 1,
-    };
-    defer runtime.deinit(alloc);
-
-    for (0..4) |index| {
-        var line: [24]u8 = undefined;
-        const text = try std.mem.print(&line, "history {d:0>2}\n", .{index});
-        _ = try runtime.appendRawTranscriptEntry(alloc, text);
-    }
-    var base_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer base_source.deinit(alloc);
-    var base_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &base_source);
-    defer base_prepared.deinit(alloc);
-    try commitPreparedForTest(&runtime, alloc, &base_source, &base_prepared);
-    const notice_id = try runtime.appendReplaceableSemanticNotice(alloc, .{
-        .topic = "feedback",
-        .tone = .neutral,
-        .body = "Preparing feedback report while external work is blocking",
-    });
-    for (0..6) |index| {
-        var line: [24]u8 = undefined;
-        const text = try std.mem.print(&line, "later {d:0>2}\n", .{index});
-        _ = try runtime.appendRawTranscriptEntry(alloc, text);
-    }
-
-    var live_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer live_source.deinit(alloc);
-    var live_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &live_source);
-    defer live_prepared.deinit(alloc);
-    try commitPreparedForTest(&runtime, alloc, &live_source, &live_prepared);
-    const held = runtime.transcript_commit_state.stable;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
-
-    // Quiet frames while the producer blocks release nothing.
-    var quiet_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer quiet_source.deinit(alloc);
-    var quiet_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &quiet_source);
-    defer quiet_prepared.deinit(alloc);
-    const quiet_facts = runtime.planTranscriptScroll(&quiet_prepared);
-    try std.testing.expect(quiet_facts.source_compatible);
-    try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
-    try std.testing.expect(quiet_facts.finality_hold);
-
-    // Finishing clears the pin and rebases its replacement before planning.
-    // Compatibility permits release; the frame receipt must still accept it.
-    try std.testing.expect(try runtime.replaceSemanticNotice(alloc, notice_id, .{
-        .topic = "feedback",
-        .tone = .success,
-        .body = "Feedback report ready",
-    }));
-    var replaced_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer replaced_source.deinit(alloc);
-    var replaced_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &replaced_source);
-    defer replaced_prepared.deinit(alloc);
-    const replaced_facts = runtime.planTranscriptScroll(&replaced_prepared);
-    try std.testing.expect(replaced_source.finality.mutation_pin_start == null);
-    try std.testing.expect(replaced_facts.source_compatible);
-    try std.testing.expect(replaced_facts.semantic_rows > 0);
-    try std.testing.expect(replaced_facts.planned_rows > 0);
-    const before_release = runtime.transcriptCommitDiagnostic().history_visual_offset;
-    try commitPreparedForTest(&runtime, alloc, &replaced_source, &replaced_prepared);
-    // The history replay writes the rows the pin held behind the live view,
-    // and the live view stays where it is.
-    try std.testing.expectEqual(@min(replaced_facts.semantic_rows, @as(u32, replaced_facts.planned_rows)), runtime.transcriptCommitDiagnostic().history_visual_offset - before_release);
-    try std.testing.expectEqual(replaced_facts.source_visual_offset, runtime.transcriptCommitDiagnostic().visual_offset);
-
-    var settle_source = try runtime.prepareTranscriptSource(alloc, null);
-    defer settle_source.deinit(alloc);
-    try std.testing.expect(
-        std.mem.find(u8, settle_source.bytes, "report ready") != null,
-    );
-    var settle_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &settle_source);
-    defer settle_prepared.deinit(alloc);
-    const settle_facts = runtime.planTranscriptScroll(&settle_prepared);
-    try std.testing.expect(settle_facts.source_compatible);
-    // Nothing is owed any more.
-    try std.testing.expectEqual(@as(u32, 0), settle_facts.semantic_rows);
-    try commitPreparedForTest(&runtime, alloc, &settle_source, &settle_prepared);
-    const settled = runtime.transcript_commit_state.stable;
-    try std.testing.expectEqual(settled.visual_offset, settled.history_visual_offset);
 }
 
 fn appendRecordedWriteForFinalityTest(

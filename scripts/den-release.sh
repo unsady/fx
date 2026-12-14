@@ -22,9 +22,9 @@ dockerfile=../den/Dockerfile
 [[ $(git branch --show-current) == main ]] || { echo 'Not on main' >&2; exit 1; }
 [[ -z $(git status --porcelain) ]] || { echo 'main is not clean' >&2; exit 1; }
 
-version=$(sed -n 's/^pub const version = "\(.*\)";/\1/p' src/main.zig)
+version=$(sed -n 's/^pub const version = "\(.*\)";/\1/p' src/version.zig)
 current=$(sed -n 's/^pub const den_build = "den\.\([0-9]*\)";/\1/p' src/main.zig)
-[[ -n $version && -n $current ]] || { echo 'No version or den_build in src/main.zig' >&2; exit 1; }
+[[ -n $version && -n $current ]] || { echo 'No version in src/version.zig or den_build in src/main.zig' >&2; exit 1; }
 build=den.$((current + 1))
 tag=v$version-$build
 

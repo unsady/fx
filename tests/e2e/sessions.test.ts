@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -43,6 +43,8 @@ import {
   turnSettled,
   hasEmptyComposer,
   shellQuote,
+  answeredToolRun,
+  ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
@@ -251,7 +253,7 @@ function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: 
     const child = spawn(
       "/bin/sh",
       ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--json", "--auto", ...args],
-      { cwd: fixture.workspace, env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string> },
+      { cwd: fixture.workspace, env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string> },
     );
     let stdout = "";
     let stderr = "";
@@ -3430,7 +3432,8 @@ function lastShellSessionId(body: string) {
 }
 
 function processRunning(pattern: string) {
-  return Bun.spawnSync(["pgrep", "-f", pattern]).exitCode === 0;
+  // pgrep exits 1 for no match; any other failure throws.
+  return answeredToolRun(Bun.spawnSync(["pgrep", "-f", pattern], { timeout: 10_000 }), `pgrep -f ${pattern}`).exitCode === 0;
 }
 
 test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell command and ends that command", async () => {
@@ -4152,7 +4155,7 @@ class AcpRpc {
     // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
     const options = {
       cwd: fixture.workspace,
-      env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string>,
+      env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string>,
       stdio: ["pipe", "pipe", "pipe"],
     } satisfies SpawnOptions;
     this.proc = limitBlocks === undefined
@@ -9227,11 +9230,15 @@ async function keepGridScreen(session: TmuxSession, token: string) {
   await keepGridFileLater(dir, `${token}-process.txt`, () => {
     try {
       const pid = session.processPid();
-      const listed = Bun.spawnSync(["ps", "-o", "pid,stat,etime", "-p", String(pid)]);
+      const listed = answeredToolRun(Bun.spawnSync(["ps", "-o", "pid,stat,etime", "-p", String(pid)], { timeout: 10_000 }), `ps -o pid,stat,etime -p ${pid}`);
       // `ps` exits 1 for a process that has gone since the pid was read.
       if (listed.exitCode !== 0) throw new Error(`ps exited ${listed.exitCode} for process ${pid}`);
       return listed.stdout.toString();
     } catch (error) {
+      // A ps or pgrep that failed, such as one that did not answer, says
+      // nothing about the process: the evidence file names that failure,
+      // not "no process".
+      if (error instanceof ProcessToolFailed) throw error;
       return `no process: ${describeError(error)}\nrecorded exit status: ${session.recordedExitStatus() ?? "none"}\n`;
     }
   });

@@ -1,6 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const wait_mod = @import("../wait/wait.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -39,6 +41,7 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
+const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
 
 /// How long one interactive drain applies worker events before it lets the
 /// loop read keys and paint. Late in a long session an event costs several
@@ -281,7 +284,7 @@ test "shutdown settles queued finishes once without double-saving a pacer-deferr
         try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
         try std.testing.expectEqual(@as(usize, 1), ownership.transfers);
         try std.testing.expectEqual(@as(usize, 0), ownership.references);
-        try std.testing.expectEqual(@as(usize, 0), app.agent().worker.worker_events.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().worker.worker_events.pending().len);
         try std.testing.expectEqual(pacer_owned, app.pacer.deferred_presentation != null);
         // Close the session before reloading so only what it saved can pass.
         const id = try alloc.dupe(u8, app.agent().session_persistence.v2.?.id());
@@ -302,7 +305,9 @@ test "shutdown settles queued finishes once without double-saving a pacer-deferr
 const DetachedWorkerEventBatch = struct {
     alloc: std.mem.Allocator,
     events: std.ArrayList(WorkerEvent),
-    next_unvisited: usize = 0,
+    next_unvisited: usize,
+    /// The drain's scan of the turn segment of the event it handles.
+    segment: SegmentScan,
 
     fn init(
         alloc: std.mem.Allocator,
@@ -311,6 +316,24 @@ const DetachedWorkerEventBatch = struct {
         return .{
             .alloc = alloc,
             .events = events,
+            .next_unvisited = 0,
+            .segment = SegmentScan.fresh(0),
+        };
+    }
+
+    /// A drain's batch: the taken events from their start, and the scan of
+    /// the segment the first of them continues, carried on from an earlier
+    /// drain when it gave them back.
+    fn fromTake(alloc: std.mem.Allocator, taken: worker_runtime.WorkerEventBatch) DetachedWorkerEventBatch {
+        const segment = if (taken.head_segment) |progress|
+            SegmentScan.carried(progress, taken.start)
+        else
+            SegmentScan.fresh(taken.start);
+        return .{
+            .alloc = alloc,
+            .events = taken.events,
+            .next_unvisited = taken.start,
+            .segment = segment.advance(taken.events.items),
         };
     }
 
@@ -326,8 +349,21 @@ const DetachedWorkerEventBatch = struct {
         return self.events.items[self.next_unvisited - 1 ..];
     }
 
-    fn markClaimedAndRemainingTransferred(self: *DetachedWorkerEventBatch) void {
-        self.next_unvisited = self.events.items.len;
+    /// Gives the claimed event and the rest back to `worker`, with the scan
+    /// the next drain continues. On error the batch still owns them.
+    fn giveBack(self: *DetachedWorkerEventBatch, worker: anytype, budget_stop: bool) !void {
+        const claimed = self.next_unvisited - 1;
+        try worker.giveBackEvents(self.alloc, self.events, claimed, .{
+            .head_segment = self.segment.progressFrom(claimed, budget_stop, startsSegment(self.events.items[claimed])),
+            .budget_stop = budget_stop,
+        });
+        self.events = .empty;
+        self.next_unvisited = 0;
+    }
+
+    /// Starts the scan of the segment the claimed event begins.
+    fn startSegmentAtClaimed(self: *DetachedWorkerEventBatch) void {
+        self.segment = SegmentScan.fresh(self.next_unvisited - 1).advance(self.events.items);
     }
 
     fn deinit(self: *DetachedWorkerEventBatch) void {
@@ -363,9 +399,64 @@ fn batchContainsTerminalClosure(
     return false;
 }
 
-fn batchSegmentIsInterrupted(events: []const WorkerEvent, cancelled_turn_id: ?u64) bool {
-    return segmentInterrupted(scanSegment(.fresh, events), cancelled_turn_id);
-}
+/// A drain's scan of one turn segment: its state, the batch index it read
+/// up to, whether it reached the segment's end, and the batch index it began
+/// at when it began fresh in this batch. A scan is a fold, so where the drain
+/// stands in the segment does not change it, and a give-back carries it to
+/// the next drain, which reads only the events after `end`
+/// (`tests/tla/worker_queue/WorkerQueue.tla` BoundedScan, SameDecisions).
+const SegmentScan = struct {
+    state: HeadSegmentScan,
+    end: usize,
+    complete: bool,
+    origin: ?usize,
+
+    fn fresh(origin: usize) SegmentScan {
+        return .{ .state = .fresh, .end = origin, .complete = false, .origin = origin };
+    }
+
+    fn carried(progress: HeadSegmentProgress, head: usize) SegmentScan {
+        return .{
+            .state = progress.scan,
+            .end = head + progress.scanned,
+            .complete = progress.complete,
+            .origin = if (progress.starts_at_head) head else null,
+        };
+    }
+
+    /// Reads `events` from `end` on, stopping where the next prompt begins.
+    fn advance(self: SegmentScan, events: []const WorkerEvent) SegmentScan {
+        var next = self;
+        while (!next.complete and next.end < events.len) {
+            const event = events[next.end];
+            if (next.origin != next.end and startsSegment(event)) {
+                next.complete = true;
+                break;
+            }
+            next.state = scanSegmentEvent(next.state, event);
+            next.end += 1;
+            if (next.state == .settled) next.complete = true;
+        }
+        return next;
+    }
+
+    /// What a give-back at batch index `head` hands the next drain: a time
+    /// budget carries the scan inside a segment; a blocked event carries it
+    /// only when the scan began at that event, which is the fresh scan the
+    /// next drain would make. Otherwise the next drain scans fresh.
+    fn progressFrom(self: SegmentScan, head: usize, budget_stop: bool, head_starts_segment: bool) ?HeadSegmentProgress {
+        const starts_at_head = self.origin == head;
+        if (budget_stop and head_starts_segment) return null;
+        if (!budget_stop and !starts_at_head) return null;
+        std.debug.assert(self.complete or self.end >= head);
+        return .{
+            .scan = self.state,
+            .scanned = self.end -| head,
+            .complete = self.complete,
+            .starts_at_head = starts_at_head,
+        };
+    }
+};
 
 /// Whether `event` begins a new prompt, and so a new segment.
 fn startsSegment(event: WorkerEvent) bool {
@@ -382,19 +473,12 @@ fn budgetSpent(deadline_ns: ?i128) bool {
     return io_mod.nanoTimestamp() >= deadline;
 }
 
-/// Continues `state` over `events`, which carry on the segment `state`
-/// describes, stopping where the next prompt begins.
-fn scanSegment(state: HeadSegmentScan, events: []const WorkerEvent) HeadSegmentScan {
-    var scan = state;
-    for (events, 0..) |event, index| {
-        if (index > 0 and startsSegment(event)) break;
-        scan = scanSegmentEvent(scan, event);
-        if (scan == .settled) break;
-    }
-    return scan;
-}
+/// Events a segment scan has read, in test builds, so a test can check that
+/// a drain reads each event of a long turn a fixed number of times.
+var segment_scan_steps_for_test: usize = 0;
 
 fn scanSegmentEvent(state: HeadSegmentScan, event: WorkerEvent) HeadSegmentScan {
+    if (builtin.is_test) segment_scan_steps_for_test += 1;
     if (state == .settled) return state;
     return switch (event) {
         .begin_presented_prompt => |id| .{ .turn = id },
@@ -767,17 +851,22 @@ pub fn Runtime(comptime App: type) type {
 
         /// `event`, with the MCP tool a starting call runs
         /// (`app_session_runtime.Runtime.liveMcpToolName`); any other event
-        /// as it is. The name lives in `arena`.
+        /// as it is. A start that already names its tool, as an `fx mcp
+        /// call` row does, keeps its names, and the session still records
+        /// them so a resume names the row before the servers connect. The
+        /// name lives in `arena`.
         fn withMcpToolName(app: *App, agent: *AppAgent, arena: std.mem.Allocator, event: types.ToolLifecycleEvent) !types.ToolLifecycleEvent {
             if (comptime !@hasField(App, "main_agent")) return event;
             const Session = app_session_runtime.Runtime(App);
             var named = event;
             switch (named) {
-                .provisional => |*started| if (started.mcp_tool == null) if (started.tool_name) |name| {
-                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, name, started.arguments_json);
+                .provisional => |*started| if (started.tool_name) |name| {
+                    const live = try Session.liveMcpToolName(app, agent, arena, name, started.arguments_json);
+                    started.mcp_tool = started.mcp_tool orelse live;
                 },
-                .authoritative_started => |*started| if (started.mcp_tool == null) {
-                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, started.tool_name, started.arguments_json);
+                .authoritative_started => |*started| {
+                    const live = try Session.liveMcpToolName(app, agent, arena, started.tool_name, started.arguments_json);
+                    started.mcp_tool = started.mcp_tool orelse live;
                 },
                 else => {},
             }
@@ -1133,11 +1222,13 @@ pub fn Runtime(comptime App: type) type {
         /// showed.
         fn finishCancelNotice(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasField(AppAgent, "cancel_notice") or
-                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return;
+                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSyncedFor")) return;
             const notice = agent.cancel_notice orelse return;
             // A failed or dropped save of the turn's end keeps nothing, so
-            // only its synced mark keeps the cancel then.
-            const kept = agent.worker.cancelMarkSynced() or notice.end == .saved;
+            // only the turn's own synced mark keeps the cancel then; a later
+            // turn's mark says nothing for it (`tests/tla/subagent/TurnStop.tla`
+            // ShownCancelKept).
+            const kept = agent.worker.cancelMarkSyncedFor(notice.turn_id) or notice.end == .saved;
             if (!kept) {
                 // Each turn's start clears the cancel's flag, so once a later
                 // turn began no mark comes for this one: the line keeps
@@ -1157,11 +1248,15 @@ pub fn Runtime(comptime App: type) type {
             }
             const Shell = @TypeOf(app.shell);
             switch (notice.shown_on) {
-                .tool_rows => if (comptime @hasDecl(Shell, "presentActiveToolCancellation")) {
-                    _ = try app.shell.presentActiveToolCancellation(app.alloc);
+                // The rows can end on their own before the cancel is kept,
+                // and then the turn's own line says it.
+                .tool_rows => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishToolCancelling")) {
+                    const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
+                    try app.shell.finishToolCancelling(app.alloc, &app.metrics, notice.turn_id, question);
                 },
                 .line => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishTurnCancelling")) {
-                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics);
+                    const question: transcript_runtime.CancelQuestion = if (notice.asks) .ask else .none;
+                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics, question);
                 },
                 .question => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "replaceTrailingTranscriptLine") and
                     @hasDecl(App, "appendReplaceableTranscriptLineClassified"))
@@ -1243,10 +1338,15 @@ pub fn Runtime(comptime App: type) type {
         /// its wait changes, and on its beat, so the row shows once the wait
         /// lasts, its seconds count, and its bullet blinks, with no frame in
         /// between (`requestWaitRowDue`). Reads the same waits as the row
-        /// (`agents.waitsOf`).
+        /// (`agents.waitsOf`): the agent's own, else, while no turn runs,
+        /// fx's own background wait, such as MCP servers connecting
+        /// (`app_render_runtime.Runtime.backgroundWait`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
+            const waits = agents.waitsOf(agent);
+            if (wait_mod.oldest(&waits) != null or agent.stream.active) return app.shell.render_requests.requestWaitRowDue(&waits, now_ms);
+            const background: [1]?wait_mod.Wait = .{if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "connectingWait")) app.mcp.connectingWait() else null};
+            return app.shell.render_requests.requestWaitRowDue(&background, now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
@@ -1315,10 +1415,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.failPendingHistoryPublication(error.HistoryPublicationDeliveryFailed);
             };
             const taken = agent.worker.takeEventBatch();
-            var batch = DetachedWorkerEventBatch.init(
-                std.heap.c_allocator,
-                taken.events,
-            );
+            var batch = DetachedWorkerEventBatch.fromTake(std.heap.c_allocator, taken);
             app.shell.render_requests.beginFrameAdmissionBlock();
             defer app.shell.render_requests.endFrameAdmissionBlock();
 
@@ -1343,30 +1440,20 @@ pub fn Runtime(comptime App: type) type {
                 if (taken.cancelled_turn_id == null) io_mod.nanoTimestamp() + budget else null
             else
                 null;
-            var segment_scan: HeadSegmentScan = taken.head_segment orelse .fresh;
-            var interrupted_segment = segmentInterrupted(
-                scanSegment(segment_scan, batch.events.items),
-                taken.cancelled_turn_id,
-            );
+            var interrupted_segment = segmentInterrupted(batch.segment.state, taken.cancelled_turn_id);
             var first_event = true;
 
             events: while (batch.claim()) |event| {
                 if (!first_event) {
-                    const starts_segment = startsSegment(event);
                     if (budgetSpent(deadline_ns)) {
-                        try retainClaimedEventAndSuffixForBudget(
-                            agent,
-                            &batch,
-                            if (starts_segment) null else segment_scan,
-                        );
+                        try retainClaimedEventAndSuffixForBudget(agent, &batch);
                         break :events;
                     }
-                    if (starts_segment) {
-                        interrupted_segment = batchSegmentIsInterrupted(batch.claimedAndRemaining(), taken.cancelled_turn_id);
-                        segment_scan = .fresh;
+                    if (startsSegment(event)) {
+                        batch.startSegmentAtClaimed();
+                        interrupted_segment = segmentInterrupted(batch.segment.state, taken.cancelled_turn_id);
                     }
                 }
-                segment_scan = scanSegmentEvent(segment_scan, event);
                 first_event = false;
                 var drain_owns_current = true;
                 defer if (drain_owns_current) {
@@ -1842,20 +1929,8 @@ pub fn Runtime(comptime App: type) type {
         /// prompt in the trace. True when one closed.
         pub fn giveBackBorrowedComposer(app: *App, reason: []const u8) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
-            var closed = app.input_runtime.cancelEffortMenu(app.alloc, reason);
-            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
-                if (app.input_runtime.usage_menu.active) closed = true;
-                app_commands.Handlers(App).closeUsageMenu(app, reason);
-            }
-            // Help clears its own query and gives back the draft it set aside.
-            if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
             const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
-            if (app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) closed = true;
-            // The agent list gives its draft back as it closes.
-            if (comptime @hasDecl(App, "openAgentsMenu")) {
-                if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
-            }
-            return closed;
+            return app_commands.Handlers(App).closeComposerMenus(app, agent, reason, .{});
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
@@ -1897,31 +1972,30 @@ pub fn Runtime(comptime App: type) type {
             batch: *DetachedWorkerEventBatch,
             reason: []const u8,
         ) !void {
-            const retained = batch.claimedAndRemaining();
-            try agent.worker.prependOwnedEvents(batch.alloc, retained);
-            batch.markClaimedAndRemainingTransferred();
+            const count = batch.claimedAndRemaining().len;
+            try batch.giveBack(&agent.worker, false);
             debug_trace.logf(
                 "worker",
                 "retained detached worker events reason={s} count={d}",
-                .{ reason, retained.len },
+                .{ reason, count },
             );
         }
 
-        /// Puts the claimed event and the rest back for the next drain, with
-        /// the scan of the segment they continue (null when the claimed event
-        /// starts one).
+        /// Gives the claimed event and the rest back for the next drain, with
+        /// the scan of the segment they continue.
         fn retainClaimedEventAndSuffixForBudget(
             agent: *AppAgent,
             batch: *DetachedWorkerEventBatch,
-            head_segment: ?HeadSegmentScan,
         ) !void {
-            const retained = batch.claimedAndRemaining();
-            try agent.worker.prependOwnedEventsForBudget(batch.alloc, retained, head_segment);
-            batch.markClaimedAndRemainingTransferred();
+            const count = batch.claimedAndRemaining().len;
+            // Here the drain has not taken the claimed event yet, so on error
+            // it goes back to the batch, which frees or keeps it.
+            errdefer batch.next_unvisited -= 1;
+            try batch.giveBack(&agent.worker, true);
             debug_trace.logf(
                 "worker",
                 "retained detached worker events reason=drain_time_budget count={d}",
-                .{retained.len},
+                .{count},
             );
         }
 
@@ -1946,6 +2020,9 @@ pub fn Runtime(comptime App: type) type {
                 if (lifecycle == .turn_finished) app_agents_runtime.Runtime(App).noteChildTurnFinished(app, agent, lifecycle.turn_finished);
             }
             if (lifecycle == .turn_finished) personal_shortcut_runtime.Runtime(App).reloadAfterTurn(app);
+            if (comptime @hasField(App, "skills") and @hasDecl(@FieldType(App, "skills"), "forgetDraftRefresh")) {
+                if (lifecycle == .turn_finished) app.skills.forgetDraftRefresh();
+            }
             if (transition.applied_activity_kind) |kind| {
                 applyToolActivity(&agent.stream, kind);
             }
@@ -2134,8 +2211,8 @@ const FakeWorker = struct {
     compaction_reads: usize = 0,
 
     worker_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    events: std.ArrayList(WorkerEvent) = .empty,
-    head_segment: ?HeadSegmentScan = null,
+    events: worker_runtime.WorkerEventQueue = .{},
+    head_segment: ?HeadSegmentProgress = null,
     drain_continuation_due: bool = false,
     queued_count: usize = 0,
     processing: bool = false,
@@ -2171,7 +2248,7 @@ const FakeWorker = struct {
     }
 
     fn deinit(self: *FakeWorker) void {
-        for (self.events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        for (self.events.pending()) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
         self.events.deinit(std.heap.c_allocator);
     }
 
@@ -2185,23 +2262,16 @@ const FakeWorker = struct {
         try self.events.append(alloc, event);
     }
 
-    fn prependOwnedEvents(
+    fn giveBackEvents(
         self: *FakeWorker,
         alloc: std.mem.Allocator,
-        events: []const WorkerEvent,
+        events: std.ArrayList(WorkerEvent),
+        first: usize,
+        give_back: worker_runtime.GiveBack,
     ) !void {
-        try self.events.insertSlice(alloc, 0, events);
-    }
-
-    fn prependOwnedEventsForBudget(
-        self: *FakeWorker,
-        alloc: std.mem.Allocator,
-        events: []const WorkerEvent,
-        head_segment: ?HeadSegmentScan,
-    ) !void {
-        try self.events.insertSlice(alloc, 0, events);
-        self.head_segment = head_segment;
-        self.drain_continuation_due = true;
+        try self.events.giveBack(alloc, events, first);
+        self.head_segment = give_back.head_segment;
+        if (give_back.budget_stop) self.drain_continuation_due = true;
     }
 
     fn takeDrainContinuationDue(self: *FakeWorker) bool {
@@ -2210,23 +2280,27 @@ const FakeWorker = struct {
     }
 
     fn takeEvents(self: *FakeWorker) std.ArrayList(WorkerEvent) {
-        const events = self.events;
-        self.events = .empty;
-        if (self.reset_cancel_after_take_events) {
-            self.reset_cancel_after_take_events = false;
-            self.worker_cancel_requested.store(false, .seq_cst);
-        }
-        return events;
+        self.noteTaken();
+        return self.events.takeAll();
     }
 
     fn takeEventBatch(self: *FakeWorker) worker_runtime.WorkerEventBatch {
         const cancel_requested = self.worker_cancel_requested.load(.seq_cst);
         defer self.head_segment = null;
+        self.noteTaken();
+        const taken = self.events.take();
         return .{
-            .events = self.takeEvents(),
+            .events = taken.events,
+            .start = taken.start,
             .cancelled_turn_id = if (cancel_requested and self.active_turn_id != 0) self.active_turn_id else null,
             .head_segment = self.head_segment,
         };
+    }
+
+    fn noteTaken(self: *FakeWorker) void {
+        if (!self.reset_cancel_after_take_events) return;
+        self.reset_cancel_after_take_events = false;
+        self.worker_cancel_requested.store(false, .seq_cst);
     }
 
     fn snapshotState(self: *FakeWorker, alloc: std.mem.Allocator) !FakeSnapshot {
@@ -2234,7 +2308,7 @@ const FakeWorker = struct {
             .processing = self.processing,
             .active_turn_id = self.active_turn_id,
             .queued_count = self.queued_count,
-            .pending_event_count = self.events.items.len,
+            .pending_event_count = self.events.pending().len,
             .cancel_requested = self.worker_cancel_requested.load(.seq_cst),
             .cancel_continues_turn = self.cancel_continues_turn,
             .pending_permission_request = if (self.pending_permission_request) |request|
@@ -3314,7 +3388,7 @@ test "core.app_worker_runtime fatal admission rejects tick before work" {
     );
 
     try std.testing.expect(app.should_exit);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
 }
 
 test "core.app_worker_runtime fatal linearization blocks the next frame admission" {
@@ -3397,8 +3471,8 @@ test "core.app_worker_runtime pushes worker events" {
 
     try Runtime(FakeApp).pushText(&app, (&app).agent(), "hello");
 
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
-    try std.testing.expectEqualStrings("hello", app.agent().worker.events.items[0].assistant_presentation.text);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    try std.testing.expectEqualStrings("hello", app.agent().worker.events.pending()[0].assistant_presentation.text);
 }
 
 test "core.app_worker_runtime assistant chunk trace is metadata only" {
@@ -4374,7 +4448,7 @@ test "core.app_worker_runtime queued command completion preserves three thousand
 
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expect(app.shell.command_output_display.touched);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
     var block = &app.shell.lifecycle.notebook.command_output_blocks.items[0];
     try std.testing.expectEqual(@as(usize, 3_000), block.total_lines);
     try std.testing.expectEqual(@as(usize, 2_995), block.total_lines - 5);
@@ -4682,7 +4756,7 @@ test "core.app_worker_runtime cancellation defers split tool lifecycle until ter
     const lifecycle_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "late-call" };
     try queueToolStart(&app, lifecycle_id.turn_id, lifecycle_id.call_id, "read_file");
     try tickNoop(&app);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
     try std.testing.expectEqual(@as(usize, 0), app.shell.toolActivityRecordCount());
 
     try queueLifecycle(&app, .{ .progress = .{
@@ -4690,12 +4764,12 @@ test "core.app_worker_runtime cancellation defers split tool lifecycle until ter
         .text = "late progress",
     } });
     try tickNoop(&app);
-    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.pending().len);
     try std.testing.expectEqual(@as(usize, 0), app.shell.toolActivityRecordCount());
 
     try queueToolTerminal(&app, lifecycle_id.turn_id, lifecycle_id.call_id, .cancelled, "Cancelled read");
     try tickNoop(&app);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
     const entry_id = app.shell.toolActivityRecord(lifecycle_id).?.entry_id;
     const label = app.shell.toolStatusEntryLabel(entry_id) orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.find(u8, label, "Cancelled read") != null);
@@ -4719,7 +4793,7 @@ test "core.app_worker_runtime cancellation drops tool starts after interrupted t
 
     try queueToolStart(&app, 1, "late-call", "read_file");
     try tickNoop(&app);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
     try std.testing.expectEqual(@as(usize, 0), app.shell.toolActivityRecordCount());
 }
 
@@ -4842,7 +4916,7 @@ test "core.app_worker_runtime publishes rendered block before opening tool entri
 
     try std.testing.expectEqual(@as(usize, 2), bridge.drain_count);
     try std.testing.expect(!bridge.pacer.hasPending());
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
     try std.testing.expectEqual(@as(usize, 3), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expect(app.shell.lifecycle.notebook.entries.items[0] == .assistant_turn);
     try std.testing.expect(app.shell.lifecycle.notebook.entries.items[1] == .raw_bytes);
@@ -4933,7 +5007,7 @@ test "core.app_worker_runtime lifecycle boundary survives an incomplete assistan
     try std.testing.expect(app.shell.lifecycle.notebook.entries.items[1] == .raw_bytes);
     try std.testing.expectEqual(@as(usize, 1), app.shell.toolActivityRecordCount());
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecyclePinCount());
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
 }
 
 test "app worker drains prior paced batch without splitting assistant turn" {
@@ -5117,15 +5191,15 @@ test "core.app_worker_runtime blocked prompt drain retains the prompt before res
     try std.testing.expectEqual(@as(usize, 0), capture.user_prompt_count);
     try std.testing.expectEqual(@as(u64, 10), app.agent().stream.token_progress.input_tokens);
     try std.testing.expectEqual(@as(u64, 20), app.agent().stream.token_progress.output_tokens);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
-    try std.testing.expect(app.agent().worker.events.items[0] == .begin_prompt);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    try std.testing.expect(app.agent().worker.events.pending()[0] == .begin_prompt);
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
     try std.testing.expectEqual(@as(usize, 2), capture.drain_count);
     try std.testing.expectEqual(@as(usize, 1), capture.user_prompt_count);
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqual(types.TurnTokenProgress{}, app.agent().stream.token_progress);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
 }
 
 test "core.app_worker_runtime lifecycle updates and turn finalization do not drain paced text" {
@@ -5207,11 +5281,11 @@ test "core.app_worker_runtime blocked assistant drain retains current event and 
     try std.testing.expectEqual(@as(usize, 0), capture.notice_count);
     try std.testing.expectEqual(@as(usize, 0), capture.context_notice_count);
     try std.testing.expectEqual(@as(usize, 0), app.shell.toolActivityRecordCount());
-    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.events.items.len);
-    try std.testing.expect(app.agent().worker.events.items[0] == .tool_lifecycle);
-    try std.testing.expect(app.agent().worker.events.items[1] == .semantic_notice);
-    try std.testing.expect(app.agent().worker.events.items[2] == .semantic_notice);
-    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.agent().worker.events.items[2].semantic_notice.visibility);
+    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.events.pending().len);
+    try std.testing.expect(app.agent().worker.events.pending()[0] == .tool_lifecycle);
+    try std.testing.expect(app.agent().worker.events.pending()[1] == .semantic_notice);
+    try std.testing.expect(app.agent().worker.events.pending()[2] == .semantic_notice);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.agent().worker.events.pending()[2].semantic_notice.visibility);
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
 
@@ -5219,7 +5293,7 @@ test "core.app_worker_runtime blocked assistant drain retains current event and 
     try std.testing.expectEqual(@as(usize, 1), capture.context_notice_count);
     try std.testing.expectEqual(@as(usize, 1), app.shell.toolActivityRecordCount());
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecyclePinCount());
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
 }
 
 test "core.app_worker_runtime retains a thematic rule until paced text drains" {
@@ -5252,13 +5326,13 @@ test "core.app_worker_runtime retains a thematic rule until paced text drains" {
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
     try std.testing.expectEqual(@as(usize, 0), capture.rule_count);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
-    try std.testing.expect(app.agent().worker.events.items[0] == .assistant_presentation);
-    try std.testing.expect(app.agent().worker.events.items[0].assistant_presentation == .thematic_rule);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    try std.testing.expect(app.agent().worker.events.pending()[0] == .assistant_presentation);
+    try std.testing.expect(app.agent().worker.events.pending()[0].assistant_presentation == .thematic_rule);
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
     try std.testing.expectEqual(@as(usize, 1), capture.rule_count);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
 }
 
 test "core.app_worker_runtime model picker event drains before one callback and modal request" {
@@ -5367,7 +5441,7 @@ test "core.app_worker_runtime semantic notice handler failure returns through dr
         Runtime(FakeApp).tick(&app, (&app).agent(), handlers),
     );
     try std.testing.expectEqual(@as(usize, 0), capture.suffix_count);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
 }
 
 test "core.app_worker_runtime text turn finishes after its rendered block" {
@@ -5592,7 +5666,7 @@ test "core.app_worker_runtime cancellation leaves an earlier completed segment d
     handlers.ctx = &app;
     handlers.append_text = Capture.text;
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "earlier completed answer") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "cancelled later answer") == null);
 }
@@ -5768,9 +5842,9 @@ test "core.app_worker_runtime blocked error drain retains the error and suffix i
     try std.testing.expectEqual(@as(usize, 0), capture.error_count);
     try std.testing.expectEqual(@as(usize, 0), capture.feedback_count);
     try std.testing.expect(app.agent().stream.active);
-    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.items.len);
-    try std.testing.expect(app.agent().worker.events.items[0] == .error_text);
-    try std.testing.expect(app.agent().worker.events.items[1] == .append_user_feedback);
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.pending().len);
+    try std.testing.expect(app.agent().worker.events.pending()[0] == .error_text);
+    try std.testing.expect(app.agent().worker.events.pending()[1] == .append_user_feedback);
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
 
@@ -5778,7 +5852,7 @@ test "core.app_worker_runtime blocked error drain retains the error and suffix i
     try std.testing.expectEqual(@as(usize, 1), capture.error_count);
     try std.testing.expectEqual(@as(usize, 1), capture.feedback_count);
     try std.testing.expect(!app.agent().stream.active);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
 }
 
 test "core.app_worker_runtime tick drains events and updates thinking state" {
@@ -6371,10 +6445,10 @@ test "unaccepted worker finish records save failure, keeps deferred presentation
     try std.testing.expect(app.pacer.deferred_presentation != null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.committed_finishes);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.dropped_finishes);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
 }
 
-test "a segment scan resumed at any split point decides like one full scan" {
+test "a segment scan carried by any give-back decides like one full scan" {
     const finished = struct {
         fn event(turn_id: u64, outcome: types.TurnPresentationOutcome) WorkerEvent {
             return .{ .tool_lifecycle = .{ .turn_finished = .{ .turn_id = turn_id, .outcome = outcome } } };
@@ -6402,19 +6476,27 @@ test "a segment scan resumed at any split point decides like one full scan" {
         while (true) {
             for (0..len) |i| events[i] = alphabet[digits[i]];
             const sequence = events[0..len];
-            const whole = scanSegment(.fresh, sequence);
-            for (0..len + 1) |split| {
-                // A drain puts events back only inside a segment, never before
-                // the event that starts the next one.
-                const resumed = scanSegment(scanSegment(.fresh, sequence[0..split]), sequence[split..]);
-                const segment_end = for (sequence, 0..) |event, i| {
-                    if (i > 0 and (event == .begin_prompt or event == .begin_presented_prompt or event == .begin_resumed_prompt)) break i;
-                } else len;
-                if (split > 0 and split >= segment_end) continue;
-                for ([_]?u64{ null, 5, 6 }) |cancelled| {
-                    try std.testing.expectEqual(segmentInterrupted(whole, cancelled), segmentInterrupted(resumed, cancelled));
-                    checked += 1;
-                }
+            const whole = SegmentScan.fresh(0).advance(sequence);
+            const segment_end = for (sequence, 0..) |event, i| {
+                if (i > 0 and startsSegment(event)) break i;
+            } else len;
+            // A drain took the first `taken` events, scanned them, and gave
+            // back from `head` on; the worker pushed the rest after the take.
+            for (1..len + 1) |taken| {
+                for (0..taken) |head| for ([_]bool{ true, false }) |budget_stop| {
+                    // A time budget stops after the first event, inside a
+                    // segment; a blocked event's scan began at that event.
+                    if (budget_stop and (head == 0 or head >= segment_end)) continue;
+                    const scanned = if (budget_stop) SegmentScan.fresh(0) else SegmentScan.fresh(head);
+                    const progress = scanned.advance(sequence[0..taken]).progressFrom(head, budget_stop, startsSegment(sequence[head])) orelse continue;
+                    const resumed = SegmentScan.carried(progress, 0).advance(sequence[head..]);
+                    const expected = if (budget_stop) whole else SegmentScan.fresh(0).advance(sequence[head..]);
+                    try std.testing.expectEqual(expected.complete, resumed.complete);
+                    for ([_]?u64{ null, 5, 6 }) |cancelled| {
+                        try std.testing.expectEqual(segmentInterrupted(expected.state, cancelled), segmentInterrupted(resumed.state, cancelled));
+                        checked += 1;
+                    }
+                };
             }
             var carry: usize = 0;
             while (carry < len) : (carry += 1) {
@@ -6504,7 +6586,7 @@ fn expectBudgetMatchesUnbounded(
         try queueBudgetEvents(&app, events);
         if (bounded) {
             var ticks: usize = 0;
-            while (app.main_agent.worker.events.items.len > 0) : (ticks += 1) {
+            while (app.main_agent.worker.events.pending().len > 0) : (ticks += 1) {
                 try std.testing.expect(ticks < events.len * 2 + 2);
                 try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
             }
@@ -6527,19 +6609,36 @@ test "a time-bounded drain applies one event per tick at budget 0 in order" {
 
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
-    try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.pending().len);
     try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
 
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
-    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.events.pending().len);
     try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
     const shown = try capture.joined();
     defer std.testing.allocator.free(shown);
     try std.testing.expectEqualStrings("a,b,c", shown);
+}
+
+test "a time-bounded drain scans each event of a long turn a fixed number of times" {
+    const turn_events = 2_000;
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&app, &.{.{ .phase = 5 }});
+    for (1..turn_events) |_| try queueBudgetEvents(&app, &.{.{ .text = "a" }});
+
+    segment_scan_steps_for_test = 0;
+    while (app.main_agent.worker.events.pending().len > 0) {
+        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    }
+    try std.testing.expectEqual(@as(usize, turn_events - 1), capture.texts.items.len);
+    try std.testing.expect(segment_scan_steps_for_test < 3 * turn_events);
 }
 
 test "a time-bounded drain with a large budget applies the whole batch" {
@@ -6585,7 +6684,7 @@ test "a time-bounded split resumes the earlier turn's scan after a cancel betwee
     // and turn 6's text is dropped as if it had arrived after the cancel.
     app.main_agent.worker.active_turn_id = 6;
     app.main_agent.worker.worker_cancel_requested.store(true, .seq_cst);
-    while (app.main_agent.worker.events.items.len > 0) {
+    while (app.main_agent.worker.events.pending().len > 0) {
         try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     }
     const shown = try capture.joined();
@@ -6616,12 +6715,12 @@ test "a time-bounded split right before a prompt starts that segment's scan fres
     });
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
-    try std.testing.expect(app.main_agent.worker.events.items[0] == .begin_prompt);
-    try std.testing.expectEqual(@as(?HeadSegmentScan, null), app.main_agent.worker.head_segment);
+    try std.testing.expect(app.main_agent.worker.events.pending()[0] == .begin_prompt);
+    try std.testing.expectEqual(@as(?HeadSegmentProgress, null), app.main_agent.worker.head_segment);
     // A cancel now applies to the new prompt's segment, which names no turn.
     app.main_agent.worker.active_turn_id = 6;
     app.main_agent.worker.worker_cancel_requested.store(true, .seq_cst);
-    while (app.main_agent.worker.events.items.len > 0) {
+    while (app.main_agent.worker.events.pending().len > 0) {
         try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     }
     const shown = try capture.joined();
@@ -6642,9 +6741,44 @@ test "a time-bounded drain applies a cancelled take whole" {
     defer capture.deinit();
     try queueBudgetEvents(&app, &.{ .{ .phase = 5 }, .{ .text = "a" }, .{ .text = "b" } });
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
-    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.events.pending().len);
     try std.testing.expectEqual(@as(usize, 0), capture.texts.items.len);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
+}
+
+test "a cancelled turn split by the time budget still ends on the screen when its end comes after the take" {
+    // The turn's end is pushed after the first take, so each later drain
+    // finds that its segment ended interrupted only by reading on from the
+    // scan it carried, over many give-backs.
+    for ([_]bool{ false, true }) |bounded| {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        var capture = BudgetCapture{};
+        defer capture.deinit();
+        try queueBudgetEvents(&app, &.{ .{ .phase = 5 }, .{ .text = "a" } });
+        for (0..40) |_| try queueBudgetEvents(&app, &.{.{ .text = "dropped" }});
+        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try queueBudgetEvents(&app, &.{
+            .{ .text = "late" },
+            .{ .finished = .{ .turn_id = 5, .outcome = .interrupted } },
+            .{ .text = "after the end" },
+        });
+
+        var ticks: usize = 0;
+        while (app.main_agent.worker.events.pending().len > 0) : (ticks += 1) {
+            if (bounded) {
+                try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+            } else {
+                try Runtime(FakeApp).tick(&app, (&app).agent(), capture.handlers(&app));
+            }
+        }
+        if (bounded) try std.testing.expect(ticks > 40);
+        const shown = try capture.joined();
+        defer std.testing.allocator.free(shown);
+        try std.testing.expectEqualStrings("a", shown);
+        try std.testing.expectEqual(@as(u64, 5), app.shell.finalizedToolTurnWatermark());
+    }
 }
 
 const GateApp = struct {
@@ -6691,7 +6825,7 @@ const NoticeApp = struct {
             fn request(_: *@This(), _: anytype) void {}
         } = .{},
 
-        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype) !void {
+        pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
             self.cancelled_lines += 1;
         }
     } = .{},
@@ -6734,6 +6868,32 @@ test "a cancel whose mark is not synced says Cancelled once the loop saved its t
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
 }
 
+test "a later turn's synced mark never says Cancelled for an earlier cancel whose end failed to save (D108)" {
+    var app: NoticeApp = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    // `tests/tla/subagent/TurnStop.tla` ShownCancelKept: turn 41's end failed
+    // to save, and its mark never synced.
+    try app.endCancelledTurn(41);
+    // Turn 42 begins, and its own cancel's mark syncs, as a parent's stop
+    // of the next work does, before the loop looks at turn 41's notice.
+    try std.testing.expect(agent.worker.beginDirectProcessing(42));
+    agent.worker.noteDurableCancel();
+    noteMarkSyncedForTest(agent, 42);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);
+    agent.worker.finishProcessing();
+}
+
+/// The session's report that the cancel mark of turn `turn_id` is synced
+/// (`Session.watchCancelSynced`).
+fn noteMarkSyncedForTest(agent: anytype, turn_id: u64) void {
+    agent.worker.cancel_mark_synced.store(turn_id, .seq_cst);
+}
+
 test "a cancel whose turn's end failed to save never says Cancelled without its synced mark (D108)" {
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -6757,10 +6917,213 @@ test "a cancel whose turn's end failed to save never says Cancelled without its 
 
     // A cancel of turn 42 whose mark is synced says it at once.
     agent.cancel_notice = .{ .turn_id = 42, .shown_on = .line };
-    agent.worker.cancel_mark_synced.store(true, .seq_cst);
+    noteMarkSyncedForTest(agent, 42);
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
     agent.worker.finishProcessing();
+}
+
+/// An app whose screen is a real transcript, to show what a cancel whose
+/// running rows said "Cancelling…" ends with once it is kept
+/// (`finishCancelNotice`).
+const RowsNoticeApp = struct {
+    alloc: std.mem.Allocator,
+    metrics: types.Metrics = .{},
+    main_agent: struct {
+        worker: worker_runtime.WorkerRuntime = .{},
+        cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+    } = .{},
+    shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } },
+
+    const turn_id: u64 = 41;
+    const call: types.ToolLifecycleId = .{ .turn_id = turn_id, .call_id = "head" };
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    fn deinit(self: *RowsNoticeApp) void {
+        self.shell.deinit(self.alloc);
+        self.main_agent.worker.deinit(std.heap.c_allocator);
+    }
+
+    /// The person presses Esc while the turn's call runs, in a saved
+    /// session: its row says "Cancelling…" until the cancel is kept.
+    fn startAndCancel(self: *RowsNoticeApp) !void {
+        try self.apply(.{ .authoritative_started = .{
+            .id = call,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+        } });
+        try std.testing.expect(try self.shell.presentActiveToolCancelling(self.alloc));
+        self.main_agent.cancel_notice = .{ .turn_id = turn_id, .shown_on = .tool_rows };
+    }
+
+    fn apply(self: *RowsNoticeApp, event: types.ToolLifecycleEvent) !void {
+        _ = try self.shell.applyToolLifecycle(self.alloc, event);
+    }
+
+    fn endCall(self: *RowsNoticeApp, kind: types.ToolOutcomeKind, summary: []const u8) !void {
+        try self.apply(.{ .terminal = .{ .id = call, .outcome = .{ .kind = kind, .summary = summary } } });
+    }
+
+    /// The turn's interrupted end reaches the screen, and the drain that
+    /// carried it commits its batch.
+    fn endTurn(self: *RowsNoticeApp) !void {
+        try self.apply(.{ .turn_finished = .{ .turn_id = turn_id, .outcome = .interrupted } });
+        try self.shell.finishLifecycleBatch(self.alloc);
+    }
+
+    /// The turn's end is saved, so the cancel is kept, and the loop settles
+    /// its notice.
+    fn keepCancel(self: *RowsNoticeApp) !void {
+        Runtime(RowsNoticeApp).noteTurnEnd(self.agent(), turn_id, true);
+        try Runtime(RowsNoticeApp).finishCancelNotice(self, self.agent());
+        try std.testing.expect(self.main_agent.cancel_notice == null);
+    }
+
+    /// How many times the screen says the turn was cancelled: a cancelled
+    /// row and the turn's own line each end with the same question.
+    fn cancelNoticeCount(self: *RowsNoticeApp) !usize {
+        var rendered = try self.shell.prepareTranscriptSource(self.alloc, null);
+        defer rendered.deinit(self.alloc);
+        return std.mem.count(u8, rendered.bytes, "What can fx do differently?");
+    }
+};
+
+test "a cancel kept after its running row ended on its own says Cancelled at the turn's end" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try app.endTurn();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel kept after its row ended on its own and its turn ended says Cancelled" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.endTurn();
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel whose row ended cancelled before it was kept says Cancelled once" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.cancelled, "Cancelled head");
+    try app.endTurn();
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel kept while its row runs says Cancelled on the row once" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.keepCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.endTurn();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel with nothing to ask says Cancelled without the question, before or after its turn ends" {
+    for ([_]bool{ true, false }) |kept_first| {
+        var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        try app.startAndCancel();
+        app.main_agent.cancel_notice.?.asks = false;
+        try app.endCall(.completed, "Ran head");
+        if (kept_first) {
+            try app.keepCancel();
+            try app.endTurn();
+        } else {
+            try app.endTurn();
+            try app.keepCancel();
+        }
+        var rendered = try app.shell.prepareTranscriptSource(app.alloc, null);
+        defer rendered.deinit(app.alloc);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered.bytes, "Cancelled"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered.bytes, "What can fx do differently?"));
+    }
+}
+
+test "a cancel kept before its turn ends shows no line until the turn's end" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
+    try app.endTurn();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after the line it wrote writes no second line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.endTurn();
+    try app.keepCancel();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after the line the turn's end wrote writes no second line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.keepCancel();
+    try app.endTurn();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a second settle after its row said Cancelled writes no line" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    // The settle says Cancelled on the row that still runs.
+    try app.keepCancel();
+    try app.endTurn();
+    app.main_agent.cancel_notice = .{ .turn_id = RowsNoticeApp.turn_id, .shown_on = .tool_rows };
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a cancel kept after the turn's end closed its running row says Cancelled once" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endTurn();
+    try app.keepCancel();
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+}
+
+test "a settle that names no turn writes no line above the turn's later rows" {
+    var app: RowsNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    try app.startAndCancel();
+    try app.endCall(.completed, "Ran head");
+    try app.shell.finishToolCancelling(app.alloc, &app.metrics, 0, .ask);
+    try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
 }
 
 test "clearing or replacing a deferred presentation in the pacer does not drop or touch the worker commit gate" {
@@ -6805,7 +7168,7 @@ test "a finished turn the loop does not save after an earlier save failure is ac
     try app.pushFinish("two");
     try std.testing.expectEqual(@as(u32, 2), agent.worker.unacknowledged_finishes);
     const taken = agent.worker.takeEventBatch();
-    var batch = DetachedWorkerEventBatch.init(std.heap.c_allocator, taken.events);
+    var batch = DetachedWorkerEventBatch.fromTake(std.heap.c_allocator, taken);
     defer batch.deinit();
     // The drain failed after a save failure, so it may not save what is left.
     Runtime(GateApp).preserveFinishedAfterDrainFailure(&app, agent, &batch, false);
@@ -6826,7 +7189,7 @@ test "a cancelled turn's finish the loop drops unsaved keeps its cancel unsaid (
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
     try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn, .turn_id = 41 } });
     const taken = agent.worker.takeEventBatch();
-    var batch = DetachedWorkerEventBatch.init(std.heap.c_allocator, taken.events);
+    var batch = DetachedWorkerEventBatch.fromTake(std.heap.c_allocator, taken);
     defer batch.deinit();
     Runtime(GateApp).preserveFinishedAfterDrainFailure(&app, agent, &batch, false);
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);

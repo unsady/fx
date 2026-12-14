@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { processAlive } from "./process-alive";
 import {
   execFileSync,
+  spawnSync,
   type ChildProcess,
 } from "node:child_process";
 import {
@@ -21,6 +22,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
@@ -39,6 +41,7 @@ import {
   TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -519,9 +522,11 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
     output = execFileSync(
       "ps",
       ["-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
-      { encoding: "utf8" },
+      { encoding: "utf8", timeout: 10_000 },
     );
   } catch (error: any) {
+    // ps exits 1 when no process uses the terminal; any other failure throws.
+    rethrowUnlessNothingFound(error, `ps -t ${tty}`);
     output = error?.stdout?.toString?.() ?? "";
   }
   return output.split("\n").flatMap((line) => {
@@ -3262,6 +3267,48 @@ describe("effect-aware command permissions", () => {
     180_000,
   );
 
+  test.skipIf(!tmuxAvailable() || !existsSync("/dev/shm"))(
+    "TUI trace leaves a partial trace whose mtime is out of range, and keeps running",
+    async () => {
+      // tmpfs keeps a 64-bit mtime as it is; most disk file systems clamp it.
+      const root = createIsolatedRoot("/dev/shm");
+      const names = ["fx-trace-far-future.jsonl.partial", "fx-trace-far-past.jsonl.partial"];
+      for (const [index, name] of names.entries()) {
+        const path = join(root.root, name);
+        writeFileSync(path, "{");
+        const set = spawnSync("touch", ["-d", `@${index === 0 ? "" : "-"}10000000000000000`, path]);
+        const kept = execFileSync("stat", ["-c", "%Y", path], { encoding: "utf8" }).trim();
+        if (set.status !== 0 || kept.replace("-", "") !== "10000000000000000") {
+          console.log(`[skip] this file system keeps no mtime of 10^16 s: ${kept}`);
+          return;
+        }
+      }
+      const stderrPath = join(root.root, "trace-mtime-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([]);
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { TMPDIR: root.root, FX_TRACE: "0", FX_TRACE_LOG: undefined, FX_TRACE_STDERR: "0" }),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(/Trace saved at|Trace copied to clipboard|Clipboard copy failed/, TIMEOUT);
+
+      // The trace is written, fx still answers, and both files are left.
+      expect(traceReportNames(root.root).length).toBe(1);
+      for (const name of names) expect(existsSync(join(root.root, name))).toBe(true);
+      await activeSession.waitForStableComposer(TIMEOUT);
+      expect(activeSession.paneStatus().dead).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).not.toMatch(/panic|integer does not fit/);
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "TUI creates a private JSONL trace without a feedback CTA",
     async () => {
@@ -3732,7 +3779,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForComposer(TIMEOUT);
       const fxPid = activeSession.processPid();
       expect(
-        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8" }),
+        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8", timeout: 10_000 }),
       ).toContain(FX_BIN);
       process.kill(fxPid, "SIGSEGV");
       expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -6357,14 +6404,30 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     } catch {}
   }
 
+  // Whether `pid` still runs. A process that ended but that no parent reaped
+  // yet, a zombie, counts as ended.
+  function processRuns(pid: number): boolean {
+    try {
+      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+      return stat.length > 0 && !stat.startsWith("Z");
+    } catch (error) {
+      // Only ps's exit 1, no such process, means it ended; a ps that did not
+      // answer or failed in another way throws.
+      rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
+      return false;
+    }
+  }
+
   // The safe git commands `parent` started that still run, by process ID.
   function safeGitChildren(parent: number, pattern = "no-optional-locks"): number[] {
     try {
-      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8" })
+      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8", timeout: 10_000 })
         .split("\n")
         .filter(Boolean)
         .map(Number);
-    } catch {
+    } catch (error) {
+      // pgrep exits 1 for no match; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parent} -f ${pattern}`);
       return [];
     }
   }
@@ -6442,6 +6505,119 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(safeGitChildren(session.processPid())).toEqual([]);
         expect(existsSync(root.commandMarkers.git!)).toBe(false);
         await expectFxStillAnswers(session, stderrPath);
+      } finally {
+        releaseFifoReaders(index);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  // Waits until the `git status` that the FIFO index holds runs, so the trace waits on git from then until its limit.
+  async function waitForHeldGitStatus(session: TmuxSession) {
+    const fx = session.processPid();
+    await session.waitForPane(() => safeGitChildren(fx, "no-optional-locks.* status ").length > 0, 10_000);
+    expect(safeGitChildren(fx, "no-optional-locks.* status ").length).toBeGreaterThan(0);
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace runs git off the input loop: typed text shows at once while git waits, and the trace keeps the git record",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const index = makeFifoIndexRepo(root);
+      try {
+        const session = await startFifoTraceSession(root, stderrPath);
+        const before = new Set(traceReportNames(root.root));
+        await session.sendText("/trace");
+        await waitForHeldGitStatus(session);
+
+        // Each key shows in the next frame while git waits (RULES.md R2.1).
+        const typedAt = Date.now();
+        await session.sendLiteralText("typed while tracing");
+        await session.waitForText("typed while tracing", 1_000);
+        expect(Date.now() - typedAt).toBeLessThan(1_000);
+        const waiting = await session.capturePane();
+        expect(waiting).toContain("Preparing trace");
+        expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
+
+        const report = await waitForFifoTrace(root, before, stderrPath);
+        expect(report.one("git")).toMatchObject({
+          error: "timeout",
+          timeout_ms: 3000,
+          repository: true,
+          branch: "feature/fifo-probe",
+        });
+        await session.waitForText(process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at", TIMEOUT);
+        expect(await session.capturePane()).toContain("typed while tracing");
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => !pane.includes("typed while tracing"), TIMEOUT);
+        await expectFxStillAnswers(session, stderrPath);
+      } finally {
+        releaseFifoReaders(index);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI quit while a trace waits on git ends fx and writes no trace",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const index = makeFifoIndexRepo(root);
+      try {
+        const session = await startFifoTraceSession(root, stderrPath);
+        const fx = session.processPid();
+        const before = new Set(traceReportNames(root.root));
+        await session.sendText("/trace");
+        await waitForHeldGitStatus(session);
+        const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
+
+        // Exit cancels the trace, which ends the git that waits, and awaits it,
+        // so fx does not wait for git's 3 s limit (RULES.md R2.5). A cancelled
+        // trace writes no file.
+        const quitAt = Date.now();
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
+        expect(Date.now() - quitAt).toBeLessThan(1_500);
+        expect(heldGit.filter((pid) => processRuns(pid))).toEqual([]);
+        expect(await session.waitForSessionEnd()).toBe(true);
+        await session.kill();
+        activeSession = null;
+        expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        releaseFifoReaders(index);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI window closed while a trace waits on git ends fx and writes no trace",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const index = makeFifoIndexRepo(root);
+      try {
+        const session = await startFifoTraceSession(root, stderrPath);
+        const fx = session.processPid();
+        const before = new Set(traceReportNames(root.root));
+        await session.sendText("/trace");
+        await waitForHeldGitStatus(session);
+        const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
+
+        // The close stops the git that waits, and a closed window writes no trace.
+        session.killPane();
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
+        expect(heldGit.filter((pid) => processRuns(pid))).toEqual([]);
+        expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
       } finally {
         releaseFifoReaders(index);
       }

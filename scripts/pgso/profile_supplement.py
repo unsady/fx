@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import pathlib
@@ -9,7 +10,7 @@ import re
 import uuid
 from collections.abc import Sequence
 
-from scripts.pgso.model import PgsoError, missing_or_empty, path_error
+from scripts.pgso.model import PgsoError, make_folder, missing_or_empty, path_error, read_text, remove_left_file, write_text
 from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
@@ -256,6 +257,7 @@ def extract_compatible_profile(
     speed_function_set = set(speed_functions)
 
     production_records = _parse_profile(production_text)
+    benchmark_records = _parse_profile(benchmark_text)
     production = {record.name: record for record in production_records}
     maximum_counter = (
         _cold_counter_threshold(production_records)
@@ -263,9 +265,24 @@ def extract_compatible_profile(
     )
     source_prefix = f"{source_module};"
     destination_prefix = f"{destination_module};"
+    production_functions = tuple(
+        record.name[len(destination_prefix) :]
+        for record in production_records
+        if record.name.startswith(destination_prefix)
+    )
+    unmatched_prefixes = tuple(
+        prefix
+        for prefix in allowed_prefixes
+        if not any(name.startswith(prefix) for name in production_functions)
+    )
+    if unmatched_prefixes:
+        raise PgsoError(
+            "profile supplement prefix matched no production functions: "
+            + ", ".join(display(prefix) for prefix in unmatched_prefixes)
+        )
     selected: list[tuple[ProfileRecord, str]] = []
     total_counter_value = 0
-    for record in _parse_profile(benchmark_text):
+    for record in benchmark_records:
         if not record.name.startswith(source_prefix):
             continue
         function_name = record.name[len(source_prefix) :]
@@ -375,7 +392,9 @@ def _dump_profile_text(
     *,
     label: str,
     log_dir: pathlib.Path,
+    progress: _TemporaryProgress,
 ) -> None:
+    progress.started.add(destination)
     run_checked(
         (
             str(toolchain.llvm_profdata),
@@ -391,18 +410,39 @@ def _dump_profile_text(
         log_path=log_dir / f"{label}-profile-text.json",
         require_empty_stderr=True,
     )
+    # llvm-profdata ended well, so the text is there, even if the check
+    # below cannot read it any more.
+    progress.made.add(destination)
     if missing_or_empty(destination, f"{label} text profile"):
         raise PgsoError(f"{label} text profile is missing: {destination}")
 
 
-def _note_temporaries_left(error: BaseException, temporaries: Sequence[tuple[pathlib.Path, str]]) -> None:
-    """Removes each `(path, what)` of `temporaries` after `error`. A file that
-    is left is a note on `error`, so `error` stays the one raised."""
+@dataclasses.dataclass
+class _TemporaryProgress:
+    """Which temporary files a step has started to make, and which ones a
+    step that ended has made. After an error, a temporary that cannot be
+    removed is noted only when it is surely there: in a folder that cannot
+    be searched, the removal of a file that was never made fails too."""
+
+    started: set[pathlib.Path] = dataclasses.field(default_factory=set)
+    made: set[pathlib.Path] = dataclasses.field(default_factory=set)
+
+
+def _note_temporaries_left(
+    error: BaseException,
+    temporaries: Sequence[tuple[pathlib.Path, str]],
+    progress: _TemporaryProgress,
+) -> None:
+    """Removes each `(path, what)` of `temporaries` after `error`, all of
+    them. A file that stays is a note on `error`, so `error` stays the one
+    raised, when a step made it, or when a step started it and it is still
+    to be seen (model.remove_left_file). A file no step started gets none."""
     for path, what in temporaries:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
+        if path in progress.made or path in progress.started:
+            remove_left_file(path, what, error, made=path in progress.made)
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
 
 
 def _remove_temporaries(temporaries: Sequence[tuple[pathlib.Path, str]]) -> None:
@@ -419,13 +459,22 @@ def _remove_temporaries(temporaries: Sequence[tuple[pathlib.Path, str]]) -> None
         raise PgsoError(f"could not remove temporary {what}: {path_error(path, error)}") from error
 
 
-def _read_text(path: pathlib.Path, what: str, *, errors: str = "strict") -> str:
-    """The UTF-8 text of `path`; a read that fails is PgsoError `could not
-    read <what>: <path>: ...`."""
-    try:
-        return path.read_text(encoding="utf-8", errors=errors)
-    except OSError as error:
-        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+def _dump_profile_texts(
+    toolchain: Toolchain,
+    *,
+    production_profile: pathlib.Path,
+    benchmark_profile: pathlib.Path,
+    production_text: pathlib.Path,
+    benchmark_text: pathlib.Path,
+    log_dir: pathlib.Path,
+    progress: _TemporaryProgress,
+) -> None:
+    """Dumps the production and benchmark profiles as text profiles."""
+    for profile, destination, label in (
+        (production_profile, production_text, "production"),
+        (benchmark_profile, benchmark_text, "benchmark"),
+    ):
+        _dump_profile_text(toolchain, profile, destination, label=label, log_dir=log_dir, progress=progress)
 
 
 def _replace(temporary: pathlib.Path, destination: pathlib.Path, what: str) -> None:
@@ -457,43 +506,42 @@ def create_profile_supplement(
     ):
         if missing_or_empty(path, label):
             raise PgsoError(f"{label} is missing or empty: {path}")
-    output_text.parent.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(output_text.parent, "profile supplement folder")
+    make_folder(log_dir, "profile supplement log folder")
     production_text = output_text.with_suffix(".production.txt")
     benchmark_text = output_text.with_suffix(".benchmark.txt")
     # Each temporary is removed after any failure from here on, a failed
     # dump of the second text profile too.
     temporaries = ((production_text, "production text profile"), (benchmark_text, "benchmark text profile"))
+    progress = _TemporaryProgress()
     try:
-        for profile, destination, label in (
-            (production_profile, production_text, "production"),
-            (benchmark_profile, benchmark_text, "benchmark"),
-        ):
-            _dump_profile_text(
-                toolchain,
-                profile,
-                destination,
-                label=label,
-                log_dir=log_dir,
-            )
-        benchmark_profile_text = _read_text(benchmark_text, "benchmark text profile")
+        _dump_profile_texts(
+            toolchain,
+            production_profile=production_profile,
+            benchmark_profile=benchmark_profile,
+            production_text=production_text,
+            benchmark_text=benchmark_text,
+            log_dir=log_dir,
+            progress=progress,
+        )
+        benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
         speed_functions = speed_shaped_functions(
-            _read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
+            read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
             allowed_prefixes,
             benchmark_text=benchmark_profile_text,
             source_module=source_module,
         )
         supplement = extract_compatible_profile(
-            _read_text(production_text, "production text profile"),
+            read_text(production_text, "production text profile"),
             benchmark_profile_text,
             source_module=source_module,
             destination_module=destination_module,
             allowed_prefixes=allowed_prefixes,
             speed_functions=speed_functions,
         )
-        output_text.write_text(supplement.text, encoding="utf-8")
+        write_text(output_text, supplement.text, "profile supplement")
     except BaseException as error:
-        _note_temporaries_left(error, temporaries)
+        _note_temporaries_left(error, temporaries, progress)
         raise
     _remove_temporaries(temporaries)
     return supplement
@@ -516,9 +564,9 @@ def create_mapped_benchmark_profile(
     ):
         if missing_or_empty(path, label):
             raise PgsoError(f"{label} is missing or empty: {path}")
-    output_text.parent.mkdir(parents=True, exist_ok=True)
-    output_profile.parent.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(output_text.parent, "mapped profile text folder")
+    make_folder(output_profile.parent, "mapped profile folder")
+    make_folder(log_dir, "profile supplement log folder")
     production_text = output_text.with_suffix(".production.txt")
     benchmark_text = output_text.with_suffix(".benchmark.txt")
     temporary = output_profile.with_name(
@@ -529,25 +577,25 @@ def create_mapped_benchmark_profile(
         (production_text, "production text profile"),
         (benchmark_text, "benchmark text profile"),
     )
+    progress = _TemporaryProgress()
     try:
-        for profile, destination, label in (
-            (production_profile, production_text, "production"),
-            (benchmark_profile, benchmark_text, "benchmark"),
-        ):
-            _dump_profile_text(
-                toolchain,
-                profile,
-                destination,
-                label=label,
-                log_dir=log_dir,
-            )
+        _dump_profile_texts(
+            toolchain,
+            production_profile=production_profile,
+            benchmark_profile=benchmark_profile,
+            production_text=production_text,
+            benchmark_text=benchmark_text,
+            log_dir=log_dir,
+            progress=progress,
+        )
         mapped = map_production_profile(
-            _read_text(production_text, "production text profile"),
-            _read_text(benchmark_text, "benchmark text profile"),
+            read_text(production_text, "production text profile"),
+            read_text(benchmark_text, "benchmark text profile"),
             source_module=source_module,
             destination_module=destination_module,
         )
-        output_text.write_text(mapped.text, encoding="utf-8")
+        write_text(output_text, mapped.text, "mapped benchmark text profile")
+        progress.started.add(temporary)
         run_checked(
             (
                 str(toolchain.llvm_profdata),
@@ -562,13 +610,14 @@ def create_mapped_benchmark_profile(
             log_path=log_dir / "map-profile.json",
             require_empty_stderr=True,
         )
+        progress.made.add(temporary)
         if missing_or_empty(temporary, "mapped benchmark profile"):
             raise PgsoError(
                 f"mapped benchmark profile is missing: {temporary}"
             )
         _replace(temporary, output_profile, "mapped benchmark profile")
     except BaseException as error:
-        _note_temporaries_left(error, temporaries)
+        _note_temporaries_left(error, temporaries, progress)
         raise
     _remove_temporaries(temporaries)
     return mapped
@@ -584,6 +633,7 @@ def merge_profile_supplement(
     temporary = production_profile.with_name(
         f".{production_profile.name}.{uuid.uuid4().hex}.tmp"
     )
+    progress = _TemporaryProgress(started={temporary})
     try:
         run_checked(
             (
@@ -600,9 +650,10 @@ def merge_profile_supplement(
             log_path=log_path,
             require_empty_stderr=True,
         )
+        progress.made.add(temporary)
         if missing_or_empty(temporary, "merged production profile"):
             raise PgsoError(f"merged production profile is missing: {temporary}")
         _replace(temporary, production_profile, "merged production profile")
     except BaseException as error:
-        _note_temporaries_left(error, ((temporary, "merged production profile"),))
+        _note_temporaries_left(error, ((temporary, "merged production profile"),), progress)
         raise

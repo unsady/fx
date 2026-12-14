@@ -5,6 +5,7 @@ const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -837,7 +838,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const provider_query = if (model_query == null and copy_query == null)
-                app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state)
+                provider_picker_runtime.Runtime(App).columnQuery(app)
             else
                 null;
             var provider_stage: picker_state.ProviderPickerStage = .provider;
@@ -889,10 +890,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => if (app.input_runtime.picker.file_completion.indexed)
-                    "Files unavailable. tab to retry; esc to dismiss."
-                else
-                    "Directory unavailable. tab to retry; esc to dismiss.",
+                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -991,6 +989,8 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .shown_wait = wait.shown(&waits, now_ms),
                 .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
+                // Only once it lasts the grace: it keeps no row of its own before.
+                .background_wait = wait.shown(&.{backgroundWait(app)}, now_ms),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -1134,6 +1134,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
+                .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1498,11 +1499,7 @@ pub fn Runtime(comptime App: type) type {
             switch (terminal_transition) {
                 .none => {},
                 .restore_normal_screen => {
-                    if (!question_active and approval == null and
-                        (settingsMenuActive(app) or helpMenuActive(app) or
-                            skillsMenuActive(app) or modelMenuActive(app) or
-                            sessionMenuActive(app, agent) or forkMenuActive(app, agent) or effortMenuActive(app) or agentsMenuActive(app)))
-                    {
+                    if (!question_active and approval == null and footerMenuTakesFrame(app, agent)) {
                         app.shell.render_requests.request(.footer);
                     }
                     return .{ .inline_render = .{
@@ -1511,7 +1508,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
 
-            if (!question_active and approval == null and (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(app, agent) or forkMenuActive(app, agent) or effortMenuActive(app) or agentsMenuActive(app))) {
+            if (!question_active and approval == null and footerMenuTakesFrame(app, agent)) {
                 if (try app_lifecycle.closeFullTranscriptIfActive(
                     app.alloc,
                     &app.terminal,
@@ -2426,16 +2423,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn modelMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "model_cache")) return app.model_cache.menu.active;
-            return false;
-        }
-
-        fn sessionMenuActive(_: *const App, agent: *const AppAgent) bool {
-            if (comptime agents.hasAgentField(App, "session_persistence")) return agent.session_persistence.session_picker.active;
-            return false;
-        }
-
         fn agentsMenuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
@@ -2468,48 +2455,42 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn helpMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.help_menu.active;
-            return false;
+        /// Whether the footer shows a menu that a frame redraws after an
+        /// approval's screen and that closes the full transcript: any menu
+        /// that holds the composer, a `$` skill list on screen, or the fork
+        /// menu.
+        pub fn footerMenuTakesFrame(app: *const App, agent: *const AppAgent) bool {
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
+            return skillsMenuActive(app) or forkMenuActive(app, agent);
         }
 
-        fn effortMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.effort_menu.active;
-            return false;
-        }
-
-        fn settingsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "input_runtime")) return app.input_runtime.settings_menu.active;
-            return false;
-        }
-
-        fn catalogMenuActive(app: *const App) bool {
-            return modelMenuActive(app) and !settingsMenuActive(app);
-        }
-
+        /// Whether a menu, panel, or picker is open, so an auto-restart waits:
+        /// any menu that holds the composer, the panels a typed command
+        /// opens, a `$` skill list on screen, the fork menu, or the sign-in
+        /// picker.
         pub fn anyMenuOrPickerActive(app: *const App, agent: *const AppAgent) bool {
-            if (comptime @hasField(App, "input_runtime")) {
-                if (comptime @hasDecl(@FieldType(App, "input_runtime"), "hasActiveMenu")) {
-                    if (app.input_runtime.hasActiveMenu()) return true;
-                } else {
-                    if (helpMenuActive(app) or effortMenuActive(app) or settingsMenuActive(app)) return true;
-                }
-            }
-            if (modelMenuActive(app) or
-                skillsMenuActive(app) or
-                sessionMenuActive(app, agent) or
-                forkMenuActive(app, agent) or
-                agentsMenuActive(app))
-            {
-                return true;
-            }
-            if (comptime @hasField(App, "mcp")) {
-                if (app.mcp.host_menu.active) return true;
-            }
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
+            if (panelActive(app) or skillsMenuActive(app) or forkMenuActive(app, agent)) return true;
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@FieldType(App, "auth"), "pickerView")) {
                     if (app.auth.pickerView().active) return true;
                 }
+            }
+            return false;
+        }
+
+        fn panelActive(app: *const App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            const input = &app.input_runtime;
+            const Input = @TypeOf(app.input_runtime);
+            if (comptime @hasField(Input, "statusline_menu")) {
+                if (input.statusline_menu.active) return true;
+            }
+            if (comptime @hasField(Input, "info_panel")) {
+                if (input.info_panel.active) return true;
+            }
+            if (comptime @hasField(Input, "workspace_menu")) {
+                if (input.workspace_menu.active) return true;
             }
             return false;
         }
@@ -2529,6 +2510,14 @@ pub fn Runtime(comptime App: type) type {
             activeRenderRequests(app).request(reason);
         }
 
+        /// fx's own wait that no agent holds: the MCP servers it connects in
+        /// the background (`app_mcp_runtime.State.connectingWait`). The
+        /// activity row shows it only when nothing else takes the row.
+        pub fn backgroundWait(app: *App) ?wait.Wait {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@FieldType(App, "mcp"), "connectingWait")) return null;
+            return app.mcp.connectingWait();
+        }
+
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
             return .{
                 .ctx = @ptrCast(app),
@@ -2539,6 +2528,7 @@ pub fn Runtime(comptime App: type) type {
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
+                .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
             };
         }
     };
@@ -6821,95 +6811,6 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     const quiet = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(quiet);
     try std.testing.expectEqualStrings(finished, quiet);
-}
-
-test "core.app_render_runtime rebased notice preserves the pin and publishes the finished result" {
-    try checkRebasedNoticePublication(80, 12);
-    try checkRebasedNoticePublication(24, 10);
-}
-
-fn checkRebasedNoticePublication(cols: u16, rows: u16) !void {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var file = try tmp.dir.createFile(std.testing.io, "notice-publication.log", .{ .read = true });
-    defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
-        .alloc = alloc,
-        .shell = .{ .stdout_file = file, .layout = .{ .cols = cols, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
-    defer app.deinit();
-    try app.selected_model.appendSlice(alloc, "test-model");
-    try app.shell.initBacking(alloc);
-    try app.shell.enableShadowVt(alloc);
-    var physical = try vt_emulator.Grid.init(alloc, cols, rows);
-    defer physical.deinit();
-    physical.defer_sync_updates = false;
-    var history: std.ArrayList(u8) = .empty;
-    defer history.deinit(alloc);
-    var offset: u64 = 0;
-    if (cols == 24) try app.input_runtime.textReplacementState().replace(alloc, "draft one\ndraft two\ndraft three\ndraft four");
-    for (0..4) |index| {
-        var line: [48]u8 = undefined;
-        _ = try app.shell.appendRawTranscriptEntry(alloc, try std.mem.print(&line, "NOTICE_HISTORY_{d:0>2}\n", .{index}));
-        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    }
-    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    const notice_id = try app.shell.appendReplaceableSemanticNotice(alloc, .{
-        .topic = "feedback",
-        .tone = .neutral,
-        .body = "Preparing feedback report while external work is blocking",
-    });
-    for (0..6) |index| {
-        var line: [48]u8 = undefined;
-        _ = try app.shell.appendRawTranscriptEntry(alloc, try std.mem.print(&line, "NOTICE_LATER_{d:0>2}\n", .{index}));
-    }
-    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    const held = app.shell.transcriptCommitDiagnostic().history_visual_offset;
-    var pinned = try app.shell.prepareTranscriptSource(alloc, null);
-    defer pinned.deinit(alloc);
-    try std.testing.expect(pinned.finality.mutation_pin_start != null);
-    const blocked_history = try alloc.dupe(u8, history.items);
-    defer alloc.free(blocked_history);
-    for (0..3) |_| {
-        try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
-        try std.testing.expectEqual(held, app.shell.transcriptCommitDiagnostic().history_visual_offset);
-        try std.testing.expectEqualStrings(blocked_history, history.items);
-        try std.testing.expect(std.mem.find(u8, history.items, "Preparing") == null);
-        try std.testing.expect(std.mem.find(u8, history.items, "NOTICE_LATER_") == null);
-    }
-    const before_replacement = try file.length(std.testing.io);
-    try std.testing.expect(try app.shell.replaceSemanticNotice(alloc, notice_id, .{
-        .topic = "feedback",
-        .tone = .success,
-        .body = "Feedback report ready",
-    }));
-    try std.testing.expectEqual(before_replacement, try file.length(std.testing.io));
-    try std.testing.expectEqualStrings(blocked_history, history.items);
-    var finished = try app.shell.prepareTranscriptSource(alloc, null);
-    defer finished.deinit(alloc);
-    try std.testing.expect(finished.finality.mutation_pin_start == null);
-    var released: u32 = 0;
-    for (0..4) |_| released += try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    try std.testing.expect(released > 0);
-    const text = try rewritePublicationText(alloc, &physical, history.items);
-    defer alloc.free(text);
-    var previous: usize = 0;
-    for (0..10) |index| {
-        var label_buffer: [48]u8 = undefined;
-        const label = try std.mem.print(&label_buffer, "NOTICE_{s}_{d:0>2}", .{ if (index < 4) "HISTORY" else "LATER", if (index < 4) index else index - 4 });
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, label));
-        const at = std.mem.find(u8, text, label).?;
-        try std.testing.expect(at >= previous);
-        previous = at + label.len;
-    }
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "Feedback"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "report ready"));
-    try std.testing.expect(std.mem.find(u8, text, "Preparing") == null);
-    try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
-    const quiet = try rewritePublicationText(alloc, &physical, history.items);
-    defer alloc.free(quiet);
-    try std.testing.expectEqualStrings(text, quiet);
 }
 
 const RewritePublicationCase = enum { command_retention, status_retention, status_shrink, removed_conversation };

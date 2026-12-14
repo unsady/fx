@@ -3,6 +3,7 @@ const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const tool_repair = @import("../tool_repair/tool_repair.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const core_permissions = @import("../permissions/permissions.zig");
@@ -348,6 +349,10 @@ pub const DispatchContext = struct {
     /// `ToolCall.carried_by`: the tool the model called when this is the call
     /// a `toolbox {run}` carries. Null for a direct call.
     tool_call_carried_by: ?[]const u8 = null,
+    /// `ToolCall.mcp_tool`: the names a host gave the MCP tool this call
+    /// runs, from its catalog or the session's record, so the person's line
+    /// names it after the tool went away. Borrowed for this call only.
+    tool_call_mcp_tool: ?core_types.McpToolName = null,
     web_search_progress_ctx: ?*anyopaque = null,
     on_web_search_progress: ?WebSearchProgressFn = null,
     web_fetch_progress_ctx: ?*anyopaque = null,
@@ -627,6 +632,9 @@ pub const Tool = struct {
     /// it out before the call is stored or admitted, so admission and decode
     /// read the same arguments.
     infer_action_fn: ?InferActionFn = null,
+    /// The tool's own rules for validate-then-repair at intake, beyond what
+    /// its schema says (`tool_input_repair.zig`).
+    input_rules: tool_repair.ToolRules = .{},
     process_local_fn: ?ProcessLocalFn = null,
     cancel_if_requested_after_call: bool = false,
     run_command_compatibility: ?RunCommandCompatibility = null,
@@ -695,7 +703,7 @@ pub fn unsupportedToolOutputTexts(
     // A person reads an MCP tool in words, never its alias.
     if (!core_types.isMcpToolName(name)) return texts;
     errdefer texts.deinit(alloc);
-    const shown = try mcp_tool_words.missingText(alloc, name);
+    const shown = try mcp_tool_words.missingText(alloc, name, null);
     if (texts.display) |old| alloc.free(old);
     return .{ .model = texts.model, .display = shown };
 }
@@ -1010,7 +1018,7 @@ pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.Too
                 call_ctx.execution_authority = .ordinary;
             }
 
-            if (core_permissions.isFilesystemMutationTool(input.tool.name)) {
+            if (file_mutation_contract.isToolName(input.tool.name)) {
                 var execution_decision = permission_gate.decideOrdinary(input.tool, input.value, call_ctx);
                 defer execution_decision.deinit(call_ctx.allocator);
                 switch (execution_decision.action) {

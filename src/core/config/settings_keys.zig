@@ -89,6 +89,9 @@ const Extra = struct {
     /// Child keys fx reads but no list, schema, or completion shows: the
     /// features that ship dark in `experiments.zig`.
     secret_children: []const []const u8 = &.{},
+    /// Child keys fx no longer uses. Like a retired key, `fx doctor` stays
+    /// quiet about one, and `fx config` treats it as unknown.
+    retired_children: []const []const u8 = &.{},
     /// The strings fx accepts for a string key, or for each value of a string
     /// map, with a fixed set.
     values: []const []const u8 = &.{},
@@ -167,6 +170,14 @@ pub const Key = struct {
         return false;
     }
 
+    pub fn hasRetiredChild(self: Key, name: []const u8) bool {
+        const extra = self.extra orelse return false;
+        for (extra.retired_children) |child| {
+            if (std.mem.eql(u8, child, name)) return true;
+        }
+        return false;
+    }
+
     /// Whether editors should mark the key as old: retired, renamed, or
     /// superseded.
     pub fn deprecated(self: Key) bool {
@@ -210,7 +221,8 @@ pub const keys = [_]Key{
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
-    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "google", "mods" } }, .description = "Unfinished features, off by default" },
+    // `experimental.google` turned the Google provider on before it shipped.
+    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{"mods"}, .retired_children = &.{"google"} }, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
@@ -258,8 +270,13 @@ pub const keys = [_]Key{
 
 const names = blk: {
     var list: [keys.len][]const u8 = undefined;
-    for (keys, 0..) |key, index| list[index] = key.name;
-    break :blk list;
+    var count: usize = 0;
+    for (keys) |key| {
+        if (key.where == .retired) continue;
+        list[count] = key.name;
+        count += 1;
+    }
+    break :blk list[0..count].*;
 };
 
 pub fn find(name: []const u8) ?Key {
@@ -416,7 +433,7 @@ fn appendUnknown(
         if (key.children().len == 0 or entry.value_ptr.* != .object) continue;
         var children = entry.value_ptr.object.iterator();
         while (children.next()) |child| {
-            if (key.hasChild(child.key_ptr.*)) continue;
+            if (key.hasChild(child.key_ptr.*) or key.hasRetiredChild(child.key_ptr.*)) continue;
             try found.append(alloc, .{
                 .name = child.key_ptr.*,
                 .parent = key.name,
@@ -573,7 +590,7 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
 
     try std.testing.expectEqualStrings("fast_mdoe", unknown[0].name);
     try std.testing.expect(unknown[0].parent == null and unknown[0].workspace == null);
-    try std.testing.expectEqual(@as(usize, keys.len), unknown[0].known.len);
+    try std.testing.expectEqual(liveKeyCount(), unknown[0].known.len);
 
     // An older name is a known setting, so only a mistyped child is reported.
     try std.testing.expectEqualStrings("contxt", unknown[1].name);
@@ -631,7 +648,7 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 
     const top = unknownPart("fast_mdoe").?;
     try std.testing.expectEqualStrings("fast_mdoe", top.name);
-    try std.testing.expect(top.parent == null and top.known.len == keys.len);
+    try std.testing.expect(top.parent == null and top.known.len == liveKeyCount());
 
     const child = unknownPart("status_line.contxt").?;
     try std.testing.expectEqualStrings("contxt", child.name);
@@ -647,11 +664,11 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 }
 
 test "secret experiments are known settings that no list of children names" {
-    for ([_][]const u8{ "experimental.mods", "experimental.google" }) |path| {
-        try std.testing.expect(unknownPart(path) == null);
-    }
+    try std.testing.expect(unknownPart("experimental.mods") == null);
+    // `google` is retired: not a setting, but quiet in a file.
+    try std.testing.expect(unknownPart("experimental.google") != null);
     const experimental = find("experimental").?;
-    try std.testing.expect(experimental.hasChild("mods") and experimental.hasChild("google"));
+    try std.testing.expect(experimental.hasChild("mods") and !experimental.hasChild("google"));
     for (experimental.children()) |child| {
         try std.testing.expect(!experimental.hasSecretChild(child));
     }
@@ -674,6 +691,30 @@ test "a non-object file has no unknown keys" {
     const unknown = try findUnknown(std.testing.allocator, .{ .integer = 3 }, .profile);
     defer std.testing.allocator.free(unknown);
     try std.testing.expectEqual(@as(usize, 0), unknown.len);
+}
+
+/// The keys a did-you-mean suggestion may name: every key but the retired ones.
+fn liveKeyCount() usize {
+    var count: usize = 0;
+    for (keys) |key| {
+        if (key.where != .retired) count += 1;
+    }
+    return count;
+}
+
+test "a retired key is never a did-you-mean suggestion" {
+    for (names) |name| {
+        try std.testing.expect(find(name).?.where != .retired);
+    }
+    const typo = unknownPart("sandbax").?;
+    for (typo.known) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "sandbox"));
+    }
+    const retired = unknownPart("sandbox").?;
+    try std.testing.expect(retired.parent == null);
+    for (retired.known) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "sandbox"));
+    }
 }
 
 test "sandbox names are profile settings that take a Vercel name" {

@@ -27,6 +27,7 @@ const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const resume_folder = @import("../core/session/resume_folder.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -540,6 +541,19 @@ fn startV2Session(
     // its log keeps the settings' pair with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
+    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
+    defer alloc.free(run_pair.model);
+    // A `--provider` session keeps the settings' model it runs. Under
+    // FX_MODEL it keeps the settings' model for that provider, as no run
+    // keeps the environment's, or nothing when they name none
+    // (`session_codec.runChoices`).
+    const settings_model: ?[]u8 = if (state.cfg.provider_override != null and state.process_model_override)
+        server.settingsModelFor(state, alloc, workspace_root, run_pair.provider) catch |err|
+            if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
+    else
+        null;
+    defer if (settings_model) |model| alloc.free(model);
+    const durable_provider_model: ?[]const u8 = if (state.cfg.provider_override == null) null else if (state.process_model_override) settings_model else run_pair.model;
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
         .model = state.seed_model,
@@ -548,8 +562,8 @@ fn startV2Session(
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
         .provider = .{ .value = state.provider, .source = run_sources.provider },
-        .model = .{ .value = state.selected_model, .source = run_sources.model },
-        .durable_provider_model = if (state.cfg.provider_override) |provider| server.settingsModelFor(state, provider) catch null else null,
+        .model = .{ .value = run_pair.model, .source = run_sources.model },
+        .durable_provider_model = durable_provider_model,
     }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = seed_preferences,
@@ -575,7 +589,7 @@ fn startV2Session(
     const session_id = try alloc.dupe(u8, sink.id().?);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model_copy = try alloc.dupe(u8, state.selected_model);
+    const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -587,7 +601,7 @@ fn startV2Session(
         .sink = sink,
         .run_sources = run_sources,
         .model = model_copy,
-        .provider = state.provider,
+        .provider = run_pair.provider,
         .fast_mode = state.turn_settings.fast_mode,
         .ultrafast_mode = state.turn_settings.ultrafast_mode,
         .effort = state.turn_settings.effort,
@@ -607,6 +621,22 @@ fn startV2Session(
     session_rt_owned = false;
     session_host_owned = false;
     try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
+}
+
+/// `server.sessionRunPair`, or null once it answered `msg` with the
+/// not-selected refusal, which starts or loads nothing. Caller owns the model.
+fn runPairOrRefuse(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    workspace_root: []const u8,
+    saved: ?session_codec.ProviderModel,
+) !?session_codec.ProviderModel {
+    return server.sessionRunPair(state, alloc, workspace_root, saved) catch |err| {
+        const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
+        return null;
+    };
 }
 
 fn writeNewSessionResponse(
@@ -698,12 +728,8 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    // The process's provider and model apply to the run, over the pair the
-    // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = saved.preferences.model }, .{
-        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
-        .model = if (state.process_model_override) state.selected_model else null,
-    });
+    const run_pair = (try runPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
+    defer alloc.free(run_pair.model);
     const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
@@ -837,8 +863,26 @@ fn handleRestoreSession(
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     };
 
+    // A saved session whose client folder is gone opens in the folder `fx
+    // acp` started in, not one another session bound, and the client is
+    // told; `session/new` still refuses (D112).
+    var gone_cwd: ?[]const u8 = null;
     var workspace = workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.CwdMissing => missing: {
+            gone_cwd = requestCwd(parsed.value) orelse return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = workspace_binding.prepareErrorMessage(err),
+            });
+            debug_trace.logf("acp", "event=restore_cwd_missing bytes={d}", .{gone_cwd.?.len});
+            break :missing workspace_binding.prepareLaunchFolder(state, alloc) catch |launch_err| switch (launch_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_params,
+                    .message = workspace_binding.prepareErrorMessage(launch_err),
+                }),
+            };
+        },
         else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = workspace_binding.prepareErrorMessage(err),
@@ -907,7 +951,7 @@ fn handleRestoreSession(
     const paged = kind.replaysHistory() and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
-            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks);
+            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks, gone_cwd);
         }
     }
 
@@ -930,8 +974,14 @@ fn handleRestoreSession(
         // then close a log that never opened.
         // One try of the writer lock, so a session open in another fx is
         // busy at once; `resumeSessionWithoutWaiting` says why that is safe.
-        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err|
+        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err| {
+            // A session that is not saved is refused for its cwd, as before.
+            if (gone_cwd != null and namesNoSavedSession(err)) return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = workspace_binding.prepareErrorMessage(error.CwdMissing),
+            });
             return handleLoadFailure(state, alloc, msg, session_id, err);
+        };
         v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
             return handleLoadFailure(state, alloc, msg, session_id, err);
     }
@@ -940,28 +990,14 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    // A session saved with no model (`session_codec.no_model`) keeps its
-    // provider and takes the model a new session takes for it: a flag or
-    // FX_MODEL, else the settings' model for it, else the not-selected
-    // refusal, before the session loads.
-    const saved_model = if (!state.process_model_override and !state.process_provider_override and session_codec.isNoModel(durable.preferences.model))
-        server.settingsModelFor(state, durable.preferences.provider) catch |missing| {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_request,
-                .message = config_runtime.modelNotSelectedMessage(missing).?,
-            });
-        }
-    else
-        durable.preferences.model;
-    // The process's provider and model apply to the run, over the pair the
-    // session saved, as on every host.
-    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = saved_model }, .{
-        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
-        .model = if (state.process_model_override) state.selected_model else null,
-    });
+    // The refusal comes before the session loads.
+    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
+    defer alloc.free(run_pair.model);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
-    var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
+    // The launch credential read, while it runs, is this session's sign-in:
+    // the session opens now, and its first prompt waits for the read.
+    var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
@@ -1035,6 +1071,7 @@ fn handleRestoreSession(
     session_rt_owned = false;
     session_host_owned = false;
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    sendGoneCwdNotice(state, alloc, session_id, gone_cwd);
     // A paged load finds the owed reports once its newest page is out.
     if (paged) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
@@ -1232,6 +1269,7 @@ fn reloadActiveSession(
     session_host: ?*mcp_host.Host,
     session_host_owned: *bool,
     observer_hooks: ?libfx_hooks.Config,
+    gone_cwd: ?[]const u8,
 ) !void {
     const active = &state.active_session.?;
     const session_id = active.session_id;
@@ -1275,6 +1313,7 @@ fn reloadActiveSession(
     const owed_later = paged and state.subagent_host == null;
     if (state.subagent_host == null) server.enableSubagentHostResuming(state, if (owed_later) .later else .now);
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    sendGoneCwdNotice(state, alloc, session_id, gone_cwd);
     if (owed_later) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
     try notifyPendingAcceptedInputs(state, alloc, session_id);
@@ -1297,6 +1336,46 @@ fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []c
     defer sources.deinit(alloc);
     try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
     return null;
+}
+
+/// The `cwd` the request names; `workspace_binding.prepare` checked that it
+/// is a string.
+fn requestCwd(params: std.json.Value) ?[]const u8 {
+    if (params != .object) return null;
+    const cwd = params.object.get("cwd") orelse return null;
+    return if (cwd == .string) cwd.string else null;
+}
+
+/// Whether the open failed because no session is saved under the id, which
+/// a restore whose `cwd` names no folder refuses for its `cwd`, as before.
+/// The store's id check fails an id no session can have with
+/// `InvalidArgument`.
+fn namesNoSavedSession(err: anyerror) bool {
+    return err == error.SessionNotFound or err == error.InvalidSessionId or err == error.InvalidArgument;
+}
+
+test "a restore whose cwd names no folder opens only a saved session (D112)" {
+    try std.testing.expect(namesNoSavedSession(error.SessionNotFound));
+    try std.testing.expect(namesNoSavedSession(error.InvalidSessionId));
+    try std.testing.expect(namesNoSavedSession(error.InvalidArgument));
+    try std.testing.expect(!namesNoSavedSession(error.SessionBusy));
+    try std.testing.expect(!namesNoSavedSession(error.InvalidSessionFormat));
+}
+
+/// The client's `cwd` named no folder, so the session opened in the folder
+/// `fx acp` started in (D112). The client reads it after the replay, as an
+/// agent message, on the channel of the other restore notices.
+fn sendGoneCwdNotice(state: *server.ServerState, alloc: Allocator, session_id: []const u8, gone_cwd: ?[]const u8) void {
+    const cwd = gone_cwd orelse return;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    resume_folder.writeGone(&line.writer, cwd, state.launch_workspace_root) catch |err| {
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        return;
+    };
+    sendAgentHistoryChunk(state, alloc, session_id, line.written()) catch |err| {
+        debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+    };
 }
 
 /// Sets the hook config of the active session under the lock its subagents
@@ -1471,7 +1550,10 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     try server.releaseActiveSession(state);
     const client_system_prompt: []u8 = activation.client_system_prompt orelse &.{};
     if (activation.workspace) |binding| try workspace_binding.commit(state, binding);
-    if (activation.credential) |credential| server.adoptServerCredential(state, credential);
+    if (activation.credential) |credential| {
+        server.supersedeStartupCredential(state);
+        server.adoptServerCredential(state, credential);
+    }
     const start = server.loadStartingMode(state, state.alloc);
     // Nothing after this load can fail before the session takes ownership.
     const tool_identities = try activation.sink.restoreToolIdentities(state.alloc);
@@ -2112,9 +2194,9 @@ pub fn planToolCallFrame(
     // MCP identity comes from the live catalog, or from the identity recorded
     // when the session made the call; it is never guessed from the exposed
     // name.
-    const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
-            if (identities) |record| try record.lookup(arena, shown.name) else null
+    const mcp_identity = if (try tool_call_presentation.mcpTarget(registry, arena, shown)) |target|
+        (if (session_host) |h| try h.catalog.toolIdentity(arena, target) else null) orelse
+            if (identities) |record| try record.lookup(arena, target) else null
     else
         null;
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
@@ -2330,8 +2412,8 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
 }
 
 /// Reports pending accepted prompts on load/resume through `agent_message_chunk`
-/// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
-/// them withdrawn so they are never sent to the model or re-reported.
+/// (same channel as `interruptedTurnNotice`), then marks them withdrawn so they
+/// are never sent to the model or re-reported.
 fn notifyPendingAcceptedInputs(
     state: *server.ServerState,
     alloc: Allocator,
@@ -2573,7 +2655,7 @@ pub fn writeProviderConfigOption(
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[");
     var first = true;
-    for (provider_picker_catalog.offeredProviders()) |id| {
+    for (provider_picker_catalog.visible_providers) |id| {
         try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
     }
     if (comptime !host_target.is_wasm) {
@@ -2839,23 +2921,6 @@ test "provider option lists the catalog providers in order, then configured conn
     for (expected, options) |want, option| {
         try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
         try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
-    }
-}
-
-test "with experimental.google off, the ACP provider option lists no google" {
-    const experiments = @import("../core/config/experiments.zig");
-    const alloc = std.testing.allocator;
-    experiments.forceForTest(.google, false);
-    defer experiments.forceForTest(.google, true);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeProviderConfigOption(&out.writer, .gateway, &.{});
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
-    defer parsed.deinit();
-    const options = parsed.value.object.get("options").?.array.items;
-    try std.testing.expect(options.len > 0);
-    for (options) |option| {
-        try std.testing.expect(!std.mem.eql(u8, option.object.get("value").?.string, "google"));
     }
 }
 

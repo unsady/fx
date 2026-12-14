@@ -149,7 +149,7 @@ After each outliner run, `ir_size.py dropped-outputs` lists the outlined
 functions with a block nothing branches to and the functions that call them.
 Those callers are marked `nooutline`, as startup functions are, which also
 keeps the machine outliner out of them, and the outliner runs again on the
-same input. After four rounds, `check-outlined` fails the run on any that
+same input. After eight rounds, `check-outlined` fails the run on any that
 remain. `outline-rounds-*.json` in the logs directory records each round's
 outlined functions, the functions it found, and the callers it excluded.
 This is [llvm/llvm-project#239126](https://github.com/llvm/llvm-project/issues/239126).
@@ -314,8 +314,8 @@ The driver also streams operational progress to the invoking terminal or GitHub 
 To compare a qualified branch head with its exact main ancestor, dispatch the
 **Benchmarks** workflow on the comparison branch with `pgso_control_artifact`
 and `pgso_candidate_artifact` set to the two qualified aggregate artifact IDs.
-The main control may come from the dedicated PGSO workflow or the Release
-workflow that invokes it. Release runs keep their aggregate evidence for 90
+The main control may come from the dedicated PGSO workflow or from the Release
+or nightly release dry run workflow that invokes it on main. Release runs keep their aggregate evidence for 90
 days, so the last release can serve as the control. Both artifacts must have completed qualification.
 The candidate must come from the dedicated PGSO workflow, which pull requests
 do not run: dispatch it on the branch. Its manifest source must match the

@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT_MS = 30_000;
@@ -1896,7 +1896,7 @@ describe("mods change a running fx", () => {
       for (const mod of mods) symlinkSync(mod.target, mod.link);
 
       const first = f.requests.length;
-      await session.sendText("first under locked pins");
+      await sendInOneRead(session, "first under locked pins");
       await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
       const trace = readFileSync(tracePath, "utf8");
       const at = (event: string) => Number(trace.split("\n").find(line => line.includes(`event=${event} turn_id=`))?.split(" ")[0]);
@@ -1956,8 +1956,16 @@ describe("mods change a running fx", () => {
     return { session, locks: { release } };
   }
 
+  /**
+   * Sends `prompt` and its Enter in one write, so fx reads them together and no skill refresh starts while the
+   * prompt is written (`src/core/skills/skill_runtime.zig` draft_refresh_generation): the prompt waits on its own.
+   */
+  async function sendInOneRead(session: TmuxSession, prompt: string) {
+    await session.sendLiteral(`${prompt}\r`);
+  }
+
   async function sendAndWaitForAdoption(session: TmuxSession, tracePath: string, prompt: string) {
-    await session.sendText(prompt);
+    await sendInOneRead(session, prompt);
     expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_adopted turn_id="), TIMEOUT_MS)).toBe(true);
   }
 
@@ -2061,6 +2069,42 @@ describe("mods change a running fx", () => {
       release();
       held?.locks.release();
       if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt waits on the skill refresh that ran while it was written, so Enter starts no scan and the row never says Loading skills", async () => {
+    // The refresh starts while the composer holds the prompt (`src/core/skills/skill_runtime.zig`
+    // draft_refresh_generation), and the prompt takes it when it is sent.
+    const f = fixture(body => completion(body.model, "draft reply 1"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const scans = () => [...readFileSync(tracePath, "utf8").matchAll(/refresh scan ended generation=(\d+) outcome=ok/g)].map(m => Number(m[1]));
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(await waitForCondition(() => scans().length >= 1, TIMEOUT_MS)).toBe(true);
+      const before = scans().length;
+      const first = f.requests.length;
+
+      await session.sendLiteral("written before Enter");
+      await waitForPane(session, p => p.includes("written before Enter"));
+      expect(await waitForCondition(() => scans().length === before + 1, TIMEOUT_MS)).toBe(true);
+      const draft = scans()[before];
+
+      await session.sendKeys("Enter");
+      // Every frame until the request goes out.
+      const panes: string[] = [];
+      const deadline = Date.now() + TIMEOUT_MS;
+      while (chatMessagesSince(f, first).length === 0 && Date.now() < deadline) panes.push(await session.capturePane());
+      expect(chatMessagesSince(f, first).length).toBe(1);
+      await session.waitForReplyAndTurnEnd("draft reply 1", TIMEOUT_MS);
+
+      expect(readFileSync(tracePath, "utf8")).toMatch(new RegExp(`event=pending_prompt_installed turn_id=\\d+ .*draft_skill_refresh=${draft}\\b`));
+      expect(scans().length).toBe(before + 1);
+      expect(panes.filter(p => p.includes("Loading skills"))).toEqual([]);
+    } finally {
+      if (session) await session.kill();
       f.close();
     }
   }, 90000);
@@ -2200,6 +2244,39 @@ describe("mods change a running fx", () => {
       held?.locks.release();
       if (held) await held.session.kill();
       gateway.stop();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a configured connection's prompt that waits for a skill refresh keeps its credential: a source choice waits, and the prompt reaches its own connection", async () => {
+    // The prompt passed its credential check for the configured connection `local` and waits on screen for its
+    // skill refresh. A source choice for AI Gateway now would replace that credential under it, so it waits, as a
+    // provider switch does (`src/core/app/app_auth_runtime.zig` rejectCredentialChangeForWaitingPrompt). The prompt
+    // then goes to its own connection and never fails for want of that credential (R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      await session.sendText("/provider vercel api-key env");
+      const refused = "Credential switching is unavailable until active and queued work finishes.";
+      expect(await waitForPane(session, p => p.includes(refused) || p.includes("Switched credential to"))).toContain(refused);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      held.locks.release();
+      const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
+      expect(await waitForCondition(sent, TIMEOUT_MS)).toBe(true);
+      await session.waitForComposer(TIMEOUT_MS);
+      const pane = await session.capturePane();
+      expect(pane).not.toContain("configured provider credential required");
+      expect(pane).not.toContain("Switched credential to");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
       f.close();
     }
   }, 90000);
@@ -3022,10 +3099,10 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
 }
 
 describe("mod connections in fx models and fx provider", () => {
-  /** These tests walk the /provider rows, which list Google when it is on, as it was when they were written. */
+  /** These tests walk the /provider rows with mods on. */
   function connectionsFixture(...args: Parameters<typeof createConfiguredProviderFixture>) {
     const f = fixture(...args);
-    Object.assign(f.settings, { experimental: { mods: true, google: true } });
+    Object.assign(f.settings, { experimental: { mods: true } });
     f.save();
     return f;
   }
@@ -3484,7 +3561,7 @@ describe("mod connections in fx models and fx provider", () => {
       await session.sendLiteral("/provider ");
       const list = await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
       // Count the rows above the connection, so a hidden or added built-in
-      // provider, such as Google behind experimental.google, moves no key.
+      // provider moves no key.
       const rows = list.split("\n").map((line) => line.trim()).filter((line) => /^[a-z][\w-]*(\s+·.*)?$/.test(line));
       const localRow = rows.findIndex((line) => /^local\s+·\s+settings/.test(line));
       expect(localRow).toBeGreaterThan(0);
@@ -3558,13 +3635,14 @@ describe("mod connections in fx models and fx provider", () => {
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
-  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  // pgrep exits 1 for no child; any other failure throws.
+  const out = answeredToolRun(spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 }), `pgrep -P ${pid}`).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
 }
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const ps = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }
@@ -3714,7 +3792,7 @@ describe("with experimental.mods off", () => {
       const folder = makeModFolder(f, "glm", glmManifest(f.settings.providers.local.base_url, null));
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
       setModsExperiment(f, false);
-      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true, google: true } }));
+      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true } }));
       const before = f.requests.length;
       const listed = await fxMod(f, ["list"]);
       expect(listed.code).not.toBe(0);

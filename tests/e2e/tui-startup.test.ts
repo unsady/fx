@@ -31,6 +31,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { execFxSync } from "./fx-spawn";
 import { stdoutFrames } from "./render-lab/tape";
@@ -79,7 +80,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 44", 5_000);
+      const pane = await session.waitForText("Commands 45", 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -1178,58 +1179,9 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
   test(
-    "onboarding, /provider, and /login leave Google out while experimental.google is off",
-    async () => {
-      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-google-off-")));
-      const providerRows = (pane: string) => [...pane.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok)\b/gm)].map((match) => match[1]);
-      const base = {
-        AI_GATEWAY_API_KEY: undefined,
-        VERCEL_OIDC_TOKEN: undefined,
-        GEMINI_API_KEY: "gemini-key-that-does-nothing",
-        HOME: home,
-        FX_AUTO_UPGRADE: "0",
-        FX_DISABLE_KEYCHAIN: "1",
-        FX_TEST_SKIP_ONBOARDING: "0",
-      };
-      try {
-        session = await TmuxSession.create({ env: { ...base, USER: "fx-e2e-google-off", FX_NO_OPEN_BROWSER: "1" } });
-        const initial = await session.waitForText("Welcome to fx", TIMEOUT);
-        const choiceRows = initial
-          .split("\n")
-          .map((line) => line.replace(/^\s*›?\s*/, "").trimEnd())
-          .filter((line) => /^(Sign in with|Gemini API key|Add an API key)/.test(line))
-          .map((line) => line.replace(/\s{2,}.*$/, ""));
-        expect(choiceRows).toEqual(["Sign in with Vercel", "Sign in with Codex", "Sign in with Grok", "Add an API key"]);
-        await session.kill();
-
-        session = await TmuxSession.create({ env: base });
-        await session.waitForComposer(TIMEOUT);
-        for (const command of ["/provider", "/login"]) {
-          await session.sendText(command);
-          const picker = await session.waitForPane((pane) => providerRows(pane).includes("grok"), TIMEOUT);
-          expect(providerRows(picker)).toEqual(["vercel", "codex", "grok"]);
-          await session.sendKeys("Escape");
-          await session.sendKeys("C-u");
-          await session.waitForComposer(TIMEOUT);
-        }
-      } finally {
-        if (session) {
-          await session.kill();
-          session = null;
-        }
-        rmSync(home, { recursive: true, force: true });
-      }
-    },
-    60_000,
-  );
-
-  test(
     "/provider opens the inline provider picker columns",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-direct-setup-")));
-      // Google ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }), { mode: 0o600 });
       session = await TmuxSession.create({
         env: {
           AI_GATEWAY_API_KEY: undefined,
@@ -1277,9 +1229,6 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
     "startup shows credential onboarding on the first frame and Escape remains session-only",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-login-onboarding-")));
-      // Google ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }), { mode: 0o600 });
       const env = {
         AI_GATEWAY_API_KEY: undefined,
         VERCEL_OIDC_TOKEN: undefined,
@@ -1335,7 +1284,15 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
   async function startThemedSession(
     root: string,
     themeFiles: Record<string, unknown>,
-    options: { fxTheme?: string; settingsTheme?: string; colorFgBg: string; tape?: string; gateway?: { baseUrl: string; chatUrl: string } },
+    options: {
+      fxTheme?: string;
+      settingsTheme?: string;
+      colorFgBg: string;
+      tape?: string;
+      gateway?: { baseUrl: string; chatUrl: string };
+      /** fx outside tmux in Terminal.app, which redraws its history with RIS. */
+      ris?: boolean;
+    },
   ): Promise<{ pane: string; escapes: string; stderrPath: string }> {
     const home = join(root, "home");
     const stderrPath = join(root, "stderr.log");
@@ -1369,6 +1326,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         COLORTERM: undefined,
         TERM_PROGRAM: "Apple_Terminal",
         FX_RECORD: options.tape,
+        ...(options.ris ? { TMUX: undefined, TMUX_PANE: undefined } : {}),
       },
       stderrPath,
       width: 100,
@@ -1548,6 +1506,48 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         expect(reset).toBeGreaterThan(reply);
         expect(written.indexOf("\x1b]11;", set + 1)).toBe(-1);
         expect(gateway.requests).toHaveLength(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        gateway.stop();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a switch to a theme without colors on a terminal fx resets with RIS gives the terminal its own colors back",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-ris-switch-")));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("HOLLY_REPLY_OK"));
+      try {
+        const tape = join(root, "ris-switch.fxtape");
+        const { stderrPath } = await startThemedSession(
+          root,
+          { "xmas.json": { type: "dark", background: "#0b3d0b", colors: { foreground: "#f4f0e0" } } },
+          { settingsTheme: "xmas", colorFgBg: "15;0", tape, gateway, ris: true },
+        );
+        // tmux keeps OSC 10 and 11 colors over RIS, as xterm, VTE, and kitty do.
+        const paneColors = () =>
+          session!.run(["display-message", "-t", session!.name, "-p", "#{pane_bg}|#{pane_fg}"], { encoding: "utf8" }).trim();
+        // The request proves the profile's gateway reached fx itself.
+        await session!.sendText("deck the halls");
+        await session!.waitForReplyAndTurnEnd("HOLLY_REPLY_OK", 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(paneColors()).toBe("#0b3d0b|#f4f0e0");
+
+        await session!.sendText("/theme fx");
+        await session!.waitForText("theme: fx", 5_000);
+        expect(await waitForCondition(() => paneColors() === "default|default", 5_000)).toBe(true);
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(10_000)).toBe(true);
+        // The switch reset the terminal with RIS, so fx ran outside tmux.
+        const written = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString("latin1");
+        expect(written.indexOf("\x1bc", written.indexOf("\x1b]11;#0b3d0b\x1b\\"))).toBeGreaterThan(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
         gateway.stop();
