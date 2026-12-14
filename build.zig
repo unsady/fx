@@ -754,6 +754,7 @@ fn readGoogleOAuthClientSecretFile(b: *std.Build) []const u8 {
 /// The version a person reads: `app_version` with the fork's `den_build`
 /// from src/main.zig, such as "0.0.17 (den.1)".
 fn readDisplayVersion(b: *std.Build, app_version: []const u8) []const u8 {
+    b.dependOnFileContents(b.path("src/main.zig"));
     const main_path = b.pathJoin(&.{ b.root.sub_path, "src/main.zig" });
     const bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, main_path, b.allocator, .limited(1024 * 1024)) catch
         @panic("could not read src/main.zig to resolve the den build");

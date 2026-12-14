@@ -11,7 +11,7 @@
 //! waits for the download when the cache is older. A refresh that fails keeps
 //! using the older copy for another hour, so an unreachable models.dev does not
 //! hold up every call until its timeout; with no copy the provider lists only
-//! its declared models.
+//! its declared models for that hour.
 
 const std = @import("std");
 const catalog = @import("../core/gateway/model_catalog.zig");
@@ -53,6 +53,7 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) Allocato
     const listed = load(alloc, id, input.cancel_flag) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("gateway", "models_dev catalog unavailable provider={s} error={s}", .{ id, @errorName(err) });
+        if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
         return chat_completions.model_catalog_provider(definition).fetch(alloc, input);
     };
     defer models_dev.free(alloc, listed);
@@ -134,9 +135,16 @@ fn load(alloc: Allocator, id: []const u8, cancel_flag: ?*std.atomic.Value(bool))
 
     const downloaded = download(alloc, id, cancel_flag) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const entry = cached orelse return err;
-        debug_trace.logf("gateway", "models_dev refresh failed provider={s} error={s}; using cached copy", .{ id, @errorName(err) });
         const cancelled = if (cancel_flag) |flag| flag.load(.seq_cst) else false;
+        // An empty copy stands for a failed first download for the hour, so
+        // each one-shot command does not wait for the timeout again.
+        const entry = cached orelse {
+            if (!cancelled) writeCache(alloc, id, "{}") catch |write_err| {
+                if (write_err == error.OutOfMemory) return error.OutOfMemory;
+            };
+            return err;
+        };
+        debug_trace.logf("gateway", "models_dev refresh failed provider={s} error={s}; using cached copy", .{ id, @errorName(err) });
         if (!cancelled) writeCache(alloc, id, entry.models_json) catch |write_err| {
             if (write_err == error.OutOfMemory) return error.OutOfMemory;
             debug_trace.logf("gateway", "models_dev cache not saved provider={s} error={s}", .{ id, @errorName(write_err) });

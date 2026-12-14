@@ -1186,14 +1186,17 @@ pub fn retainToolImages(arena: Allocator, config: Config, call: ToolCall, prepar
 pub fn noteSavedToolImages(arena: Allocator, messages: []const ChatMessage, limit: usize) ![]const ChatMessage {
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
-        const memory = message.tool_result_memory orelse continue;
+        var memory = message.tool_result_memory orelse continue;
         const handle = memory.tool_image_handle orelse continue;
         const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
         // A session saved before the notice moved here has it in its text.
-        if (std.mem.startsWith(u8, message.content orelse "", notice)) continue;
+        const content = message.content orelse "";
+        if (std.mem.startsWith(u8, content, notice)) continue;
         const out = projected orelse try arena.dupe(ChatMessage, messages);
         projected = out;
-        out[index].content = try prependImageNotice(arena, notice, message.content orelse "", limit);
+        out[index].content = try prependImageNotice(arena, notice, content, limit);
+        memory.truncated = memory.truncated or out[index].content.?.len < notice.len + content.len;
+        out[index].tool_result_memory = memory;
     }
     return projected orelse messages;
 }
@@ -1352,6 +1355,8 @@ test "saved tool image handles are named in requests, not in history" {
     try std.testing.expectEqualStrings("<path>a.png</path>", messages[0].content.?);
     const bounded = try noteSavedToolImages(arena, &messages, 40);
     try std.testing.expect(bounded[0].content.?.len <= 40);
+    try std.testing.expect(bounded[0].tool_result_memory.?.truncated);
+    try std.testing.expect(!projected[0].tool_result_memory.?.truncated);
 
     // A session saved with the notice in its text gets it once.
     const saved = [_]ChatMessage{.{ .role = .tool, .content = projected[0].content, .tool_result_memory = .{ .tool_image_handle = "image-result-a" } }};

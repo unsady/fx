@@ -1327,6 +1327,8 @@ pub fn delete(store: *Store, alloc: Allocator, id: []const u8) !void {
         else => return error.InvalidSessionFormat,
     };
     if (created.role != .root) return error.SessionNotFound;
+    // The manager deletes the children before it finds the root locked.
+    if (try store.manager.isBusy(id)) return error.Busy;
     try store.manager.delete(id);
     store.removeFiles(id, "deleted");
 }
