@@ -74,7 +74,7 @@ comptime {
 }
 
 const shell_base_description =
-    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. In zsh, quote globs meant for another program.";
+    "Run a shell command. Give each run a description. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. In zsh, quote globs meant for another program.";
 const shell_file_tools_sentence =
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
@@ -989,9 +989,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "66d923a3030659ca9b0193a8d496608fce82cbb70867807a9ee18265a393ab65"
+            "65468790462bc8ff110f88744114a58aa8ec8bb5b79f4f771b5e204b0d74288e"
         else
-            "be77033a9c47e09a74e7da8af8890ef381c7dfde8d8e8c4945d432e9aef6b9f8",
+            "9c72d480f6603db5b86f72a37993abb90236ddeea1b4ed0289119af1b0b9ca95",
         &actual_hex,
     );
 }
