@@ -859,6 +859,7 @@ describe("fx ask presentation", () => {
     expect(Object.keys(shellSchema?.properties ?? {})).toEqual([
       "action",
       "command",
+      "description",
       "cwd",
       "profile",
       "yield_time_ms",

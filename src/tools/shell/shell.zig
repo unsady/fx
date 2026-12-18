@@ -62,6 +62,7 @@ pub const ShellInput = struct {
 pub const Input = struct {
     action: Action,
     command: ?[]const u8 = null,
+    description: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     profile: ?command_environment.Profile = null,
     shell: ?ShellInput = null,
@@ -87,7 +88,7 @@ pub const ActionFieldContract = struct {
     conflicts: []const tool_result_errors.TerminalActionFieldConflict = &.{},
 };
 
-const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" };
+const run_fields = [_][]const u8{ "action", "command", "description", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" };
 const run_fields_with_runner = run_fields ++ [_][]const u8{runner_key};
 
 fn runFields(runner_field: bool) []const []const u8 {
@@ -3504,7 +3505,7 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 test "shell action fields are closed and command authority covers every run" {
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" },
+        &.{ "action", "command", "description", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" },
         actionFieldContract(.run).allowed,
     );
     try std.testing.expectEqualSlices(

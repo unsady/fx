@@ -59,10 +59,11 @@ afterAll(() => {
 // The `shell` schema a surface advertises, as property names in order.
 // `fx ask --no-save` gets the process-only form; the TUI and ACP get the full form.
 // The runner field comes last in both when it is on.
-const ASK_KEYS = ["action", "command", "cwd", "profile", "yield_time_ms", "timeout_ms", "session_id", "force"];
+const ASK_KEYS = ["action", "command", "description", "cwd", "profile", "yield_time_ms", "timeout_ms", "session_id", "force"];
 const FULL_KEYS = [
   "action",
   "command",
+  "description",
   "cwd",
   "profile",
   "shell",
@@ -663,6 +664,7 @@ describe("phase 2 attacks on the runner field", () => {
     expect(Object.keys(schema?.properties ?? {})).toEqual([
       "action",
       "command",
+      "description",
       "cwd",
       "profile",
       "shell",

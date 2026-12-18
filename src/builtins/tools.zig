@@ -101,6 +101,7 @@ const shell_executable_schema = model_tool_schema.ObjectSchemaSpec{
 const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "run", "interact", "stop" } } },
     .{ .name = "command", .json_type = .string, .description = "For run." },
+    .{ .name = "description", .json_type = .string, .description = "For run: what the command does, for the user, in their language, up to 30 characters, such as \"Saving notes\"." },
     .{ .name = "cwd", .json_type = .string, .description = "For run. Defaults to the workspace." },
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
@@ -119,10 +120,11 @@ const shell_process_properties = [_]model_tool_schema.Property{
     shell_properties[1],
     shell_properties[2],
     shell_properties[3],
-    shell_properties[6],
+    shell_properties[4],
     shell_properties[7],
-    shell_properties[9],
-    shell_properties[11],
+    shell_properties[8],
+    shell_properties[10],
+    shell_properties[12],
 };
 
 const packed_schemas = model_tool_schema.packMany(.{
@@ -987,7 +989,7 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "d924d0646fde4940f5fd973b78d8ee5d01a49d27fbb0ffb1f44f915bfe0364f7"
+            "66d923a3030659ca9b0193a8d496608fce82cbb70867807a9ee18265a393ab65"
         else
             "be77033a9c47e09a74e7da8af8890ef381c7dfde8d8e8c4945d432e9aef6b9f8",
         &actual_hex,
