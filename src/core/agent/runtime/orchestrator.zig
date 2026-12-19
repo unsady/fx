@@ -11389,7 +11389,8 @@ fn processQueuedPromptLoop(
                 if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
+                // A provider that keeps the conversation compacts it itself.
+                const wants_compaction = !config.provider_capabilities.keeps_conversation and has_new_compactable_context and (overflow_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
                 compactor.traceEventIf(
                     wants_compaction,
                     step_ctx,

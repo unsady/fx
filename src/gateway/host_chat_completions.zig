@@ -27,9 +27,10 @@ pub const Context = struct {
         }
         // The host owns the network: the engine cannot read the host's
         // environment for a header, ask the server for its model list on a
-        // connection of its own, or bound the host's fetch.
+        // connection of its own, or bound the host's fetch; a server that
+        // keeps the conversation needs the engine's own transport.
         const only = registry.definitions[0];
-        if (only.protocol != .@"openai-chat-completions" or only.headers.len != 0 or only.fetch_models or !std.meta.eql(only.timeouts, definitions.Timeouts{})) {
+        if (only.protocol != .@"openai-chat-completions" or only.headers.len != 0 or only.fetch_models or only.keeps_conversation or !std.meta.eql(only.timeouts, definitions.Timeouts{})) {
             return error.InvalidConfiguredProvider;
         }
         return .{ .transport = transport, .registry = registry };

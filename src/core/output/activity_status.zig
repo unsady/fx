@@ -72,6 +72,7 @@ pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u
             switch (err) {
                 error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return "Compaction was not started. Check authentication and try /compact again.",
                 error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
+                error.ProviderKeepsConversation => return "This provider keeps the conversation and compacts it itself; fx cannot compact it.",
                 else => {},
             }
         }
@@ -86,6 +87,13 @@ pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u
         else
             "Compaction failed. Try /compact again.",
     };
+}
+
+test "compaction feedback says a provider that keeps the conversation compacts it itself" {
+    try std.testing.expectEqualStrings(
+        "This provider keeps the conversation and compacts it itself; fx cannot compact it.",
+        compactionFeedbackLabel(compaction_activity.failure(error.ProviderKeepsConversation, .preparation, false)),
+    );
 }
 
 test "compaction feedback distinguishes authentication and capacity from other setup failures" {

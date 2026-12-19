@@ -1724,6 +1724,9 @@ pub fn Runtime(comptime App: type) type {
                 deps.agent_stream_provider = bundle.agent_stream_or_unavailable();
                 break :blk bundle.capabilities;
             } else .{};
+            // A provider that keeps the conversation compacts it itself:
+            // fx has nothing of its own to compact.
+            if (provider_capabilities.keeps_conversation) return error.ProviderKeepsConversation;
             // A model whose provider writes the compaction block compacts
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.

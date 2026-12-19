@@ -193,6 +193,12 @@ pub const Definition = struct {
     /// the settings turn it on, so fx never probes a server on its own
     /// (`tests/tla/configured_provider/ConfiguredCatalog.tla` NoRequestWhenOff).
     fetch_models: bool = false,
+    /// The server keeps each agent conversation itself, as den's Claude
+    /// bridge does. An agent request then names its session in a `session`
+    /// field and sends only the messages after `from`, the count the server
+    /// already took, and fx does not compact the conversation: the server
+    /// does.
+    keeps_conversation: bool = false,
     /// Metadata for every model on the connection that does not set a field
     /// itself, including one the settings do not declare. Its `id` is empty.
     model_defaults: ?ModelMetadata = null,
@@ -532,7 +538,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
     // A mod is new, so it has no old connection to keep: fx's later own
     // providers are refused like the first ones, not skipped with a warning.
     if (mod_source != null and is_late_reserved_id(id)) return error.ReservedProviderId;
-    try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata", "models_dev" }, at);
+    try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "keeps_conversation", "model_defaults", "model_metadata", "models_dev" }, at);
     enter(at, "protocol");
     const protocol_name = try required(value, "protocol");
     if (protocol_name != .string) return error.InvalidProtocol;
@@ -558,6 +564,14 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         enter(at, "fetch_models");
         if (fetch != .bool) return error.InvalidConnectionOption;
         fetch_models = fetch.bool;
+        leave(at);
+    }
+    var keeps_conversation = false;
+    if (value.object.get("keeps_conversation")) |keeps| {
+        enter(at, "keeps_conversation");
+        if (keeps != .bool) return error.InvalidConnectionOption;
+        if (keeps.bool and protocol != .@"openai-chat-completions") return error.InvalidConnectionOption;
+        keeps_conversation = keeps.bool;
         leave(at);
     }
     var models_dev: ?[]const u8 = null;
@@ -592,6 +606,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         .headers = headers,
         .timeouts = timeouts,
         .fetch_models = fetch_models,
+        .keeps_conversation = keeps_conversation,
         .model_defaults = model_defaults,
         .model_metadata = model_metadata,
         .models_dev = models_dev,
@@ -1432,7 +1447,7 @@ test "configured provider validation failures release earlier definitions and mo
 
 const test_options_json =
     \\{"router":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"bearer","env":"ROUTER_KEY"},
-    \\"title_model":"small/title","vision_model":"small/vision","fetch_models":true,
+    \\"title_model":"small/title","vision_model":"small/vision","fetch_models":true,"keeps_conversation":true,
     \\"headers":{"X-Org":{"env":"ROUTER_ORG"},"x-trace":{"env":"_TRACE","optional":true}},
     \\"timeouts":{"connect_ms":1,"first_response_ms":600000,"stall_ms":86400000},
     \\"model_defaults":{"context_window":65536,"supports_tool_use":true,"request":{"top_p":0.9},"reasoning_efforts":{"low":{"reasoning_effort":"low"}}},
@@ -1449,6 +1464,7 @@ test "configured provider reads connection options, request fields, and effort l
     try std.testing.expectEqualStrings("small/title", router.title_model.?);
     try std.testing.expectEqualStrings("small/vision", router.vision_model.?);
     try std.testing.expect(router.fetch_models);
+    try std.testing.expect(router.keeps_conversation);
     try std.testing.expectEqual(@as(usize, 2), router.headers.len);
     try std.testing.expectEqualStrings("X-Org", router.headers[0].name);
     try std.testing.expectEqualStrings("ROUTER_ORG", router.headers[0].env);
@@ -1599,6 +1615,7 @@ test "configured provider refuses fx's own fields and headers, and malformed opt
         .{ .json = "\"timeouts\":{\"total_ms\":1}", .err = error.UnknownField, .path = "local.timeouts.total_ms" },
         .{ .json = "\"fetch_models\":\"yes\"", .err = error.InvalidConnectionOption, .path = "local.fetch_models" },
         .{ .json = "\"fetch_models\":null", .err = error.InvalidConnectionOption, .path = "local.fetch_models" },
+        .{ .json = "\"keeps_conversation\":1", .err = error.InvalidConnectionOption, .path = "local.keeps_conversation" },
         .{ .json = "\"title_model\":\"\"", .err = error.InvalidModelId, .path = "local.title_model" },
         .{ .json = "\"vision_model\":7", .err = error.InvalidModelId, .path = "local.vision_model" },
         .{ .json = "\"tool_choice_mode\":\"always\"", .err = error.InvalidToolChoiceMode, .path = "local.tool_choice_mode" },

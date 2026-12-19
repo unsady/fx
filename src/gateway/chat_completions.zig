@@ -31,7 +31,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     return .{
         // The image fallback asks the connection's own vision model, so it
         // is on only when the settings name one.
-        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model },
+        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .keeps_conversation = definition.keeps_conversation },
         .title_model = definition.title_model,
         // Each protocol sends signed or encrypted reasoning back, so a model
         // that binds it does here too.
@@ -289,7 +289,158 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !st
     const payload = request.prepared_request_body orelse try build(raw, alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     const definition = definition_at(raw);
+    if (definition.keeps_conversation and request.purpose == .agent) return streamKept(alloc, definition, request, payload);
     return transport.send(alloc, definition, request, payload, consumer(definition.protocol));
+}
+
+/// What a server that keeps the conversation took of each session: the
+/// messages of the session's last request it answered, their count and a
+/// digest of them. A request that fails takes none, so the next one sends
+/// them again.
+const Taken = struct {
+    mutex: std.Io.Mutex = .init,
+    entries: std.StringHashMapUnmanaged(Prefix) = .empty,
+
+    fn get(self: *Taken, session: []const u8) Prefix {
+        const lock_io = io.getIo();
+        self.mutex.lockUncancelable(lock_io);
+        defer self.mutex.unlock(lock_io);
+        return self.entries.get(session) orelse .{};
+    }
+
+    fn put(self: *Taken, session: []const u8, prefix: Prefix) Allocator.Error!void {
+        const lock_io = io.getIo();
+        self.mutex.lockUncancelable(lock_io);
+        defer self.mutex.unlock(lock_io);
+        const entry = try self.entries.getOrPut(std.heap.c_allocator, session);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = std.heap.c_allocator.dupe(u8, session) catch |err| {
+                self.entries.removeByPtr(entry.key_ptr);
+                return err;
+            };
+        }
+        entry.value_ptr.* = prefix;
+    }
+};
+
+/// The first `count` messages of a conversation, past the system's.
+const Prefix = struct {
+    count: usize = 0,
+    digest: [32]u8 = @splat(0),
+};
+
+var taken: Taken = .{};
+
+/// Sends an agent request to a server that keeps the conversation: it names
+/// the session, and its parent for a subagent, and leaves out the messages
+/// the server already took, saying how many in `from`.
+fn streamKept(alloc: Allocator, definition: *const definitions.Definition, request: streams.ModelRequest, payload: []const u8) !streams.Result {
+    const session = request.session_id orelse return error.ConversationNeedsSession;
+    if (session.len == 0) return error.ConversationNeedsSession;
+    const parent = if (request.agent_trace) |trace| trace.parent_session_id else null;
+    const kept = try keptBody(alloc, payload, session, parent, taken.get(session));
+    defer alloc.free(kept.body);
+    const result = try transport.send(alloc, definition, request, kept.body, consumer(definition.protocol));
+    if (result == .completed) try taken.put(session, kept.prefix);
+    return result;
+}
+
+const KeptBody = struct {
+    body: []u8,
+    /// The conversation's messages in the whole request, past the system's.
+    prefix: Prefix,
+};
+
+/// `payload` with `session`, `parent_session` and `from` added and the
+/// messages the server took, past the system's, left out. A conversation
+/// that no longer begins with them, such as one fx cut to fit, goes whole.
+/// Caller owns the body.
+fn keptBody(alloc: Allocator, payload: []const u8, session: []const u8, parent: ?[]const u8, took: Prefix) !KeptBody {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{ .parse_numbers = false, .max_value_len = payload.len });
+    if (root != .object) return error.InvalidProviderPrompt;
+    const listed = root.object.get("messages") orelse return error.InvalidProviderPrompt;
+    if (listed != .array) return error.InvalidProviderPrompt;
+
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var count: usize = 0;
+    var matches = took.count == 0;
+    for (listed.array.items) |message| {
+        if (isSystem(message)) continue;
+        var one: std.Io.Writer.Allocating = .init(arena);
+        std.json.Stringify.value(message, .{}, &one.writer) catch return error.OutOfMemory;
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, one.written().len, .little);
+        hash.update(&length);
+        hash.update(one.written());
+        count += 1;
+        if (count == took.count) {
+            var at = hash;
+            matches = std.mem.eql(u8, &at.finalResult(), &took.digest);
+        }
+    }
+    const skip = if (matches and took.count < count) took.count else 0;
+    var messages = std.json.Array.init(arena);
+    var seen: usize = 0;
+    for (listed.array.items) |message| {
+        if (!isSystem(message)) {
+            seen += 1;
+            if (seen <= skip) continue;
+        }
+        try messages.append(message);
+    }
+    try root.object.put(arena, "messages", .{ .array = messages });
+    try root.object.put(arena, "session", .{ .string = session });
+    if (parent) |id| try root.object.put(arena, "parent_session", .{ .string = id });
+    try root.object.put(arena, "from", .{ .integer = @intCast(skip) });
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    std.json.Stringify.value(root, .{}, &out.writer) catch return error.OutOfMemory;
+    return .{ .body = try out.toOwnedSlice(), .prefix = .{ .count = count, .digest = hash.finalResult() } };
+}
+
+fn isSystem(message: std.json.Value) bool {
+    if (message != .object) return false;
+    const role = message.object.get("role") orelse return false;
+    if (role != .string) return false;
+    return std.mem.eql(u8, role.string, "system") or std.mem.eql(u8, role.string, "developer");
+}
+
+test "a kept conversation sends its session and only the messages after from" {
+    const alloc = std.testing.allocator;
+    const first_payload =
+        \\{"model":"opus","messages":[{"role":"system","content":"rules"},{"role":"user","content":"one"},{"role":"assistant","content":"two"}],"max_tokens":1.5e3}
+    ;
+    const first = try keptBody(alloc, first_payload, "s1", null, .{});
+    defer alloc.free(first.body);
+    try std.testing.expectEqual(@as(usize, 2), first.prefix.count);
+    try std.testing.expectEqualStrings(
+        \\{"model":"opus","messages":[{"role":"system","content":"rules"},{"role":"user","content":"one"},{"role":"assistant","content":"two"}],"max_tokens":1.5e3,"session":"s1","from":0}
+    , first.body);
+
+    const payload =
+        \\{"model":"opus","messages":[{"role":"system","content":"rules"},{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}],"max_tokens":1.5e3}
+    ;
+    const later = try keptBody(alloc, payload, "child", "s1", first.prefix);
+    defer alloc.free(later.body);
+    try std.testing.expectEqualStrings(
+        \\{"model":"opus","messages":[{"role":"system","content":"rules"},{"role":"user","content":"three"}],"max_tokens":1.5e3,"session":"child","parent_session":"s1","from":2}
+    , later.body);
+
+    // A conversation that no longer begins with what the server took goes
+    // whole: fx cut it, or it is shorter.
+    const cut =
+        \\{"model":"opus","messages":[{"role":"user","content":"two"},{"role":"assistant","content":"x"},{"role":"user","content":"three"}]}
+    ;
+    const whole = try keptBody(alloc, cut, "s1", null, first.prefix);
+    defer alloc.free(whole.body);
+    try std.testing.expect(std.mem.find(u8, whole.body, "\"from\":0") != null);
+    const shorter = try keptBody(alloc, payload, "s1", null, later.prefix);
+    defer alloc.free(shorter.body);
+    try std.testing.expect(std.mem.find(u8, shorter.body, "\"from\":0") != null);
 }
 
 /// Parses a successful streamed Chat Completions reply from `reader`,

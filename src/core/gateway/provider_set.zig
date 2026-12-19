@@ -31,6 +31,9 @@ pub const Bundle = struct {
         /// Only then is a subagent model override checked against the catalog
         /// before the child starts; otherwise the override passes through.
         authoritative_model_catalog: bool = false,
+        /// Whether the provider keeps each agent conversation itself and
+        /// compacts it on its own, so fx never compacts one.
+        keeps_conversation: bool = false,
     };
 
     capabilities: Capabilities = .{},
