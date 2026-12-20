@@ -2991,7 +2991,7 @@ fn appendHistoryRangeChatMessages(
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
                     const calls = try alloc.alloc(core_types.ToolCall, 1);
                     calls[0] = try core_types.dupeToolCall(alloc, tool_call);
-                    try messages.append(alloc, .{ .role = .assistant, .content = assistant_content, .tool_calls = calls, .interruption_note = true });
+                    try messages.append(alloc, .{ .role = .assistant, .content = assistant_content, .tool_calls = calls });
                     const tool_output = try formatInterruptedToolOutput(alloc, entry);
                     try messages.append(alloc, .{
                         .role = .tool,
@@ -2999,7 +2999,6 @@ fn appendHistoryRangeChatMessages(
                         .tool_call_id = tool_call.id,
                         .tool_name = tool_call.name,
                         .tool_result_status = .failure,
-                        .interruption_note = true,
                         .tool_result_memory = .{
                             .output_bytes = tool_output.len,
                             .stored_output_bytes = tool_output.len,
@@ -3009,17 +3008,17 @@ fn appendHistoryRangeChatMessages(
                 } else if (interrupted_projection == .steering_continuation) {
                     if (entry.assistant) |assistant| {
                         if (assistant.len > 0) {
-                            try messages.append(alloc, .{ .role = .assistant, .content = assistant, .interruption_note = true });
+                            try messages.append(alloc, .{ .role = .assistant, .content = assistant });
                         }
                     }
                 } else {
                     const assistant_content = try formatInterruptedAssistantClosedContent(alloc, entry);
-                    try messages.append(alloc, .{ .role = .assistant, .content = assistant_content, .interruption_note = true });
+                    try messages.append(alloc, .{ .role = .assistant, .content = assistant_content });
                 }
                 if (interrupted_projection == .steering_continuation) continue;
                 const text = try formatInterruptedHistoryContext(alloc, entry);
                 errdefer alloc.free(text);
-                try messages.append(alloc, .{ .role = .user, .content = text, .interruption_note = true });
+                try messages.append(alloc, .{ .role = .user, .content = text });
             },
         }
     }
@@ -3967,10 +3966,6 @@ test "completed-tool interrupted history projects summary before marker" {
     try std.testing.expectEqualStrings("Interrupted by user after completing 2 tool calls: glob_files, glob_files.", chat_messages.items[1].content.?);
     try std.testing.expectEqual(core_types.ChatRole.user, chat_messages.items[2].role);
     try std.testing.expect(std.mem.find(u8, chat_messages.items[2].content.?, "<turn_aborted>") != null);
-    // Only the user's own words are not fx's account of the interruption.
-    try std.testing.expect(!chat_messages.items[0].interruption_note);
-    try std.testing.expect(chat_messages.items[1].interruption_note);
-    try std.testing.expect(chat_messages.items[2].interruption_note);
 }
 
 test "two interrupted text turns project in order with partial assistant text" {
