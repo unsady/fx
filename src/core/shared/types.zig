@@ -2595,6 +2595,11 @@ pub const ChatMessage = struct {
     /// them as the user's words (`isStoredUserAnswer`). Never saved or sent
     /// to a provider.
     stored_user_answer: bool = false,
+    /// fx's own account of a turn that was interrupted: its closing text,
+    /// the call that was stopped with its notice, or the note that the turn
+    /// ended. A provider that keeps the conversation holds the interruption
+    /// itself and gets none of them. Never saved.
+    interruption_note: bool = false,
 };
 
 /// The tool that asks the user questions.

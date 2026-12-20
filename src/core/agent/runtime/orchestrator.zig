@@ -10442,6 +10442,31 @@ const ToolCallScope = struct {
     }
 };
 
+/// `messages` without fx's own account of interrupted turns. Borrows the
+/// messages; the slice is `arena`'s.
+fn withoutInterruptionNotes(arena: Allocator, messages: []const types.ChatMessage) Allocator.Error![]const types.ChatMessage {
+    var kept: std.ArrayList(types.ChatMessage) = .empty;
+    for (messages) |message| {
+        if (!message.interruption_note) try kept.append(arena, message);
+    }
+    return kept.items;
+}
+
+test "a provider that keeps the conversation gets no account of an interrupted turn" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "run it" },
+        .{ .role = .assistant, .content = "Interrupted by user after completing 1 tool call: shell.", .interruption_note = true },
+        .{ .role = .user, .content = "<turn_aborted>", .interruption_note = true },
+        .{ .role = .user, .content = "go on" },
+    };
+    const kept = try withoutInterruptionNotes(arena_state.allocator(), &messages);
+    try std.testing.expectEqual(@as(usize, 2), kept.len);
+    try std.testing.expectEqualStrings("run it", kept[0].content.?);
+    try std.testing.expectEqualStrings("go on", kept[1].content.?);
+}
+
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -11317,6 +11342,11 @@ fn processQueuedPromptLoop(
                 .max_output_tokens = stepOutputTokens(request_capabilities, cut_reply_output_tokens),
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
+            // A provider that keeps the conversation holds an interrupted
+            // turn itself.
+            if (config.provider_capabilities.keeps_conversation) {
+                request_data.messages = try withoutInterruptionNotes(overlay_arena, request_data.messages);
+            }
             // The request re-sends every image the session keeps, and
             // building it whole would hold all of them, encoded, at once.
             // Images that pass every limit by their own size leave before the
