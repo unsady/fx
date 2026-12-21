@@ -298,7 +298,10 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !st
     const payload = request.prepared_request_body orelse try build(raw, alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     const definition = definition_at(raw);
-    if (definition.keeps_conversation and request.purpose == .agent) return streamKept(alloc, definition, request, payload);
+    if (definition.keeps_conversation and request.purpose == .agent) {
+        // An unsaved run has no session to keep, so it sends every request whole.
+        if (request.session_id) |session| if (session.len > 0) return streamKept(alloc, definition, request, session, payload);
+    }
     return transport.send(alloc, definition, request, payload, consumer(definition.protocol));
 }
 
@@ -343,14 +346,15 @@ var taken: Taken = .{};
 /// Sends an agent request to a server that keeps the conversation: it names
 /// the session, and its parent for a subagent, and leaves out the messages
 /// the server already took, saying how many in `from`.
-fn streamKept(alloc: Allocator, definition: *const definitions.Definition, request: streams.ModelRequest, payload: []const u8) !streams.Result {
-    const session = request.session_id orelse return error.ConversationNeedsSession;
-    if (session.len == 0) return error.ConversationNeedsSession;
+fn streamKept(alloc: Allocator, definition: *const definitions.Definition, request: streams.ModelRequest, session: []const u8, payload: []const u8) !streams.Result {
+    // Another connection has taken nothing of the session.
+    const key = try std.mem.concat(alloc, u8, &.{ &definition.binding_identity(), session });
+    defer alloc.free(key);
     const parent = if (request.agent_trace) |trace| trace.parent_session_id else null;
-    const kept = try keptBody(alloc, payload, session, parent, taken.get(session));
+    const kept = try keptBody(alloc, payload, session, parent, taken.get(key));
     defer alloc.free(kept.body);
     const result = try transport.send(alloc, definition, request, kept.body, consumer(definition.protocol));
-    if (result == .completed) try taken.put(session, kept.prefix);
+    if (result == .completed) try taken.put(key, kept.prefix);
     return result;
 }
 
@@ -734,6 +738,7 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     review_stream.trace_name = state.definition.id;
     const sent = gateway_step.streamModelCompletion(review_stream, alloc, .{
         .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source } },
+        .purpose = .permission_review,
         .session_id = &state.session_id,
         .model = model,
         .retry_count = 1,

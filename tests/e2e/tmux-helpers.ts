@@ -40,6 +40,8 @@ export function expectedBuild() {
   const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
   const version = source.match(/pub const version = "([^"]+)";/)?.[1];
   if (!version) throw new Error("src/version.zig version declaration not found");
+  const denBuild = readFileSync(join(REPO_ROOT, "src/main.zig"), "utf8").match(/pub const den_build = "([^"]+)";/)?.[1];
+  if (!denBuild) throw new Error("src/main.zig den_build declaration not found");
   const revision = buildChannel === "dev"
     ? execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim()
     : "";
@@ -47,7 +49,8 @@ export function expectedBuild() {
   return {
     version,
     cli: revision ? `${label} (dev)` : label,
-    banner: revision ? `${label} [dev]` : label,
+    // The fork's build shows beside the version (`display_version` in build.zig).
+    banner: revision ? `${label} [dev]` : `${label} (${denBuild})`,
     upgrade: revision ? `dev ${revision} (v${version}) (changes)` : `v${version} (notes)`,
     notes: revision ? `https://github.com/vercel-labs/fx/commit/${revision}` : `https://fx.sh/changelog#v${version}`,
     linkLabel: revision ? "changes" : "notes",

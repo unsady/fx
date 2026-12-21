@@ -138,7 +138,6 @@ pub fn parse(alloc: Allocator, models_json: []const u8) Error![]const Model {
 
     var iterator = parsed.value.object.iterator();
     while (iterator.next()) |entry| {
-        if (models.items.len == max_models) break;
         const model = entry.value_ptr.*;
         if (model != .object or !usable(entry.key_ptr.*, model)) continue;
         try models.ensureUnusedCapacity(alloc, 1);
@@ -162,6 +161,12 @@ pub fn parse(alloc: Allocator, models_json: []const u8) Error![]const Model {
     // models.dev does not keep its order between downloads, so the model
     // menu would reshuffle after every refresh.
     sort_utils.sort(Model, models.items, {}, idBefore);
+    // Cut only once sorted, so every download keeps the same models.
+    while (models.items.len > max_models) {
+        const model = models.pop().?;
+        alloc.free(model.id);
+        alloc.free(model.reasoning_efforts);
+    }
     return models.toOwnedSlice(alloc);
 }
 
@@ -236,7 +241,9 @@ fn reasoningEfforts(alloc: Allocator, model: std.json.Value) Allocator.Error![]c
 /// declared field overrides the catalog's, a declared limit replaces both of
 /// the catalog's limits, and a declared model the catalog lacks is added after
 /// the catalog's models. Caller owns the result; free it with `free`.
-pub fn merge(alloc: Allocator, catalog: []const Model, declared: []const ModelMetadata) Allocator.Error![]const Model {
+/// `catalog_efforts` is false for a protocol that cannot send the catalog's
+/// levels, which then leaves only declared ones.
+pub fn merge(alloc: Allocator, catalog: []const Model, declared: []const ModelMetadata, catalog_efforts: bool) Allocator.Error![]const Model {
     var models: std.ArrayList(Model) = .empty;
     errdefer {
         for (models.items) |model| {
@@ -251,7 +258,9 @@ pub fn merge(alloc: Allocator, catalog: []const Model, declared: []const ModelMe
         const own = for (declared) |own| {
             if (std.mem.eql(u8, own.id, listed.id)) break own;
         } else null;
-        models.appendAssumeCapacity(try overlay(alloc, listed, own));
+        var base = listed;
+        if (!catalog_efforts) base.reasoning_efforts = &.{};
+        models.appendAssumeCapacity(try overlay(alloc, base, own));
     }
     for (declared) |own| {
         for (catalog) |listed| {
@@ -368,7 +377,7 @@ test "models.dev merge lets declared metadata override and add models" {
     const catalog = try parse(alloc, provider.models_json);
     defer free(alloc, catalog);
 
-    const merged = try merge(alloc, catalog, declared_registry.get("local").?.model_metadata);
+    const merged = try merge(alloc, catalog, declared_registry.get("local").?.model_metadata, true);
     defer free(alloc, merged);
     try std.testing.expectEqual(@as(usize, 6), merged.len);
     const flash = merged[3];
@@ -394,7 +403,7 @@ test "models.dev parse and merge release memory on allocation failure" {
                 \\{"local":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"},"model_metadata":{"deepseek-v4.1-flash":{"reasoning_efforts":["high"]},"private":{}}}}
             );
             defer declared.deinit(alloc);
-            const merged = try merge(alloc, catalog, declared.get("local").?.model_metadata);
+            const merged = try merge(alloc, catalog, declared.get("local").?.model_metadata, true);
             free(alloc, merged);
         }
     };

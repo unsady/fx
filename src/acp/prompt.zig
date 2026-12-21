@@ -2462,6 +2462,12 @@ fn handleManualCompact(
     if (session.session_rt.historyLen() == 0) {
         return noContextToCompactOutcome(session);
     }
+    if (state.cfg.provider_set.select(session.provider).capabilities.keeps_conversation) {
+        return .{ .rpc_error = .{
+            .code = ErrorCode.invalid_request,
+            .message = "This provider keeps the conversation and compacts it itself; fx cannot compact it.",
+        } };
+    }
 
     session.pending_prompt_id = msg.id;
     defer session.pending_prompt_id = null;

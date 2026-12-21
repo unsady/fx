@@ -58,7 +58,17 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) Allocato
     };
     defer models_dev.free(alloc, listed);
 
-    const merged = try models_dev.merge(alloc, listed, definition.model_metadata);
+    // What a request for each model goes by: its own settings over
+    // `model_defaults`, as `metadata_for` gives them.
+    var declared: std.ArrayList(definitions.ModelMetadata) = .empty;
+    defer declared.deinit(alloc);
+    for (definition.model_metadata) |own| try declared.append(alloc, definition.metadata_for(own.id).?);
+    if (definition.model_defaults != null) for (listed) |model| {
+        if (definition.model(model.id) != null) continue;
+        if (definition.metadata_for(model.id)) |defaults| try declared.append(alloc, defaults);
+    };
+
+    const merged = try models_dev.merge(alloc, listed, declared.items, definition.protocol == .@"openai-chat-completions");
     defer models_dev.free(alloc, merged);
     return .{ .catalog = try entries(alloc, merged) };
 }

@@ -230,7 +230,11 @@ fn writeParsedCall(
     try out.writeAll("json\x00");
     try out.writeAll(name);
     try out.writeAll("\x00");
-    try writeSortedJson(arena, out, arguments);
+    var identity = arguments;
+    // A run's description is words for the user: the same command said in
+    // other words is the same call.
+    if (identity == .object and std.mem.eql(u8, name, "shell")) _ = identity.object.orderedRemove("description");
+    try writeSortedJson(arena, out, identity);
     try out.flush();
 }
 

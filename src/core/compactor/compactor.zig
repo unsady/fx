@@ -1038,7 +1038,11 @@ test "a message fx sent the model on its own is a note for the summary, never th
 /// `read_tool_result` page, for one, keeps its whole output only there.
 fn savedOutputHandle(memory: ?types.ToolResultMemory, content: []const u8) []const u8 {
     const saved = memory orelse return "";
-    const handle = saved.output_handle orelse return "";
+    const handle = saved.output_handle orelse {
+        // The text never names saved images; requests do (`noteSavedToolImages`).
+        const images = saved.tool_image_handle orelse return "";
+        return if (std.mem.find(u8, content, images) == null) images else "";
+    };
     if (!saved.truncated or std.mem.find(u8, content, handle) != null) return "";
     return handle;
 }
@@ -1051,6 +1055,7 @@ test "a clipped result keeps the handle of its saved whole output" {
     try std.testing.expectEqualStrings("", savedOutputHandle(.{ .output_handle = handle }, "whole text"));
     try std.testing.expectEqualStrings("", savedOutputHandle(clipped_page, "preview; full result: " ++ handle));
     try std.testing.expectEqualStrings("", savedOutputHandle(null, "no memory"));
+    try std.testing.expectEqualStrings("image-result-a", savedOutputHandle(.{ .tool_image_handle = "image-result-a" }, "<path>a.png</path>"));
 }
 
 test "an unreadable checkpoint numbers new turns, tool calls and ledgers after the saved ones" {

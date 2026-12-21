@@ -2587,35 +2587,38 @@ pub const Session = struct {
         return self;
     }
 
+    /// Fails unless a new session can take `chosen_id`. `openNew` touches no
+    /// disk, so a saved session with the id is looked for here, before the
+    /// first append would find it.
+    pub fn checkChosenId(alloc: Allocator, store: *Store, chosen_id: []const u8) !void {
+        if (store.manager.peek(alloc, chosen_id)) |found| {
+            var peeked = found;
+            peeked.deinit(alloc);
+            return error.SessionIdTaken;
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.InvalidArgument, error.OutOfMemory => |e| return e,
+            error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.Exists => return error.SessionIdTaken,
+            else => {
+                debug_trace.logf("convert", "action=IdUnchecked session={s} err={s}", .{ chosen_id, @errorName(err) });
+                return error.SessionStoreUnavailable;
+            },
+        }
+        const taken = v1_conversion.hasFolder(store.home, chosen_id) catch |err| {
+            debug_trace.logf("convert", "action=IdUnchecked session={s} err={s}", .{ chosen_id, @errorName(err) });
+            return error.SessionStoreUnavailable;
+        };
+        if (taken) return error.SessionIdTaken;
+    }
+
     /// A new session whose id no v1 folder has, so it never hides a session
     /// still to convert (`tests/tla/session_manager/V1Conversion.tla` NoShadow). `openNew` touches
     /// no disk, so a taken id costs one more try; a chosen one that is taken
     /// fails.
     fn newHandle(alloc: Allocator, store: *Store, workspace: []const u8, host: Host, chosen: ?[]const u8) !sm.Session {
         if (chosen) |chosen_id| {
-            // `openNew` touches no disk, so a saved session with the id is
-            // looked for here, before the first append would find it.
-            if (store.manager.peek(alloc, chosen_id)) |found| {
-                var peeked = found;
-                peeked.deinit(alloc);
-                return error.SessionIdTaken;
-            } else |err| switch (err) {
-                error.NotFound => {},
-                error.InvalidArgument, error.OutOfMemory => |e| return e,
-                error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.Exists => return error.SessionIdTaken,
-                else => {
-                    debug_trace.logf("convert", "action=IdUnchecked session={s} err={s}", .{ chosen_id, @errorName(err) });
-                    return error.SessionStoreUnavailable;
-                },
-            }
-            const handle = try store.manager.openNew(.{ .workspace = workspace, .host = host, .id = chosen_id });
-            errdefer handle.release();
-            const taken = v1_conversion.hasFolder(store.home, chosen_id) catch |err| {
-                debug_trace.logf("convert", "action=IdUnchecked session={s} err={s}", .{ chosen_id, @errorName(err) });
-                return error.SessionStoreUnavailable;
-            };
-            if (taken) return error.SessionIdTaken;
-            return handle;
+            try checkChosenId(alloc, store, chosen_id);
+            return store.manager.openNew(.{ .workspace = workspace, .host = host, .id = chosen_id });
         }
         for (0..8) |_| {
             const handle = try store.manager.openNew(.{ .workspace = workspace, .host = host });

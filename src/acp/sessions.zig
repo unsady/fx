@@ -508,6 +508,14 @@ fn chosenSessionId(alloc: Allocator, params_raw: ?[]const u8) error{ OutOfMemory
     return try alloc.dupe(u8, value.string);
 }
 
+fn newSessionError(err: anyerror) jsonrpc.RpcError {
+    return switch (err) {
+        error.SessionIdTaken => .{ .code = ErrorCode.invalid_params, .message = "_meta.fx.sessionId names a session that exists" },
+        error.InvalidArgument => .{ .code = ErrorCode.invalid_params, .message = "_meta.fx.sessionId is not a valid session id" },
+        else => .{ .code = ErrorCode.internal_error, .message = "Failed to create session" },
+    };
+}
+
 /// What `session/new` hands `startV2Session`.
 const V2Start = struct {
     observer_hooks: ?libfx_hooks.Config = null,
@@ -550,6 +558,8 @@ fn startV2Session(
             return state.writer.writeError(alloc, msg.id, server.signInRequiredError(alloc, err, plan.provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
     try server.settleStartupCredentialForSessionStart(state, plan.waitsForTeam());
+    if (start.id) |id| session_adapter.Session.checkChosenId(alloc, v2_store, id) catch |err|
+        return state.writer.writeError(alloc, msg.id, newSessionError(err));
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
@@ -590,11 +600,7 @@ fn startV2Session(
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
         .id = start.id,
-    }) catch |err| return state.writer.writeError(alloc, msg.id, switch (err) {
-        error.SessionIdTaken => .{ .code = ErrorCode.invalid_params, .message = "_meta.fx.sessionId names a session that exists" },
-        error.InvalidArgument => .{ .code = ErrorCode.invalid_params, .message = "_meta.fx.sessionId is not a valid session id" },
-        else => .{ .code = ErrorCode.internal_error, .message = "Failed to create session" },
-    });
+    }) catch |err| return state.writer.writeError(alloc, msg.id, newSessionError(err));
     var sink_owned = true;
     defer if (sink_owned) sink.close();
     if (start.client_system_prompt.*) |text| {

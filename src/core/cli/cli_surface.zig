@@ -2626,7 +2626,10 @@ fn runNonInteractiveWithDeps(
             };
             defer acp_opts.deinit(alloc);
             var acp_prompt_policy = cfg.prompt_policy;
-            if (acp_opts.system_prompt) |text| acp_prompt_policy.system_prompt = text;
+            if (acp_opts.system_prompt) |text| {
+                acp_prompt_policy.system_prompt = text;
+                acp_prompt_policy.embedded_system_prompt_fn = null;
+            }
             // `--log-file` wins over FX_TRACE, FX_TRACE_LOG and FX_TRACE_STDERR:
             // the server opens it, and the trace can be set up only once.
             if (acp_opts.log_file == null) configureCommandTrace(alloc);

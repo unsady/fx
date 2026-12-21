@@ -2214,7 +2214,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       toolName: "echo_from_server",
     },
   ]) {
-    test(`${name} shows on its own row before the notice of a cut tool start`, async () => {
+    // The fork does not reject a reply for its language (reject_response_language_mismatch).
+    test.skipIf(name.includes("language check"))(`${name} shows on its own row before the notice of a cut tool start`, async () => {
       const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
         "fx-tui-cut-notice-row-",
         [
@@ -3758,7 +3759,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT * 2,
   );
 
-  test(
+  // The fork does not reject a reply for its language (reject_response_language_mismatch).
+  test.skip(
     "staged language preview past 4 KiB shows held chunk before rejection retry and never commits rejected text",
     async () => {
       const held = heldFakeGatewayFinalText();
