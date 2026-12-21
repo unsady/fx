@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const max_error_code_bytes: usize = 64;
 
 /// Catalog candidates surfaced for ambiguous or unknown model overrides.
-pub const max_model_match_candidates: usize = 4;
+const max_model_match_candidates: usize = 4;
 
 /// Outcome of matching a requested model override against the cached catalog.
 /// Returned slices are allocated from the allocator passed to
@@ -117,7 +117,7 @@ pub const Action = enum { message, wait, status, stop, close, approve, deny };
 pub const parent_agent = "parent";
 pub const max_message_bytes = domain.max_message_bytes;
 
-pub const MessageInput = struct {
+const MessageInput = struct {
     agent: []const u8,
     instructions: ?[]const u8 = null,
     message: []const u8,
@@ -517,12 +517,22 @@ pub const Result = struct {
     subagents: ?[]const []const u8 = null,
 };
 
-pub fn feedbackResult(delivery: types.SteeringDelivery) Result {
+/// What an answer says of a subagent whose report rule is never: only a
+/// failure reports back (`reports.reportable`), so no answer promises a
+/// report on success.
+pub const never_reports = "Its report rule is never, so only a failure reports back";
+
+/// A message's answer once the subagent's running turn has it, under the
+/// subagent's report `rule`.
+pub fn feedbackResult(delivery: types.SteeringDelivery, rule: reports.Rule) Result {
     return .{
         .ok = delivery != .not_applied,
         .delivery = delivery,
         .result = switch (delivery) {
-            .queued => "Sent into the subagent's running turn. Its report arrives on its own when its work ends.",
+            .queued => if (rule == .never)
+                "Sent into the subagent's running turn. " ++ never_reports ++ "."
+            else
+                "Sent into the subagent's running turn. Its report arrives on its own when its work ends.",
             .applied => "The subagent took the message into its running turn. This is not its report.",
             .not_applied => "The message was not taken in before the subagent stopped.",
         },
@@ -928,7 +938,7 @@ test "a subagent request's profile is checked and changes its fingerprint only w
     try std.testing.expect(!std.mem.eql(u8, &requestFingerprint(plain), &requestFingerprint(profiled)));
 }
 
-test "FXC-1882: encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM" {
+test "encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM" {
     const alloc = testing_allocator.no_resize;
     var saw_oom = false;
     var fail_index: usize = 0;

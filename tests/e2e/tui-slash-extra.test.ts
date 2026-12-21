@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -16,14 +17,22 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
 } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
+import { runTrace, traceEndNoticeCount } from "./trace-report";
 import { catalogMenuItemCount, catalogMenuShown, readTrace } from "./tui-render-assertions";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayTitleDefault,
+  fakeGatewayToolCall,
+  type FakeGatewayResponse,
   hasEmptyComposer,
+  heldFakeGatewayFinalText,
   isComposerLine,
   startDynamicFakeGateway,
+  startFakeGateway,
+  TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -92,7 +101,221 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "/skills install clones off the input loop: typed text shows while the clone waits, Esc twice stops it, and a local clone installs",
+    async () => {
+      const fixture = createLocalGitFixture("fx-skills-install-clone-");
+      try {
+        session = await TmuxSession.create({
+          cwd: fixture.root,
+          stderrPath: fixture.stderrPath,
+          env: { HOME: fixture.home },
+          width: 140,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        const fx = session.processPid();
+
+        // TmuxSession runs fx with the strict input loop guard, so a clone the
+        // input loop waits for ends fx (RULES.md R2.1).
+        await session.sendText(`/skills install ${fixture.heldUrl}`);
+        await session.waitForText(`Installing from ${fixture.heldUrl}...`, 5_000);
+        await session.waitForPane(() => fixture.heldRequests() > 0 && cloneProcesses(fixture.heldUrl).length > 0, 10_000);
+        const heldClone = cloneProcesses(fixture.heldUrl);
+        const typedAt = Date.now();
+        await session.sendLiteralText("typed while cloning");
+        await session.waitForText("typed while cloning", 1_000);
+        expect(Date.now() - typedAt).toBeLessThan(1_000);
+
+        // Esc twice stops the clone and its helpers, as it stops other work,
+        // and keeps the draft.
+        await session.sendInterruptEscapePair();
+        await session.waitForText(`Stopped installing from ${fixture.heldUrl}.`, 5_000);
+        expect(await waitForCondition(() => heldClone.every((pid) => !processRuns(pid)), 5_000)).toBe(true);
+        expect(await session.capturePane()).toContain("typed while cloning");
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => !pane.includes("typed while cloning"), 5_000);
+
+        await session.sendText(`/skills install ${fixture.url}`);
+        await session.waitForText("Installed: e2e-clone-skill", 15_000);
+        expect(existsSync(join(fixture.home, ".fx", "skills", "pack", "SKILL.md"))).toBe(true);
+        expect(cloneProcesses(fixture.url)).toEqual([]);
+        expect(processRuns(fx)).toBe(true);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        fixture.stop();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "/quit while /skills install waits on a held clone ends fx at once and stops the clone",
+    async () => {
+      const fixture = createLocalGitFixture("fx-skills-install-quit-");
+      try {
+        session = await TmuxSession.create({
+          cwd: fixture.root,
+          stderrPath: fixture.stderrPath,
+          env: { HOME: fixture.home },
+          width: 140,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        const fx = session.processPid();
+        await session.sendText(`/skills install ${fixture.heldUrl}`);
+        await session.waitForPane(() => fixture.heldRequests() > 0 && cloneProcesses(fixture.heldUrl).length > 0, 10_000);
+        const heldClone = cloneProcesses(fixture.heldUrl);
+
+        // The exit stops the clone through the process door and does not wait
+        // for its time limit (RULES.md R2.5).
+        const quitAt = Date.now();
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
+        expect(Date.now() - quitAt).toBeLessThan(3_000);
+        expect(await waitForCondition(() => heldClone.every((pid) => !processRuns(pid)), 5_000)).toBe(true);
+        expect(await session.waitForSessionEnd()).toBe(true);
+        expect(existsSync(join(fixture.home, ".fx", "skills", "pack"))).toBe(false);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        fixture.stop();
+      }
+    },
+    TIMEOUT * 2,
+  );
 });
+
+type LocalGitFixture = {
+  root: string;
+  home: string;
+  stderrPath: string;
+  /// A repository with one skill, served over git's smart HTTP.
+  url: string;
+  /// A repository URL whose server never answers, as a remote that stalls.
+  heldUrl: string;
+  heldRequests: () => number;
+  stop: () => void;
+};
+
+/// A local git server on 127.0.0.1 with one skill repository, so no test
+/// clones from the network.
+function createLocalGitFixture(prefix: string): LocalGitFixture {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const home = join(root, "home");
+  const work = join(root, "work");
+  const repos = join(root, "repos");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(home);
+  mkdirSync(work);
+  mkdirSync(repos);
+  writeFileSync(stderrPath, "");
+  writeFileSync(
+    join(work, "SKILL.md"),
+    "---\nname: e2e-clone-skill\ndescription: Installed from a local git server\n---\n\nbody\n",
+  );
+  const gitEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, env: gitEnv, stdio: "ignore", timeout: 10_000 });
+  git(work, "init", "-q", "-b", "main");
+  git(work, "add", "SKILL.md");
+  git(work, "-c", "user.name=Example", "-c", "user.email=example@example.com", "commit", "-q", "-m", "Add skill");
+  git(root, "clone", "-q", "--bare", work, join(repos, "pack.git"));
+
+  let held = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname.startsWith("/held/")) {
+        held += 1;
+        return await new Promise<Response>(() => {});
+      }
+      return await gitHttpBackend(request, url, repos, gitEnv.PATH);
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  return {
+    root,
+    home,
+    stderrPath,
+    url: `${base}/pack.git`,
+    heldUrl: `${base}/held/pack.git`,
+    heldRequests: () => held,
+    stop: () => {
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+/// Answers one request with `git http-backend`, as a CGI script.
+async function gitHttpBackend(request: Request, url: URL, projectRoot: string, path: string): Promise<Response> {
+  const body = new Uint8Array(await request.arrayBuffer());
+  const backend = Bun.spawn(["git", "http-backend"], {
+    env: {
+      PATH: path,
+      GIT_PROJECT_ROOT: projectRoot,
+      GIT_HTTP_EXPORT_ALL: "1",
+      GIT_CONFIG_NOSYSTEM: "1",
+      PATH_INFO: url.pathname,
+      QUERY_STRING: url.search.slice(1),
+      REQUEST_METHOD: request.method,
+      CONTENT_TYPE: request.headers.get("content-type") ?? "",
+      CONTENT_LENGTH: String(body.length),
+      HTTP_CONTENT_ENCODING: request.headers.get("content-encoding") ?? "",
+      GIT_PROTOCOL: request.headers.get("git-protocol") ?? "",
+      REMOTE_ADDR: "127.0.0.1",
+    },
+    stdin: body,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const out = Buffer.from(await new Response(backend.stdout).arrayBuffer());
+  await backend.exited;
+  const crlf = out.indexOf("\r\n\r\n");
+  const headerEnd = crlf >= 0 ? crlf : out.indexOf("\n\n");
+  const bodyStart = headerEnd + (crlf >= 0 ? 4 : 2);
+  const headers = new Headers();
+  let status = 200;
+  for (const line of out.subarray(0, headerEnd).toString("utf8").split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    if (name.toLowerCase() === "status") status = Number.parseInt(value, 10);
+    else headers.append(name, value);
+  }
+  return new Response(out.subarray(bodyStart), { status, headers });
+}
+
+/// The processes whose command line names `url`: the clone and its remote helper.
+function cloneProcesses(url: string): number[] {
+  const result = spawnSync("pgrep", ["-f", url], { encoding: "utf8", timeout: 10_000 });
+  // pgrep exits 1 when nothing matches.
+  if (result.status === 1) return [];
+  if (result.status !== 0) throw new Error(`pgrep -f ${url} failed: ${result.stderr}`);
+  return result.stdout.split("\n").filter(Boolean).map(Number);
+}
+
+function processRuns(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function startFakeCreditsGateway(options: { delayMs?: number } = {}) {
   const requests: Array<{
@@ -254,7 +477,7 @@ describe.skipIf(!tmuxAvailable())("tui: copy history", () => {
         await session.sendText("/copy older");
         await session.waitForText("No assistant reply to copy.", 5_000);
         await session.sendText("/copy");
-        await session.waitForPane((pane) => (pane.match(/No assistant reply to copy\./g) ?? []).length >= 2, 5_000);
+        await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy") === false, 5_000);
         await session.sendKeys("Up");
         await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy") ?? false, 5_000);
         await session.sendKeys("Up");
@@ -270,6 +493,493 @@ describe.skipIf(!tmuxAvailable())("tui: copy history", () => {
       }
     },
     TIMEOUT,
+  );
+});
+
+/** The pane's last row with text: the footer's status line. */
+function statusLine(pane: string): string {
+  return pane.trimEnd().split("\n").at(-1) ?? "";
+}
+
+/** Fails unless `text` shows on the status line and on no row above it, where the transcript is. */
+function expectOnlyOnStatusLine(pane: string, text: string): void {
+  const rows = pane.trimEnd().split("\n");
+  expect(statusLine(pane)).toContain(text);
+  expect(rows.slice(0, -1).join("\n")).not.toContain(text);
+}
+
+// A short note, such as the answer to /copy or the end of /trace, shows in the footer's status line and goes after
+// a few seconds; the transcript never holds it (`src/core/output/status_note.zig`).
+describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
+  test(
+    "a /copy note shows in the status line, never in the transcript, and goes away",
+    async () => {
+      const home = createIsolatedTestHome();
+      try {
+        session = await TmuxSession.create({ env: { HOME: home }, width: 100, height: 24 });
+        await session.waitForComposer(10_000);
+        await session.sendText("/copy");
+        const pane = await session.waitForText("No assistant reply to copy.", 5_000);
+        expectOnlyOnStatusLine(pane, "No assistant reply to copy.");
+        await session.waitForPane((current) => !current.includes("No assistant reply to copy."), 10_000);
+        expect(await session.captureFullScrollback()).not.toContain("No assistant reply to copy.");
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trace starts and ends in the status line, and the transcript keeps only a saved trace's path",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      try {
+        session = await TmuxSession.create({ env: { HOME: home, TMPDIR: tmpDir }, width: 200, height: 24 });
+        await session.waitForComposer(10_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+        const pane = await session.capturePane();
+        expect(traceEndNoticeCount(statusLine(pane))).toBe(1);
+        expect(traceEndNoticeCount(pane.trimEnd().split("\n").slice(0, -1).join("\n"))).toBe(0);
+        await session.waitForPane((current) => traceEndNoticeCount(current) === 0, 12_000);
+        const scrollback = await session.captureFullScrollback();
+        expect(traceEndNoticeCount(scrollback)).toBe(0);
+        // Linux copies no trace to the clipboard, so the trace is saved, and the transcript names its whole path.
+        if (process.platform === "linux") expect(scrollback.replace(/\s+/g, "")).toContain(`Tracesavedat${report.path}.`);
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "a trace during a streamed reply and /stats after it count the reply's pieces and the footer lines the screen wrote",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      const held = heldFakeGatewayFinalText();
+      const gateway = startDynamicFakeGateway(() => held.response);
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stream-count-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 24,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("Stream some lines.");
+        held.send("first streamed line\n");
+        held.send("second streamed line\n");
+        await session.waitForText("second streamed line", 10_000);
+
+        const during = await runTrace(session, tmpDir, 15_000);
+        const state = during.one("current_state") as {
+          stream: { active: boolean; chunks: number };
+          metrics: { stream_chunks: number; footer_updates: number };
+        };
+        expect(state.stream.active).toBe(true);
+        expect(state.stream.chunks).toBeGreaterThan(0);
+        expect(state.metrics.stream_chunks).toBeGreaterThan(0);
+        expect(state.metrics.footer_updates).toBeGreaterThan(0);
+
+        held.release("last streamed line");
+        await session.waitForText("last streamed line", 10_000);
+        await session.waitForComposer(10_000);
+        await session.sendText("/stats");
+        const pane = await session.waitForText(/stream_chunks=\d+/, 5_000);
+        const stats = /footer_updates=(\d+), stream_chunks=(\d+)/.exec(pane);
+        expect(stats).not.toBeNull();
+        expect(Number(stats![1])).toBeGreaterThanOrEqual(state.metrics.footer_updates);
+        expect(Number(stats![2])).toBeGreaterThan(state.metrics.stream_chunks);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("tui: trace stop keys", () => {
+  test(
+    "a trace names the key that stopped each turn and the turn it stopped, and a trace before any says none did",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      // Each turn's request stays open with no bytes until fx cancels it.
+      let requests = 0;
+      let cancelled = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        requests += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled += 1;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      });
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stop-key-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 24,
+        });
+        await session.waitForComposer(10_000);
+        const before = await runTrace(session, tmpDir, 15_000);
+        expect(before.one("key_stops").retained).toBe(0);
+        expect(before.all("key_stop")).toHaveLength(0);
+
+        // Esc arms, and a second Esc stops the first turn.
+        await session.sendText("First request.");
+        expect(await waitForCondition(() => requests >= 1, 10_000)).toBe(true);
+        await session.sendKeys("Escape");
+        await session.waitForText("esc again to interrupt", 5_000);
+        await session.sendKeys("Escape");
+        expect(await waitForCondition(() => cancelled >= 1, 10_000)).toBe(true);
+        await session.waitForComposer(10_000);
+
+        // One Ctrl+C stops the second.
+        await session.sendText("Second request.");
+        expect(await waitForCondition(() => requests >= 2, 10_000)).toBe(true);
+        await session.sendKeys("C-c");
+        expect(await waitForCondition(() => cancelled >= 2, 10_000)).toBe(true);
+        await session.waitForComposer(10_000);
+
+        const after = await runTrace(session, tmpDir, 15_000);
+        expect(after.one("key_stops").retained).toBe(2);
+        const stops = after.all("key_stop");
+        expect(stops.map((stop) => [stop.key, stop.stopped, stop.source])).toEqual([
+          ["esc_esc", "turn", "parent"],
+          ["ctrl_c", "turn", "parent"],
+        ]);
+        expect(Number(stops[0]!.esc_gap_ms)).toBeGreaterThanOrEqual(0);
+        expect(Number(stops[0]!.esc_gap_ms)).toBeLessThanOrEqual(1_000);
+        expect(stops[1]!.esc_gap_ms).toBeUndefined();
+        // Each names the turn whose request it cancelled.
+        const cancelledTurns = after.all("network_call").filter((call) => call.error === "Cancelled").map((call) => call.turn_id);
+        expect(cancelledTurns).toHaveLength(2);
+        expect(stops.map((stop) => stop.turn_id)).toEqual(cancelledTurns);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "Esc Esc on a subagent's screen stops only its turn, and the trace names that subagent",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      const mainPrompt = "STOP_KEY_MAIN start a helper.";
+      const childTask = "STOP_KEY_CHILD_TASK";
+      const spawnId = "stop_key_spawn";
+      const opened = { main: 0, child: 0 };
+      const cancelled = { main: 0, child: 0 };
+      const held = (agent: "main" | "child") => {
+        opened[agent] += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled[agent] += 1;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      };
+      // A child's own user messages hold its task and never the main prompt.
+      const isChild = (body: string) => {
+        const users = (JSON.parse(body).prompt ?? [])
+          .filter((message: { role?: string }) => message.role === "user")
+          .map((message: unknown) => JSON.stringify(message));
+        return users.some((text: string) => text.includes(childTask)) && !users.some((text: string) => text.includes("STOP_KEY_MAIN"));
+      };
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        if (isChild(body)) return held("child");
+        if (!body.includes(spawnId)) {
+          return fakeGatewayToolCall(spawnId, "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+        }
+        return held("main");
+      });
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stop-key-child-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText(mainPrompt);
+        expect(await waitForCondition(() => opened.main >= 1 && opened.child >= 1, 15_000)).toBe(true);
+
+        // Ctrl+X, Down, and Enter show the subagent; Esc Esc there stops its turn.
+        await session.sendKeys("C-x");
+        await session.waitForText("enter switch", 5_000);
+        await session.sendKeys("Down");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => !pane.includes("enter switch"), 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForText("esc again to interrupt", 5_000);
+        await session.sendKeys("Escape");
+        expect(await waitForCondition(() => cancelled.child >= 1, 10_000)).toBe(true);
+
+        // Back on the main screen, the main turn still waits on its request.
+        await session.sendKeys("C-x");
+        await session.waitForText("enter switch", 5_000);
+        await session.sendKeys("Up");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => !pane.includes("enter switch"), 5_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+        expect(cancelled.main).toBe(0);
+
+        expect(report.one("key_stops").retained).toBe(1);
+        const stop = report.one("key_stop");
+        expect([stop.key, stop.stopped, stop.source]).toEqual(["esc_esc", "turn", "subagent"]);
+        const childCall = report.all("network_call").find((call) => call.error === "Cancelled");
+        expect(childCall?.source).toBe("subagent");
+        expect(stop.subagent_id).toBe(childCall!.subagent_id);
+        expect(stop.turn_id).toBe(childCall!.turn_id);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("tui: trace surface events", () => {
+  test(
+    "a trace's renderer events name each footer surface the person saw and closed, with the screen size, and no typed text",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      try {
+        session = await TmuxSession.create({ env: { HOME: home, TMPDIR: tmpDir }, width: 60, height: 20 });
+        await session.waitForComposer(10_000);
+        // A menu opens and closes in a small screen, then the screen grows before /trace.
+        await session.sendText("/help");
+        await session.waitForText("esc close", 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("esc close"), 5_000);
+        await session.resizeWindow(104, 28);
+        await session.waitForComposer(10_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+
+        const surfaces = report.all("renderer_event").filter((event) => event.kind === "surface").map((event) => String(event.detail));
+        const helpOpened = surfaces.indexOf("surface=help was=slash cols=60 rows=20");
+        const helpClosed = surfaces.indexOf("surface=composer was=help cols=60 rows=20");
+        const traceMenu = surfaces.indexOf("surface=slash was=composer cols=104 rows=28");
+        expect(surfaces[0]).toBe("surface=slash was=composer cols=60 rows=20");
+        expect(helpOpened).toBeGreaterThan(0);
+        expect(helpClosed).toBeGreaterThan(helpOpened);
+        expect(traceMenu).toBeGreaterThan(helpClosed);
+        // The events name surfaces, never what the person typed.
+        for (const detail of surfaces) expect(detail).not.toMatch(/\/(help|trace)/);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  // The full transcript and the approval screen own the alternate screen, so their frames commit on paths of
+  // their own, not the inline footer's.
+  const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+
+  function surfaceEvents(report: Awaited<ReturnType<typeof runTrace>>): string[] {
+    return report.all("renderer_event").filter((event) => event.kind === "surface").map((event) => String(event.detail));
+  }
+
+  async function startAskingSession(home: string, responses: FakeGatewayResponse[], width: number, height: number) {
+    const tmpDir = join(home, "tmp");
+    const workspace = join(home, "workspace");
+    mkdirSync(tmpDir);
+    mkdirSync(workspace);
+    mkdirSync(join(home, ".fx"));
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "ask", permission: {} }));
+    const gateway = startFakeGateway(responses);
+    session = await TmuxSession.create({
+      cwd: workspace,
+      env: {
+        HOME: home,
+        TMPDIR: tmpDir,
+        AI_GATEWAY_API_KEY: "trace-surface-fake-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "ask",
+      },
+      width,
+      height,
+    });
+    await session.waitForComposer(10_000);
+    return { session, gateway, tmpDir, workspace };
+  }
+
+  test(
+    "a trace names the full transcript the person opened and closed",
+    async () => {
+      const home = createIsolatedTestHome();
+      let gateway: { stop(): void } | null = null;
+      try {
+        const started = await startAskingSession(home, [fakeGatewayFinalText("full transcript reply")], 90, 24);
+        gateway = started.gateway;
+        await started.session.sendText("Say something.");
+        await started.session.waitForReplyAndTurnEnd("full transcript reply", 10_000);
+        await started.session.sendKeys("C-o");
+        await started.session.waitForText(FULL_TRANSCRIPT_FOOTER, 5_000);
+        await started.session.sendKeys("Escape");
+        await started.session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), 5_000);
+        await started.session.waitForComposer(10_000);
+        const surfaces = surfaceEvents(await runTrace(started.session, started.tmpDir, 15_000));
+
+        const opened = surfaces.indexOf("surface=full_transcript was=composer cols=90 rows=24");
+        expect(opened).toBeGreaterThanOrEqual(0);
+        expect(surfaces.indexOf("surface=composer was=full_transcript cols=90 rows=24")).toBeGreaterThan(opened);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway?.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "a trace names the file approval screen the person answered",
+    async () => {
+      const home = createIsolatedTestHome();
+      let gateway: { stop(): void } | null = null;
+      try {
+        const started = await startAskingSession(home, [
+          fakeGatewayToolCall("trace_file_approval", "write_file", { path: "traced.txt", content: "traced\n" }),
+          fakeGatewayFinalText("file approval answered"),
+        ], 100, 30);
+        gateway = started.gateway;
+        await started.session.sendText("Write the traced file.");
+        await started.session.waitForText("Apply this change?", 10_000);
+        await started.session.sendKeys("3");
+        await started.session.waitForReplyAndTurnEnd("file approval answered", 10_000);
+        await started.session.waitForComposer(10_000);
+        const surfaces = surfaceEvents(await runTrace(started.session, started.tmpDir, 15_000));
+
+        const opened = surfaces.indexOf("surface=file_approval was=composer cols=100 rows=30");
+        expect(opened).toBeGreaterThanOrEqual(0);
+        expect(surfaces.indexOf("surface=composer was=file_approval cols=100 rows=30")).toBeGreaterThan(opened);
+        expect(existsSync(join(started.workspace, "traced.txt"))).toBe(false);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway?.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "a trace names a command approval that took the whole small screen",
+    async () => {
+      const home = createIsolatedTestHome();
+      let gateway: { stop(): void } | null = null;
+      // Too many lines to fit in the footer of a 38x13 screen, so the approval takes the screen.
+      const command = Array.from({ length: 14 }, (_, line) => `echo traced-line-${line}`).join("\n");
+      try {
+        const started = await startAskingSession(home, [
+          fakeGatewayToolCall("trace_command_approval", "shell", { action: "run", command }),
+          fakeGatewayFinalText("command approval answered"),
+        ], 38, 13);
+        gateway = started.gateway;
+        await started.session.sendText("Run the traced lines.");
+        await started.session.waitForText("3. No", 10_000);
+        await started.session.sendKeys("3");
+        await started.session.sendKeys("Enter");
+        await started.session.waitForReplyAndTurnEnd("command approval answered", 10_000);
+        await started.session.waitForComposer(10_000);
+        await started.session.resizeWindow(104, 28);
+        await started.session.waitForComposer(10_000);
+        const surfaces = surfaceEvents(await runTrace(started.session, started.tmpDir, 15_000));
+
+        const opened = surfaces.indexOf("surface=approval was=composer cols=38 rows=13");
+        expect(opened).toBeGreaterThanOrEqual(0);
+        expect(surfaces.indexOf("surface=composer was=approval cols=38 rows=13")).toBeGreaterThan(opened);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway?.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
   );
 });
 
@@ -1180,7 +1890,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         expect(Number(failure[2])).toBe(replyBytes);
         expect(Number(failure[1])).toBeLessThan(replyBytes);
 
-        // The notice follows the failure by about 2 s (FXC-2215), so it waits on its own timeout.
+        // The notice follows the failure by about 2 s, so it waits on its own timeout.
         await session.waitForText("Failed to copy to clipboard.", 15_000);
         const helperPid = Number(readFileSync(helperPidPath, "utf8").trim());
         expect(processIsGone(helperPid)).toBe(true);
@@ -1331,13 +2041,16 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
 
         writeFileSync(join(launched.stubDir, "release"), "");
-        await session.waitForPane((pane) => pane.includes("typed while reading[Image 1]"), 10_000);
+        // The image goes where the cursor was at Ctrl+V, before the text
+        // typed while the read ran, as if it had come at once, with the
+        // space that keeps a placeholder off the text after it.
+        await session.waitForPane((pane) => pane.includes("[Image 1] typed while reading"), 10_000);
         await session.sendKeys("Enter");
         await session.waitForText("CLIPBOARD_IMAGE_ANSWER", 10_000);
 
         expect(gateway.requests).toHaveLength(1);
         const body = gateway.requests[0]!.body;
-        expect(body).toContain("typed while reading[Image #1]");
+        expect(body).toContain("[Image #1] typed while reading");
         expect(body).toContain("image/png");
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
@@ -1429,7 +2142,7 @@ describe.skipIf(!tmuxAvailable())("tui: active session transitions", () => {
 
         await session.sendText("start an active turn");
         await session.waitForPane(
-          (pane) => pane.includes("Thinking") && gateway.requests.length === 1,
+          (pane) => pane.includes("Working") && gateway.requests.length === 1,
           10_000,
         );
         await session.sendText("/clear");
@@ -1732,7 +2445,7 @@ describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
         await session.waitForComposer(10_000);
         await session.pasteText("/model anthropic/claude-opus-4.7 auto");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to anthropic/claude-opus-4.7", 10_000);
+        await session.waitForText("» Switched to anthropic/claude-opus-4.7", 10_000);
         await session.waitForComposer(10_000);
         await session.pasteText(after);
         await session.sendKeys("Enter");

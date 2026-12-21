@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const signal_storm = @import("testing_signal_storm.zig");
 const debug_trace = @import("debug_trace.zig");
+const input_loop_guard = @import("input_loop_guard.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
 const poll_once = @import("poll_once.zig");
@@ -32,9 +33,9 @@ const Protocol = std.http.Client.Protocol;
 const Connection = std.http.Client.Connection;
 
 /// The longest proxy URL read. A longer one is ignored and traced.
-pub const max_proxy_url_bytes = 2048;
+const max_proxy_url_bytes = 2048;
 /// The longest NO_PROXY value kept. The rest is ignored and traced.
-pub const max_no_proxy_bytes = 4096;
+const max_no_proxy_bytes = 4096;
 
 /// One proxy, held in fixed buffers so its slices stay valid for the process.
 pub const Route = struct {
@@ -235,7 +236,7 @@ pub fn newClient(alloc: std.mem.Allocator) std.http.Client {
 
 /// The proxy for each scheme, for a client that another module holds.
 /// `https` is always null, for the reason `newClient` gives.
-pub const Proxies = struct {
+const Proxies = struct {
     http: ?*std.http.Client.Proxy,
     https: ?*std.http.Client.Proxy = null,
 };
@@ -247,7 +248,7 @@ pub fn proxies() Proxies {
 
 /// Whether `text` is one or more ASCII digits: what `std.fmt.parseInt` takes
 /// beyond the number itself, such as a sign or a separator, is not.
-pub fn allDigits(text: []const u8) bool {
+fn allDigits(text: []const u8) bool {
     if (text.len == 0) return false;
     for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
     return true;
@@ -321,7 +322,7 @@ fn connectPlainDirect(client: *std.http.Client, host: HostName, port: u16) std.h
 }
 
 /// How a proxy answered fx's CONNECT.
-pub const TunnelError = error{
+const TunnelError = error{
     /// The proxy wants other credentials (407): those in the proxy URL are
     /// wrong or missing. Retrying cannot help.
     ProxyAuthenticationRequired,
@@ -364,6 +365,7 @@ pub fn open(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
+    input_loop_guard.noteBlockingWork(.request_open);
     close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
     const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);

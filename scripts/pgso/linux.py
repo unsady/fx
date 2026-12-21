@@ -161,11 +161,15 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 
 def _final_link(text: str) -> list[str]:
-    links = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip().startswith("ld.lld ") and " -r " not in line
-    ]
+    # A verbose build log can be several MiB. Split only lines that mention
+    # the linker. Zig prefixes the first command with "error: " even on success.
+    links = []
+    for match in re.finditer(r"ld\.lld [^\n]*", text):
+        start = text.rfind("\n", 0, match.start()) + 1
+        for line in text[start:match.end()].splitlines():
+            command = line.strip().removeprefix("error: ")
+            if command.startswith("ld.lld ") and " -r " not in command:
+                links.append(command)
     if len(links) != 1:
         raise PgsoError(f"control build must print one final ld.lld link, found {len(links)}")
     return shlex.split(links[0])
@@ -193,8 +197,9 @@ def record_control_build(toolchain: Toolchain, result: CommandResult, paths: Pip
     write_text(paths.logs / "control-link.json", json.dumps(record, indent=2, sort_keys=True) + "\n", "control link record")
 
 
-def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
-    path = paths.logs / "control-link.json"
+def read_control_link(logs: pathlib.Path) -> tuple[list[str], str]:
+    """Read the recorded link and verify every cached runtime input before reuse."""
+    path = logs / "control-link.json"
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
         argv, zig_object, inputs = record["argv"], record["zig_object"], record["inputs"]
@@ -223,7 +228,7 @@ def relink_argv(
     inputs: Sequence[pathlib.Path] = (),
 ) -> list[str]:
     """The control's link with `obj` and `inputs` in place of its Zig object."""
-    argv, zig_object = _control_link(paths)
+    argv, zig_object = read_control_link(paths.logs)
     argv = [str(toolchain.tools.ld_lld), *argv[1:]]
     at = argv.index(zig_object)
     argv[at:at + 1] = [str(obj), *map(str, inputs)]
@@ -520,7 +525,11 @@ def removed_sections(linker_stdout: str, obj: pathlib.Path) -> set[str]:
         if match is None:
             raise PgsoError(f"unexpected linker output: {line}")
         if pathlib.Path(match[1]) == obj:
-            removed.add(match[2])
+            section = match[2]
+            removed.add(section)
+            unescaped = section.replace('\\"', '"').replace("\\\\", "\\")
+            if unescaped != section:
+                removed.add(unescaped)
     return removed
 
 
@@ -697,6 +706,12 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
     write_text(paths.logs / "candidate-layout.json", json.dumps(layout, indent=2, sort_keys=True) + "\n", "candidate layout")
 
 
+def candidate_link_accepts_branch_addends(paths: PipelinePaths) -> bool:
+    """ELF relocations carry their own addend, so both Linux links accept a
+    branch to `symbol+offset`."""
+    return True
+
+
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Link the candidate from `paths.profile_use_object`; both links strip with `-s`."""
     if paths.selector == "fx":
@@ -766,6 +781,7 @@ class Platform:
     link_instrumented = staticmethod(link_instrumented)
     public_api_flags = staticmethod(public_api_flags)
     prepare_candidate_bitcode = staticmethod(prepare_candidate_bitcode)
+    candidate_link_accepts_branch_addends = staticmethod(candidate_link_accepts_branch_addends)
     link_candidate_binary = staticmethod(link_candidate_binary)
     inspect_candidate = staticmethod(inspect_candidate)
     candidate_evidence = staticmethod(candidate_evidence)

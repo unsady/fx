@@ -4,6 +4,7 @@
 //! the files that changed since the scan it starts from.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
@@ -16,7 +17,8 @@ const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mod_registry = @import("../mods/registry.zig");
 const source = @import("source.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods_mod = if (mods_included) @import("../mods/mods.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
 
@@ -105,7 +107,7 @@ pub const Dirs = struct {
         const home = io_mod.homeDir() orelse return .{};
         return .{
             .user = try profile_paths.rootPath(alloc, home, &.{"themes"}),
-            .mods = if (experiments.on(.mods)) try profile_paths.modsDir(alloc, home) else null,
+            .mods = if (comptime mods_included) (if (experiments.on(.mods)) try profile_paths.modsDir(alloc, home) else null) else null,
         };
     }
 };
@@ -137,7 +139,7 @@ pub fn scan(gpa: Allocator, dirs: Dirs, previous: ?*const Snapshot, cancel: ?*co
     try entries.appendSlice(arena, files.items);
 
     var clashes: std.ArrayList(Clash) = .empty;
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         if (dirs.mods) |mods_dir| try scanner.scanMods(&entries, &clashes, mods_dir);
     }
 
@@ -390,7 +392,10 @@ pub const Live = struct {
         if (!task.done.load(.acquire)) return false;
         self.task = null;
         var changed = false;
-        if (task.take(gpa)) |next| {
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+        const scanned = task.take(gpa);
+        finished_wait.end();
+        if (scanned) |next| {
             var fresh = next;
             if (self.snapshot) |*old| {
                 changed = !old.sameList(&fresh);
@@ -481,6 +486,7 @@ fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]c
     const rows = try alloc.alloc(mod_registry.ArgumentCompletion, entries.len);
     for (ordered, rows) |entry, *row| {
         const description = try describe(alloc, entry);
+        // check_alloc_literals: every caller passes an arena (`next.allocator()` or `arena`).
         row.* = .{
             .full = try fmt_rt.allocPrint(alloc, "/theme {s}", .{entry.name}),
             .description = if (isCurrent(entry, current))

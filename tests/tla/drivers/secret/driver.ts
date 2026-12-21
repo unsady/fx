@@ -17,6 +17,12 @@
 //   grok-login      fx login grok: the code exchange body and reply, the saved session
 //   grok-refresh    fx ask with an expired Grok login: the refresh body and reply, the save
 //   grok-logout     fx logout grok: the load and the revocation body
+//   google-login    fx login google: the loopback callback, the code exchange body and reply, the saved session
+//   google-login-pasted  fx login google with the callback URL pasted on stdin: the pasted line, the
+//                   code exchange body and reply, the saved session
+//   google-logout   fx logout google --disconnect after a sign-in: the load and the revocation body
+//   gemini-api-key  fx ask --provider google with a saved gemini-api-key: the key file read and the
+//                   requests that send the key
 //   napi            libfx in Node: the API key copy, on destruction and on a failed construction
 //                   (in the ReleaseSafe addon only the failed construction can show the key:
 //                   destruction frees through a runtime allocator, whose @memset(undefined)
@@ -65,6 +71,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { anyFxLoginStored, fxLoginStoreSnapshot, storedKeyedFxLogin } from "../../../e2e/fx-login-store";
 import { REPO_ROOT, TLA_ROOT, fxBin, outDir, runTlc, writeJson } from "../lib/tlc";
 
 const SPEC_DIR = join(TLA_ROOT, "secret");
@@ -145,7 +152,9 @@ class Run {
   constructor(readonly name: string) {
     this.root = join(out, name);
     this.home = join(this.root, "home");
-    this.fxHome = join(this.root, "fx-home");
+    // FX_HOME is the profile folder under HOME, so the fx login store's
+    // helpers (tests/e2e/fx-login-store.ts) read the files fx writes.
+    this.fxHome = join(this.home, ".fx");
     this.binDir = join(this.root, "bin");
     for (const dir of [this.root, this.home, this.fxHome, this.binDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(this.fxHome, 0o700);
@@ -179,6 +188,19 @@ class Run {
     return existsSync(path) ? readFileSync(path, "utf8") : "";
   }
 
+  // The fx login fx reads now: the login store's last key, else the old
+  // record, which a new fx reads in place; "" when there is none.
+  savedFxLogin(): string {
+    const keyed = storedKeyedFxLogin(this.home);
+    return keyed ? JSON.stringify(keyed) : this.saved("auth.json");
+  }
+
+  // No fx login is left: no old record, no key in the index, no credential.
+  noFxLogin(): boolean {
+    return !anyFxLoginStored(this.home) &&
+      !Object.keys(fxLoginStoreSnapshot(this.home)).some((path) => path.startsWith("credentials/"));
+  }
+
   // A secret the run carried in a request or a saved session.
   expect(label: string, holds: boolean) {
     if (holds) this.secrets += 1;
@@ -206,20 +228,28 @@ class Run {
 
   // Runs `argv` through env -i with every variable written out, calls
   // `onStdout` with the output so far as it arrives, and kills the process
-  // with SIGKILL once `killWhen` holds.
+  // with SIGKILL once `killWhen` holds. With `pipeStdin`, `onStdout` can send
+  // one last input line, which closes stdin; without it stdin reads as empty.
   async exec(
     argv: string[],
     env: Record<string, string>,
-    onStdout?: (text: string) => Promise<void> | void,
+    onStdout?: OnStdout,
     killWhen?: () => boolean,
+    pipeStdin = false,
   ): Promise<{ code: number; stdout: string; stderr: string }> {
     const assignments = Object.entries(env).map(([key, value]) => `${key}=${value}`);
     const proc = Bun.spawn(["/usr/bin/env", "-i", ...assignments, ...argv], {
       cwd: this.home,
-      stdin: "ignore",
+      stdin: pipeStdin ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
     });
+    const sendLast = (line: string) => {
+      if (!pipeStdin) return;
+      const sink = proc.stdin as import("bun").FileSink;
+      sink.write(line);
+      sink.end();
+    };
     const timer = setTimeout(() => proc.kill("SIGKILL"), TIMEOUT_MS);
     const watch = killWhen && setInterval(() => {
       if (killWhen()) proc.kill("SIGKILL");
@@ -229,7 +259,7 @@ class Run {
       const decoder = new TextDecoder();
       for await (const chunk of proc.stdout) {
         stdout += decoder.decode(chunk, { stream: true });
-        await onStdout?.(stdout);
+        await onStdout?.(stdout, sendLast);
       }
     })();
     const stderr = await new Response(proc.stderr).text();
@@ -248,14 +278,17 @@ class Run {
   fx(
     args: string[],
     extra: Record<string, string>,
-    onStdout?: (text: string) => Promise<void> | void,
+    onStdout?: OnStdout,
     killWhen?: () => boolean,
+    pipeStdin = false,
   ) {
-    return this.exec([bin, ...args], this.baseEnv(extra), onStdout, killWhen);
+    return this.exec([bin, ...args], this.baseEnv(extra), onStdout, killWhen, pipeStdin);
   }
 }
 
-type Request = { method: string; path: string; body: string; authorization: string | null };
+type OnStdout = (text: string, sendLast: (line: string) => void) => Promise<void> | void;
+
+type Request = { method: string; path: string; body: string; authorization: string | null; apiKey: string | null };
 
 function serve(handler: (request: Request, url: URL, base: string) => Response | Promise<Response>) {
   const requests: Request[] = [];
@@ -269,6 +302,7 @@ function serve(handler: (request: Request, url: URL, base: string) => Response |
         path: url.pathname,
         body: raw.method === "POST" ? await raw.text() : "",
         authorization: raw.headers.get("authorization"),
+        apiKey: raw.headers.get("x-goog-api-key"),
       };
       requests.push(request);
       return handler(request, url, `http://127.0.0.1:${server.port}`);
@@ -452,6 +486,77 @@ function grokEnv(base: string): Record<string, string> {
   };
 }
 
+const GOOGLE_CLIENT_ID = "scan-google-client";
+const GOOGLE_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
+
+// An ID token fx accepts: its audience, issuer and nonce match the sign-in. Its signature is not checked.
+function googleIdToken(nonce: string): string {
+  const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { iss: "https://accounts.google.com", aud: GOOGLE_CLIENT_ID, iat: now, exp: now + 3600, nonce, sub: "scan-sub", email: "scan@example.com" };
+  return `${part({ alg: "RS256", typ: "JWT" })}.${part(claims)}.scan-signature`;
+}
+
+// The Google sign-in: the authorization redirect, the code exchange and the revocation.
+function googleIssuer(tokens: { code: string; access: string; refresh: string }) {
+  const nonces = new Map<string, string>();
+  return serve((request, url) => {
+    if (url.pathname === "/o/oauth2/v2/auth") {
+      const callback = new URL(url.searchParams.get("redirect_uri")!);
+      nonces.set(tokens.code, url.searchParams.get("nonce") ?? "");
+      callback.searchParams.set("code", tokens.code);
+      callback.searchParams.set("state", url.searchParams.get("state")!);
+      return Response.redirect(callback.toString(), 302);
+    }
+    if (url.pathname === "/token") {
+      const code = new URLSearchParams(request.body).get("code") ?? "";
+      return Response.json({
+        access_token: tokens.access,
+        refresh_token: tokens.refresh,
+        expires_in: 3599,
+        refresh_token_expires_in: 604800,
+        token_type: "Bearer",
+        scope: `openid email ${GOOGLE_SCOPE}`,
+        id_token: googleIdToken(nonces.get(code) ?? ""),
+      });
+    }
+    if (url.pathname === "/revoke") return new Response("", { status: 200 });
+    return new Response("not found", { status: 404 });
+  });
+}
+
+function googleEnv(base: string): Record<string, string> {
+  return {
+    FX_TEST_GOOGLE_AUTH_URL: `${base}/o/oauth2/v2/auth`,
+    FX_TEST_GOOGLE_TOKEN_URL: `${base}/token`,
+    FX_TEST_GOOGLE_REVOKE_URL: `${base}/revoke`,
+    FX_TEST_GOOGLE_CLIENT_ID: GOOGLE_CLIENT_ID,
+    FX_TEST_GOOGLE_CLIENT_SECRET: "scan-google-secret",
+  };
+}
+
+// The Gemini API with an API key: the model list, then one streamed text turn.
+function geminiApi() {
+  return serve((request, url) => {
+    if (url.pathname === "/v1beta/models") {
+      return Response.json({ models: [{ name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true }] });
+    }
+    if (url.pathname === "/v1beta/interactions") {
+      const events: Array<[string, unknown]> = [
+        ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_scan", status: "in_progress", object: "interaction", model: "gemini-4-hydrogen" } }],
+        ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+        ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text: "SCAN_DONE" } }],
+        ["step.stop", { event_type: "step.stop", index: 0 }],
+        ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_scan", status: "completed", usage: { total_input_tokens: 4, total_output_tokens: 2 } } }],
+        ["done", "[DONE]"],
+      ];
+      const body = events.map(([name, data]) => `event: ${name}\ndata: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`).join("");
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response("not found", { status: 404 });
+  });
+}
+
 function subscriptionSession(access: string, refresh: string, expiresAtMs: number) {
   return { version: 1, access_token: access, refresh_token: refresh, expires_at_ms: expiresAtMs, account_id: "acct_scan" };
 }
@@ -467,6 +572,23 @@ function authorizeOnce(pattern: RegExp) {
     await fetch(url, { redirect: "follow" }).catch(() => {});
   };
 }
+
+// Opens the authorization URL fx prints, once, without following the redirect,
+// and pastes the callback URL it names into fx, as a person signing in over SSH does.
+function pasteCallbackOnce(pattern: RegExp): OnStdout {
+  let started = false;
+  return async (stdout, sendLast) => {
+    if (started) return;
+    const url = stdout.match(pattern)?.[0];
+    if (!url) return;
+    started = true;
+    const answer = await fetch(url, { redirect: "manual" }).catch(() => null);
+    const callback = answer?.headers.get("location");
+    if (callback) sendLast(`${callback}\n`);
+  };
+}
+
+const googleAuthorizeUrl = /http:\/\/127\.0\.0\.1:\d+\/o\/oauth2\/v2\/auth\?\S+/;
 
 // `fails` marks a scenario whose last fx must exit with an error.
 type Scenario = {
@@ -525,7 +647,7 @@ const scenarios: Scenario[] = [
         const result = await run.fx(["login"], vercelEnv(issuer.base, gateway));
         const poll = issuer.requests.find((r) => r.path === "/oauth/token");
         run.expect("the token poll carried the device code", poll?.body.includes(tokens.device) ?? false);
-        run.expect("the saved session holds the refresh token", run.saved("auth.json").includes(tokens.refresh));
+        run.expect("the saved session holds the refresh token", run.savedFxLogin().includes(tokens.refresh));
         return result;
       } finally {
         gateway.stop();
@@ -545,7 +667,7 @@ const scenarios: Scenario[] = [
         const result = await run.fx(["ask", "--json", "--no-save", "Answer directly."], vercelEnv(issuer.base, gateway));
         const refresh = issuer.requests.find((r) => r.path === "/oauth/token");
         run.expect("the refresh request carried the saved refresh token", refresh?.body.includes(old.refresh) ?? false);
-        run.expect("the saved session holds the new refresh token", run.saved("auth.json").includes(tokens.refresh));
+        run.expect("the saved session holds the new refresh token", run.savedFxLogin().includes(tokens.refresh));
         run.expect("the gateway answered a model request with the new token",
           gateway.requests.some((r: { headers: Headers }) => r.headers.get("authorization") === `Bearer ${tokens.access}`));
         return result;
@@ -592,12 +714,12 @@ const scenarios: Scenario[] = [
           () => issuer.requests.some((r) => r.path === "/oauth/token"));
         release();
         run.expect("the first fx was killed while it refreshed", killed.code !== 0);
-        run.expect("the saved login survived the kill", run.saved("auth.json").includes(old.refresh));
+        run.expect("the saved login survived the kill", run.savedFxLogin().includes(old.refresh));
         // The next fx refreshes the same saved login and saves the new one.
         const result = await run.fx(["ask", "--json", "--no-save", "Answer directly."], env);
         const refreshes = issuer.requests.filter((r) => r.path === "/oauth/token" && r.body.includes(old.refresh));
         run.expect("the next fx sent the saved refresh token again", refreshes.length === 2);
-        run.expect("the saved session holds the new refresh token", run.saved("auth.json").includes(tokens.refresh));
+        run.expect("the saved session holds the new refresh token", run.savedFxLogin().includes(tokens.refresh));
         return result;
       } finally {
         release();
@@ -617,7 +739,7 @@ const scenarios: Scenario[] = [
         const result = await run.fx(["logout"], vercelEnv(issuer.base, gateway));
         const revoke = issuer.requests.find((r) => r.path === "/oauth/revoke" && r.body.includes(old.refresh));
         run.expect("a revocation carried the saved refresh token", revoke !== undefined);
-        run.expect("the session was removed", !existsSync(join(run.fxHome, "auth.json")));
+        run.expect("the session was removed", run.noFxLogin());
         return result;
       } finally {
         gateway.stop();
@@ -751,6 +873,76 @@ const scenarios: Scenario[] = [
         return result;
       } finally {
         issuer.stop();
+      }
+    },
+  },
+  {
+    name: "google-login",
+    async run(run) {
+      const tokens = { code: run.token("CODE"), access: run.token("ACCESS"), refresh: run.token("REFRESH") };
+      const issuer = googleIssuer(tokens);
+      try {
+        const result = await run.fx(["login", "google"], googleEnv(issuer.base), authorizeOnce(googleAuthorizeUrl));
+        const exchange = issuer.requests.find((r) => r.path === "/token");
+        run.expect("the code exchange carried the authorization code", exchange?.body.includes(tokens.code) ?? false);
+        run.expect("the saved session holds the refresh token", run.saved("google-auth.json").includes(tokens.refresh));
+        return result;
+      } finally {
+        issuer.stop();
+      }
+    },
+  },
+  {
+    name: "google-login-pasted",
+    async run(run) {
+      const tokens = { code: run.token("CODE"), access: run.token("ACCESS"), refresh: run.token("REFRESH") };
+      const issuer = googleIssuer(tokens);
+      try {
+        const result = await run.fx(["login", "google"], googleEnv(issuer.base), pasteCallbackOnce(googleAuthorizeUrl), undefined, true);
+        const exchange = issuer.requests.find((r) => r.path === "/token");
+        run.expect("the code exchange carried the pasted authorization code", exchange?.body.includes(tokens.code) ?? false);
+        run.expect("the saved session holds the refresh token", run.saved("google-auth.json").includes(tokens.refresh));
+        return result;
+      } finally {
+        issuer.stop();
+      }
+    },
+  },
+  {
+    name: "google-logout",
+    async run(run) {
+      const tokens = { code: run.token("CODE"), access: run.token("ACCESS"), refresh: run.token("REFRESH") };
+      const issuer = googleIssuer(tokens);
+      try {
+        const env = googleEnv(issuer.base);
+        const login = await run.fx(["login", "google"], env, authorizeOnce(googleAuthorizeUrl));
+        run.expect("the sign-in saved a session", login.code === 0 && run.saved("google-auth.json").includes(tokens.refresh));
+        const result = await run.fx(["logout", "google", "--disconnect"], env);
+        const revoke = issuer.requests.find((r) => r.path === "/revoke" && r.body.includes(tokens.refresh));
+        run.expect("the revocation carried the saved refresh token", revoke !== undefined);
+        run.expect("the session was removed", !existsSync(join(run.fxHome, "google-auth.json")));
+        return result;
+      } finally {
+        issuer.stop();
+      }
+    },
+  },
+  {
+    name: "gemini-api-key",
+    async run(run) {
+      const key = run.token("GEMINIKEY");
+      const api = geminiApi();
+      try {
+        const path = join(run.fxHome, "gemini-api-key");
+        writeFileSync(path, key, { mode: 0o600 });
+        chmodSync(path, 0o600);
+        const result = await run.fx(["ask", "--provider", "google", "--no-save", "Answer directly."],
+          { FX_TEST_GEMINI_BASE_URL: api.base });
+        run.expect("the model request carried the saved key",
+          api.requests.some((r) => r.path === "/v1beta/interactions" && r.apiKey === key));
+        return result;
+      } finally {
+        api.stop();
       }
     },
   },

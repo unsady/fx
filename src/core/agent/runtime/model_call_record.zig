@@ -6,6 +6,7 @@ const std = @import("std");
 const types = @import("../../shared/types.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const served_model = @import("../../config/served_model.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 
 /// Takes each settled request's record from a caller that makes model
 /// requests outside the turn loop, such as compaction. The record borrows
@@ -74,6 +75,7 @@ pub fn ofResult(
             record.generation_id = checked(completion.generation_id);
             record.served_by = checked(completion.resolved_provider);
             record.served_model = servedAnswer(model, completion.served_model);
+            record.routed_model = checked(completion.routed_model);
             if (completion.finish_reason) |reason| record.finish = @tagName(reason);
             record.input_tokens = completion.usage.input_tokens;
             record.output_tokens = completion.usage.output_tokens;
@@ -108,6 +110,40 @@ pub fn ofError(
         .model = model,
         .failure = if (cancelled) null else @errorName(err),
     };
+}
+
+/// The provider's words on a failed call as its record keeps them
+/// (`types.ModelCallRecord.failure_detail`): line breaks and tabs become
+/// spaces, other control characters are left out, and the cut to
+/// `types.model_call_text_max_bytes` keeps no part of a secret it splits.
+/// `words` comes masked (`gateway_step.providerFailureWords`). Null when no
+/// text is left. The result is in `arena`.
+pub fn failureDetail(arena: std.mem.Allocator, words: []const u8) !?[]const u8 {
+    const spaced = try arena.dupe(u8, words);
+    for (spaced) |*byte| switch (byte.*) {
+        '\n', '\r', '\t' => byte.* = ' ',
+        else => {},
+    };
+    const visible = std.mem.trim(u8, try text_utils.dupeWithoutControls(arena, spaced), " ");
+    const kept = visible[0..text_utils.secretSafePrefixLen(visible, types.model_call_text_max_bytes)];
+    return checked(text_utils.utf8PrefixByBytes(kept, types.model_call_text_max_bytes));
+}
+
+test "a failed call's words are kept as one line a record may hold" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "cyber_policy: flagged. Try again.",
+        (try failureDetail(arena, " cyber_policy: flagged.\nTry\tagain.\x1b ")).?,
+    );
+    const cut = (try failureDetail(arena, text_utils.repeat("word ", 80))).?;
+    try std.testing.expect(cut.len <= types.model_call_text_max_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, cut, "word word"));
+    // A token too long to tell from a key is not cut in two.
+    const long_token: [400]u8 = @splat('w');
+    try std.testing.expectEqual(@as(?[]const u8, null), try failureDetail(arena, &long_token));
+    try std.testing.expectEqual(@as(?[]const u8, null), try failureDetail(arena, "\n\x1b\t"));
 }
 
 /// A clock that steps back never makes a negative duration.
@@ -178,6 +214,20 @@ test "a served model is kept only for a custom connection" {
     var custom_record = ofResult("host1", "gpt-4o", .turn, 0, 0, &other, false);
     gateServedModel(&custom_record, true);
     try std.testing.expectEqualStrings("llama3", custom_record.served_model.?);
+}
+
+test "a gateway reply's routed model stays on the record, and no served model notice comes of it" {
+    var routed: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .routed_model = "anthropic/claude-sonnet-4.5" } } };
+    var record = ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &routed, false);
+    gateServedModel(&record, false);
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.5", record.routed_model.?);
+    try std.testing.expect(record.served_model == null);
+
+    var unsafe: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .routed_model = "openai/gpt-5\x1b[2J" } } };
+    try std.testing.expect(ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &unsafe, false).routed_model == null);
+
+    var failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error } };
+    try std.testing.expect(ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &failed, false).routed_model == null);
 }
 
 test "a record keeps the served model only when the reply named a different model" {

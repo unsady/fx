@@ -177,13 +177,20 @@ const SERVE_MUTANTS: Mutant[] = [
       file: "store",
       target:
         "    for (candidates.items) |mod_name| {\n" +
-        "        // Best-effort sweep: a concurrent reader or lock holder keeps the folder.\n" +
-        "        _ = collect(store, mod_name) catch {};\n" +
+        "        _ = collect(store, mod_name) catch |err| switch (err) {\n" +
+        "            // A cancel of the sweep's task ends it; the next sweep collects the rest.\n" +
+        "            error.Canceled => return error.Canceled,\n" +
+        "            // Best-effort sweep: a concurrent reader or lock holder keeps the folder.\n" +
+        "            else => {},\n" +
+        "        };\n" +
         "    }",
       planted:
         "    if (false) {\n" +
         "        for (candidates.items) |mod_name| {\n" +
-        "            _ = collect(store, mod_name) catch {};\n" +
+        "            _ = collect(store, mod_name) catch |err| switch (err) {\n" +
+        "                error.Canceled => return error.Canceled,\n" +
+        "                else => {},\n" +
+        "            };\n" +
         "        }\n" +
         "    }",
     }],
@@ -1367,7 +1374,7 @@ function buildServeLab(
   const prefix = join(out, `${name}-out`);
   const build = Bun.spawnSync(
     [
-      "zig", "build", "mods-serve-lab", "-Doptimize=ReleaseSafe",
+      "zig", "build", "mods-serve-lab", "-Doptimize=ReleaseSafe", "-Dupdate-channel=dev",
       `-Dmods-serve-lab-root=${join(stageSrc, "lab_serve_root.zig")}`,
       "--prefix", prefix,
     ],

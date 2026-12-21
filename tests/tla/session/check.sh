@@ -47,9 +47,14 @@
 # designs A (single-line carrier item) and B (atomic pending file + carrier
 # item). accepted-current-survives shows fx before the fix loses accepted
 # prompts on a crash; accepted-design-a, accepted-design-a2, and
-# accepted-design-b must pass; the six accepted-mutant-* configs must fail on
+# accepted-design-b must pass; the seven accepted-mutant-* configs must fail on
 # their planted bugs; accepted-simulate-ideal and accepted-simulate-nonideal
-# run random behaviors. Pass `accepted` to run only the AcceptedInput checks.
+# run random behaviors. accepted-design-a2 and accepted-simulate-nonideal
+# also fail delivery writes partway, which fx cuts back.
+# accepted-current-failed-write shows that fx before the cut back restores a
+# delivered prompt to the composer, so Enter sends it twice;
+# accepted-mutant-a2-cut-back-full-only, which cuts back only on a full
+# disk, must fail. Pass `accepted` to run only the AcceptedInput checks.
 #
 # HistoryReadBack models the history fx sends live and the one a reload
 # reads, after any mix of compaction, crash, continuation, give-up, and a
@@ -70,7 +75,25 @@
 # fx's two old summary rules and must fail it. readback-restated shows a give-up written as a
 # new compaction line fails under the old replay. Each other
 # readback-mutant-* plants one bug its property must catch, and each
-# readback-witness-* must be violated. Pass `readback` to run only these.
+# readback-witness-* must be violated. readback-late-fifo adds a finished
+# turn's commit that lands after the next turn began, with a compaction in
+# that turn saved after the commit, as fx's main loop orders them; it must
+# pass LiveIsReload and ReadsWhole. readback-late-compact-first saves the
+# compaction first and must fail LiveIsReload, and the one-line owner gate
+# in commitCompaction must fail ReadsWhole (readback-late-owner-gate) and
+# LiveIsReload (readback-late-owner-gate-reload); readback-witness-late-copy
+# shows fifo reaches a compaction after a late copy. Pass `readback` to run
+# only these.
+#
+# GiveBack models a prompt fx gives back to the composer after the model
+# answered nothing: one log write drops the turn and keeps the prompt as an
+# unsent input, and the log withdraws it once the draft file names it.
+# giveback-design must pass. giveback-today is fx before the change, which
+# kept the turn as well, so a resend carried the prompt twice. Each
+# giveback-mutant-* plants one bug that its property must catch.
+# giveback-send-window lets a crash come between a send and the draft write
+# that follows it, which can bring the sent text back: a known gap that it
+# must show. Pass `giveback` to run only these.
 #
 # Run the real binary along the models and have TLC check every run:
 #   bun test ../drivers/session/
@@ -86,9 +109,11 @@ if [ "$#" -gt 0 ]; then
     expanded=""
     for arg in "$@"; do
         if [ "$arg" = "readback" ]; then
-            expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-design-a-summaries readback-design-a-summaries-rewrite readback-mutant-a-hold-unflushed readback-mutant-a-inner-sinks readback-simulate-ideal readback-simulate-nonideal"
+            expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-design-a-summaries readback-design-a-summaries-rewrite readback-mutant-a-hold-unflushed readback-mutant-a-inner-sinks readback-late-fifo readback-late-compact-first readback-late-owner-gate readback-late-owner-gate-reload readback-witness-late-copy readback-simulate-ideal readback-simulate-nonideal"
+        elif [ "$arg" = "giveback" ]; then
+            expanded="$expanded giveback-design giveback-today giveback-send-window giveback-mutant-withdraw-early giveback-mutant-draft-unnamed giveback-mutant-draft-unnamed-clear giveback-mutant-two-writes"
         elif [ "$arg" = "accepted" ]; then
-            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-simulate-ideal accepted-simulate-nonideal"
+            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-current-failed-write accepted-mutant-a2-cut-back-full-only accepted-simulate-ideal accepted-simulate-nonideal"
         else
             expanded="$expanded $arg"
         fi
@@ -176,8 +201,17 @@ AcceptedInput accepted-mutant-b-no-dedupe NeverDeliveredTwice
 AcceptedInput accepted-mutant-a-withdraw-after-drop WithdrawnStaysGone
 AcceptedInput accepted-mutant-a2-marker-later DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-withdraw-before-composer AcceptedSurvives
+AcceptedInput accepted-current-failed-write DeliveredNeverRestored
+AcceptedInput accepted-mutant-a2-cut-back-full-only DeliveredNeverRestored
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted
 AcceptedInput accepted-simulate-nonideal simulate $sim_accepted
+GiveBack giveback-design -
+GiveBack giveback-today NoDoubleInstruction
+GiveBack giveback-send-window NoDoubleInstruction
+GiveBack giveback-mutant-withdraw-early NoLoss
+GiveBack giveback-mutant-draft-unnamed OnceAfterReopen
+GiveBack giveback-mutant-draft-unnamed-clear NotResurrected
+GiveBack giveback-mutant-two-writes NoLoss
 HistoryReadBack readback-current-pre-cut LiveIsReload
 HistoryReadBack readback-current-multi-hop LiveIsReload
 HistoryReadBack readback-design-a -
@@ -198,6 +232,11 @@ HistoryReadBack readback-mutant-a-number-only LiveIsReload
 HistoryReadBack readback-design-a-rewrite -
 HistoryReadBack readback-mutant-a-one-turn LiveIsReload
 HistoryReadBack readback-design-a-summaries -
+HistoryReadBack readback-late-fifo -
+HistoryReadBack readback-late-compact-first LiveIsReload
+HistoryReadBack readback-late-owner-gate ReadsWhole
+HistoryReadBack readback-late-owner-gate-reload LiveIsReload
+HistoryReadBack readback-witness-late-copy NeverCompactAfterLateCopy
 HistoryReadBack readback-design-a-summaries-rewrite -
 HistoryReadBack readback-mutant-a-hold-unflushed DetailInLogOrder
 HistoryReadBack readback-mutant-a-inner-sinks DetailInLogOrder

@@ -30,6 +30,13 @@ pub const TraceContext = struct {
     turn_id: u64 = 0,
     step_id: u64 = 0,
     subagent_id: u64 = 0,
+    /// The chat whose work this is, which `/trace` attributes its records to
+    /// (`diagnostics.openChat`); 0 when the caller names none.
+    chat: u64 = 0,
+    /// Which send of its request a model request is, counted as the status
+    /// line counts tries (`RequestRecovery.tryNumber`); 0 for a request that
+    /// is not a turn's own.
+    try_number: u16 = 0,
 };
 
 var state_mutex: std.Io.Mutex = .init;
@@ -73,8 +80,15 @@ pub fn nextTurnId() u64 {
     return next_turn_id.fetchAdd(1, .seq_cst);
 }
 
+var next_step_id_wasi: u64 = 1;
+
 pub fn nextStepId() u64 {
-    if (comptime @import("builtin").target.os.tag == .wasi) return 1;
+    if (comptime @import("builtin").target.os.tag == .wasi) {
+        const id = next_step_id_wasi;
+        next_step_id_wasi +%= 1;
+        if (next_step_id_wasi == 0) next_step_id_wasi = 1;
+        return id;
+    }
     return next_step_id.fetchAdd(1, .seq_cst);
 }
 

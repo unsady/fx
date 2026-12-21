@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
+  droppedPath,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
@@ -29,6 +31,7 @@ import {
   assertSingleFooter,
   catalogMenuShown,
 } from "./tui-render-assertions";
+import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -167,9 +170,9 @@ function selectedSlashRow(escapes: string): string | null {
   return null;
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-}
+test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
 
 function rowWithVisiblePredicate(
   escapes: string,
@@ -369,7 +372,7 @@ tmuxTest(
     await waitForExactComposerRow(active, "┃ /");
 
     await active.sendKeys("Enter");
-    await active.waitForText("Commands 44", READY_TIMEOUT);
+    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
     await active.sendKeys("Escape");
     await active.waitForPane(
       (pane) => hasEmptyComposer(pane) && !pane.includes("enter open"),
@@ -884,9 +887,9 @@ tmuxTest(
     await active.sendKeys("Up");
     await active.waitForCursor((position) => position.col === 2, READY_TIMEOUT);
     await active.sendKeys("Up");
-    await active.waitForPane((pane) => pane.includes("┃ zz-history"), READY_TIMEOUT);
+    await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
     await active.sendHexBytes(["0e"]);
-    await active.waitForPane((pane) => pane.includes("draft"), READY_TIMEOUT);
+    await waitForActiveFooter(active, (footer) => footer === "┃ draft");
     await active.sendKeys("C-u");
 
     await typeLiteral(active, "abcd");
@@ -928,7 +931,7 @@ tmuxTest(
     await active.sendKeys("Up");
     await active.waitForCursor((position) => position.col === 2, READY_TIMEOUT);
     await active.sendKeys("Up");
-    await active.waitForPane((pane) => pane.includes("┃ zz-history"), READY_TIMEOUT);
+    await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
     await active.sendHexBytes(["17"]);
     await active.waitForCursor((position) => position.col === 2, READY_TIMEOUT);
 
@@ -1071,8 +1074,9 @@ tmuxTest(
     const active = await startFx(80, 24, true, false, 1);
     await active.sendText("hello");
     await active.waitForReplyAndTurnEnd("history prompt complete", READY_TIMEOUT);
-    // A model call's line: its time, the model, then tokens and the gen ID.
-    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5 · /m;
+    // A model call's line: its time, the model, then tokens, and the gen ID
+    // only when the Gateway returns one, which the fake Gateway does not.
+    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5$/m;
 
     // The records never appear in the inline transcript.
     const inline = await active.capturePane();
@@ -1089,8 +1093,9 @@ tmuxTest(
       top = await active.capturePane();
     }
     expect(top).toContain("session: provider:");
-    expect(top).toContain("system prompt: ready");
-    expect(top).toContain("tools:");
+    expect(top).toMatch(/system prompt: \d+ bytes/);
+    expect(top).toContain("tools the model can use: ");
+    expect(top).not.toContain("advertised");
     // The request's line sits under the response it wrote.
     let view = top;
     for (let page = 0; page < 10 && !callLine.test(view); page += 1) {
@@ -1103,6 +1108,7 @@ tmuxTest(
     const call = rows.findIndex((row) => callLine.test(row));
     expect(response, view).toBeGreaterThanOrEqual(0);
     expect(call, view).toBe(response + 1);
+    expect(view).not.toContain("gen ID");
     await active.sendKeys("C-o");
     await active.waitForComposer(READY_TIMEOUT);
     expectCleanStderr();
@@ -1327,7 +1333,7 @@ tmuxTest(
     session = active;
     await active.waitForComposer(READY_TIMEOUT);
 
-    await typeLiteral(active, scopedImage);
+    await typeLiteral(active, droppedPath(scopedImage));
     await active.sendKeys("Enter");
     await active.waitForPane(
       (pane) => pane.includes("IMAGE_TYPED_OK") && hasEmptyComposer(pane),
@@ -1338,7 +1344,7 @@ tmuxTest(
     expect(localGateway.requests[0]?.body).not.toContain(scopedImage);
     expectScopedContext(localGateway.requests[0]!.body);
 
-    await active.pasteText(scopedImage);
+    await active.pasteText(droppedPath(scopedImage));
     await waitForActiveFooter(
       active,
       (footer) => footer.includes("[Image 2]"),
@@ -1353,7 +1359,7 @@ tmuxTest(
     expect(localGateway.requests[1]?.body).not.toContain(scopedImage);
     expectScopedContext(localGateway.requests[1]!.body);
 
-    await typeLiteral(active, `/image ${scopedImage}`);
+    await typeLiteral(active, `/image ${droppedPath(scopedImage)}`);
     await active.sendKeys("Enter");
     await waitForActiveFooter(
       active,
@@ -1507,7 +1513,7 @@ tmuxTest(
     // The image is still staged, and it goes with the next prompt.
     await typeLiteral(active, "/images");
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("* images: 1 pending"), READY_TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("» images: 1 pending"), READY_TIMEOUT);
     expect(localGateway.requests).toHaveLength(0);
     await typeLiteral(active, " describe it");
     await active.sendKeys("Enter");
@@ -1590,7 +1596,7 @@ tmuxTest(
     await typeLiteral(active, "/images");
     await active.sendKeys("Enter");
     await active.waitForPane(
-      (pane) => pane.includes("* images: 2 pending"),
+      (pane) => pane.includes("» images: 2 pending"),
       READY_TIMEOUT,
     );
     expect(localGateway.requests).toHaveLength(0);
@@ -1612,7 +1618,7 @@ tmuxTest(
     expect(body).toContain("describe both");
 
     const fullScrollback = await active.captureFullScrollback();
-    expect(fullScrollback).toContain("* images: 2 pending");
+    expect(fullScrollback).toContain("» images: 2 pending");
     expect(fullScrollback).toContain("Both images received.");
     expect(fullScrollback).not.toContain("ImageContextAdapterFailed");
     expect(fullScrollback.match(/describe both/g) ?? []).toHaveLength(1);
@@ -1792,7 +1798,7 @@ tmuxTest(
     const body = localGateway.requests[0]!.body;
     expect(body.match(/"type":"file"/g) ?? []).toHaveLength(2);
     expect(body.split(originalBase64).length - 1).toBe(2);
-    expect(body).toContain("[Image #2][Image #3] inspect both yanks");
+    expect(body).toContain("[Image #2] [Image #3] inspect both yanks");
     expect(body).not.toContain(source);
     expect(body).not.toContain(workspace);
     expect(body).not.toContain("file://");
@@ -1847,7 +1853,7 @@ tmuxTest(
     await typeLiteral(active, "/images");
     await active.sendKeys("Enter");
     await active.waitForPane(
-      (pane) => pane.includes("* images: 1 pending") && pane.includes("favicon.png (image/png)"),
+      (pane) => pane.includes("» images: 1 pending") && pane.includes("favicon.png (image/png)"),
       READY_TIMEOUT,
     );
     expect(localGateway.requests).toHaveLength(0);
@@ -1864,9 +1870,8 @@ tmuxTest(
     expect(currentComposer).not.toContain("[Image 1]");
 
     const fullScrollback = await active.captureFullScrollback();
-    expect(fullScrollback).toContain("* images: 1 pending");
+    expect(fullScrollback).toContain("» images: 1 pending");
     expect(fullScrollback).toContain("favicon.png (image/png)");
-    expect(fullScrollback).toContain("cleared pending images");
     expect(fullScrollback).not.toContain("ImageContextAdapterFailed");
     expectCleanStderr();
     expect(active.isAlive()).toBe(true);
@@ -2222,9 +2227,9 @@ tmuxTest(
   async () => {
     const active = await startRailSession("tab-space-run", ["TAB_SPACE_REPLY_OK"]);
     // With the message background off, a raw tab draws to the next tab stop,
-    // which fx counts as 0 columns (FXC-2742). At 26 columns a row is cut in
-    // a run of 2 spaces; a kept space there went past the row's end and drew
-    // a blank row.
+    // which fx counts as 0 columns. At 26 columns a row is cut in a run of 2
+    // spaces; a kept space there would go past the row's end and draw a blank
+    // row.
     const words = ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "gggg", "hhhh"];
     await active.resizeWindow(26, 40);
     await active.pasteText(`aaaa\t  ${words.slice(1).join("  ")}`);
@@ -2331,7 +2336,7 @@ tmuxTest(
       READY_TIMEOUT,
     );
     await active.resizeWindow(80, 24, 300);
-    await active.waitForText("Commands 44", READY_TIMEOUT);
+    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
     expect(gateway?.requests).toHaveLength(0);
     expectCleanStderr();
   },

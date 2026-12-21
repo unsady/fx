@@ -7,6 +7,7 @@ const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const error_codes = @import("error_codes.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
@@ -79,7 +80,7 @@ fn validate_request(request: stream_provider.RequestData, has_thinking_level: bo
     configured_provider.validate_model_id(request.model) catch return error.InvalidModel;
     const options = request.provider_options;
     if (options.reasoning != null and !has_thinking_level) return error.UnsupportedProviderOption;
-    if (options.fast or options.ultrafast or options.prompt_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
+    if (options.fast or options.ultrafast or options.prompt_caching or options.explicit_prefix_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
     if (options.provider_order.len != 0) return error.UnsupportedProviderOption;
     if (request.response_format) |format| if (format.schema != .object) return error.UnsupportedResponseFormat;
     if (request.verified_images) |images| if (images.len != 0) {
@@ -459,9 +460,18 @@ pub const Limits = struct {
 /// the next accept, finish, or deinit.
 const Deltas = struct {
     content: ?[]const u8 = null,
+    reasoning_started: bool = false,
     reasoning: ?[]const u8 = null,
-    tool_started: ?struct { id: []const u8, name: []const u8 } = null,
+    tool_started: ?struct {
+        id: []const u8,
+        name: []const u8,
+        arguments_json: ?[]const u8 = null,
+    } = null,
     tool_input: ?[]const u8 = null,
+    tool_input_progress: ?struct {
+        id: []const u8,
+        arguments: []const u8,
+    } = null,
 };
 
 const Step = struct {
@@ -679,7 +689,7 @@ const Reducer = struct {
         self.steps.appendAssumeCapacity(.{ .kind = .thought, .slot = self.thoughts.items.len - 1 });
         const part = &self.thoughts.items[self.thoughts.items.len - 1];
         if (non_null(step, "signature")) |value| _ = try self.append_reasoning(&part.signature, try string(value));
-        return .{ .reasoning = try self.append_step_text_parts(step, "summary", &part.summary, true) };
+        return .{ .reasoning_started = true, .reasoning = try self.append_step_text_parts(step, "summary", &part.summary, true) };
     }
 
     fn append_step_text_parts(
@@ -725,7 +735,8 @@ const Reducer = struct {
         self.steps.appendAssumeCapacity(.{ .kind = .function_call, .slot = self.tools.items.len });
         self.tools.appendAssumeCapacity(tool);
         const stored = &self.tools.items[self.tools.items.len - 1];
-        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.? } };
+        if (stored.name.?.len == 0) return .{};
+        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input } };
     }
 
     fn tool_source_id(self: *const Reducer, value: ?std.json.Value) Error!?[]const u8 {
@@ -768,7 +779,11 @@ const Reducer = struct {
                 const partial = try string(delta.get("arguments") orelse return error.InvalidEvent);
                 const start = tool.arguments.items.len;
                 try append_bounded(self.alloc, &tool.arguments, partial, self.limits.arguments_bytes, error.ArgumentsTooLarge);
-                return .{ .tool_input = if (partial.len == 0) null else tool.arguments.items[start..] };
+                if (partial.len == 0) return .{};
+                return .{
+                    .tool_input = tool.arguments.items[start..],
+                    .tool_input_progress = if (tool.name.?.len > 0) .{ .id = tool.id.?, .arguments = tool.arguments.items } else null,
+                };
             },
             .thought_signature => {
                 if (step.kind != .thought) return error.InvalidEvent;
@@ -979,29 +994,15 @@ fn error_code(root: std.json.ObjectMap) ?[]const u8 {
 }
 
 fn failure_kind(code: []const u8) stream_provider.FailureKind {
-    const kinds = std.StaticStringMap(stream_provider.FailureKind).initComptime(.{
-        .{ "invalid_request", .invalid_request },
-        .{ "invalid_argument", .invalid_request },
-        .{ "unauthenticated", .unauthorized },
-        .{ "unauthorized", .unauthorized },
-        .{ "permission_denied", .forbidden },
-        .{ "forbidden", .forbidden },
-        .{ "request_too_large", .request_too_large },
-        .{ "payload_too_large", .request_too_large },
-        .{ "rate_limit_exceeded", .rate_limited },
-        .{ "resource_exhausted", .rate_limited },
-        .{ "too_many_requests", .rate_limited },
-        .{ "internal_error", .server_error },
-        .{ "internal", .server_error },
-        .{ "server_error", .server_error },
-        .{ "bad_gateway", .bad_gateway },
-        .{ "service_unavailable", .unavailable },
-        .{ "unavailable", .unavailable },
-        .{ "overloaded", .unavailable },
-        .{ "gateway_timeout", .gateway_timeout },
-        .{ "deadline_exceeded", .gateway_timeout },
-    });
-    return kinds.get(code) orelse .provider_error;
+    return error_codes.kindOf(code) orelse .provider_error;
+}
+
+test "a Gemini error code reads as the same failure as other providers' codes" {
+    try std.testing.expectEqual(stream_provider.FailureKind.unavailable, failure_kind("unavailable"));
+    try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure_kind("overloaded_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.gateway_timeout, failure_kind("timeout_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, failure_kind("authentication_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.provider_error, failure_kind("something_new"));
 }
 
 fn object(value: std.json.Value) Error!std.json.ObjectMap {
@@ -1047,7 +1048,11 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
     if (deltas.tool_started) |tool| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name } });
+        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
+    }
+    if (deltas.reasoning_started) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.reasoning_started);
     }
     if (deltas.reasoning) |text| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -1060,6 +1065,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
     if (deltas.tool_input) |text| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_input_delta = text });
+    }
+    if (deltas.tool_input_progress) |progress| {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
     }
 }
 
@@ -1180,6 +1189,8 @@ const Recorder = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_input: std.ArrayList(u8) = .empty,
     started: std.ArrayList(u8) = .empty,
+    /// The name of each event, in order, such as `reasoning_started;content_delta;`.
+    kinds: std.ArrayList(u8) = .empty,
     failed: bool = false,
 
     fn sink(self: *Recorder) stream_provider.EventSink {
@@ -1188,6 +1199,9 @@ const Recorder = struct {
 
     fn emit_event(context: *anyopaque, event: stream_provider.Event) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
+        self.kinds.print(self.alloc, "{s};", .{@tagName(event)}) catch {
+            self.failed = true;
+        };
         self.record(event) catch {
             self.failed = true;
         };
@@ -1199,7 +1213,7 @@ const Recorder = struct {
             .reasoning_delta => |text| try self.reasoning.appendSlice(self.alloc, text),
             .tool_input_delta => |text| try self.tool_input.appendSlice(self.alloc, text),
             .tool_started => |tool| try self.started.print(self.alloc, "{s}:{s};", .{ tool.id, tool.name }),
-            .tool_input_progress, .provider_tool_result => {},
+            .tool_input_progress, .provider_tool_result, .reasoning_started => {},
         }
     }
 
@@ -1208,6 +1222,7 @@ const Recorder = struct {
         self.reasoning.deinit(self.alloc);
         self.tool_input.deinit(self.alloc);
         self.started.deinit(self.alloc);
+        self.kinds.deinit(self.alloc);
     }
 };
 
@@ -1769,6 +1784,71 @@ test "gemini interactions consume_stream saves thought steps in order and round-
     try std.testing.expectEqualStrings("model_output", steps[3].object.get("type").?.string);
 }
 
+test "gemini interactions reasoning start: a thought step with only a signature says so before the answer" {
+    const alloc = std.testing.allocator;
+    const wire = sse_wire(&.{
+        test_created,
+        \\{"event_type":"step.start","index":0,"step":{"type":"thought"}}
+        ,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-0"}}
+        ,
+        test_stop_0,
+        \\{"event_type":"step.start","index":1,"step":{"type":"model_output"}}
+        ,
+        \\{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Answer."}}
+        ,
+        \\{"event_type":"step.stop","index":1}
+        ,
+        test_completed,
+        test_done,
+    });
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var result = try test_consume(alloc, wire, test_request(), recorder.sink());
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorder.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", recorder.kinds.items);
+    try std.testing.expectEqualStrings("", recorder.reasoning.items);
+}
+
+test "gemini interactions reasoning start: a cancel before a thought step's start ends the stream with no start" {
+    const alloc = std.testing.allocator;
+    // The start checks the cancel flag before it reaches the sink, as every event does.
+    {
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var cancelled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Cancelled, emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
+        try std.testing.expectEqualStrings("", recorder.kinds.items);
+    }
+    const Canceller = struct {
+        recorder: *Recorder,
+        flag: *std.atomic.Value(bool),
+        fn emit_event(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            Recorder.emit_event(self.recorder, event);
+            if (event == .content_delta) self.flag.store(true, .seq_cst);
+        }
+    };
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var flag = std.atomic.Value(bool).init(false);
+    var canceller: Canceller = .{ .recorder = &recorder, .flag = &flag };
+    const wire = sse_wire(&.{
+        test_created,
+        \\{"event_type":"step.start","index":0,"step":{"type":"model_output"}}
+        ,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Answer."}}
+        ,
+        test_stop_0,
+        \\{"event_type":"step.start","index":1,"step":{"type":"thought"}}
+        ,
+    });
+    var source = std.Io.Reader.fixed(wire);
+    try std.testing.expectError(error.Cancelled, consume_stream(alloc, &source, test_request(), .{}, .{ .context = &canceller, .emit_fn = Canceller.emit_event }, &flag, null));
+    try std.testing.expectEqualStrings("content_delta;", recorder.kinds.items);
+}
+
 test "gemini interactions consume_stream assembles function call from arguments_delta and requires_action" {
     const alloc = std.testing.allocator;
     const wire = sse_wire(&.{
@@ -2136,4 +2216,74 @@ test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes clea
 
 test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_interactions_stream, gemini_interactions_stream_buffer_bytes);
+}
+
+test "gemini interactions reports complete function_call steps and argument progress once per request before completion" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        alloc: Allocator,
+        started: std.ArrayList(u8) = .empty,
+        progress: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.progress.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_started => |tool| self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom"),
+                .tool_input_progress => |p| self.progress.print(self.alloc, "{s}={s};", .{ p.id, p.arguments }) catch @panic("test oom"),
+                else => {},
+            }
+        }
+    };
+
+    const wire = sse_wire(&.{
+        test_created,
+        // Call 0: complete arguments on step.start.
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"write_file\",\"arguments\":{\"path\":\"a.txt\"}}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        // Call 1: empty start followed by partial argument deltas.
+        "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"c2\",\"name\":\"read_file\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"path\\\":\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"\\\"b.txt\\\"}\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":1}",
+        // Call 2: repeated id gets distinct fx id.
+        "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"grep_files\",\"arguments\":{\"pattern\":\"x\"}}}",
+        "{\"event_type\":\"step.stop\",\"index\":2}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"requires_action\"}}",
+        test_done,
+    });
+
+    var sink: Sink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var source = std.Io.Reader.fixed(wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, test_tool_request(), .{}, .{ .context = &sink, .emit_fn = Sink.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "c1:write_file:{\"path\":\"a.txt\"};c2:read_file:;fx_call_1:grep_files:{\"pattern\":\"x\"};",
+        sink.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "c2={\"path\":;c2={\"path\":\"b.txt\"};",
+        sink.progress.items,
+    );
+
+    // Empty tool name never emits a guessed start before finish rejects it.
+    var empty_sink: Sink = .{ .alloc = alloc };
+    defer empty_sink.deinit();
+    const empty_wire = sse_wire(&.{
+        test_created,
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c0\",\"name\":\"\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"requires_action\"}}",
+        test_done,
+    });
+    var empty_source = std.Io.Reader.fixed(empty_wire);
+    try std.testing.expectError(error.InvalidToolName, consume_stream(alloc, &empty_source, test_tool_request(), .{}, .{ .context = &empty_sink, .emit_fn = Sink.emit }, &cancelled, null));
+    try std.testing.expectEqualStrings("", empty_sink.started.items);
 }

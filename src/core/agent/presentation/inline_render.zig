@@ -4,30 +4,32 @@ const display_width = @import("../../shared/display_width.zig");
 const Allocator = std.mem.Allocator;
 const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const unicode_classes = @import("../../shared/unicode_classes.zig");
 const payload = @import("payload.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const build_options = @import("build_options");
 const host_target = @import("../../hosts/target.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 /// Renders heading content: emphasis is resolved normally, but bold tags are
 /// suppressed because the heading style already owns bold.
-/// `heading_open` is the heading's color, written again after each code span
-/// or link closes the foreground, so the rest of the heading keeps it.
+/// `level_open` is the level's attributes, such as its bold and underline,
+/// and `heading_open` is the heading's color, both already written.
 pub fn writeInlineNoBold(
     alloc: Allocator,
     text: []const u8,
     out: *std.ArrayList(u8),
-    restore_underline_after_link: bool,
+    level_open: []const u8,
     heading_open: []const u8,
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
     mode: Mode,
 ) !void {
     try renderInline(alloc, text, out, .{
-        .restore_underline_after_link = restore_underline_after_link,
         .suppress_bold = true,
+        .context_open = level_open,
         .restore_after_close = heading_open,
         .mode = mode,
     }, footnotes, link_id);
@@ -37,14 +39,32 @@ pub fn writeInline(
     alloc: Allocator,
     text: []const u8,
     out: *std.ArrayList(u8),
-    restore_underline_after_link: bool,
+    footnotes: ?*const payload.FootnoteSink,
+    link_id: *u32,
+    mode: Mode,
+) !void {
+    try renderInline(alloc, text, out, .{ .mode = mode }, footnotes, link_id);
+}
+
+/// Renders one table cell, where a `<br>` tag starts a new line of the cell
+/// (`payload.table_cell_line_break`): a GFM row holds no newline, so models
+/// write one, and GitHub draws it as a line break. A header cell is drawn in
+/// the header's bold (`block_render.writeTableHeaderCell`), so it draws no
+/// bold of its own.
+pub fn writeTableCellInline(
+    alloc: Allocator,
+    text: []const u8,
+    out: *std.ArrayList(u8),
+    is_header: bool,
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
     mode: Mode,
 ) !void {
     try renderInline(alloc, text, out, .{
-        .restore_underline_after_link = restore_underline_after_link,
+        .suppress_bold = is_header,
+        .context_open = if (is_header) ansi.bold_open else "",
         .mode = mode,
+        .table_cell = true,
     }, footnotes, link_id);
 }
 
@@ -73,12 +93,30 @@ pub const Mode = union(enum) {
     }
 };
 
+/// Where an inline run renders. A terminal link cannot hold another link, so
+/// a link label shows a nested link or URL as its text, and an image
+/// description shows as plain text, as CommonMark's alt text does. A label
+/// holds the run around its link, which draws again the styles that a close
+/// in the label ends.
+const Nesting = union(enum) { top, link_label: *const LinkAround, image_description };
+
+/// The run around a link: its options and the styles it drew on its base.
+const LinkAround = struct {
+    options: InlineOptions,
+    drawn: *DrawnStyles,
+};
+
 const InlineOptions = struct {
-    restore_underline_after_link: bool = false,
     suppress_bold: bool = false,
-    /// Re-emitted after a code span or link resets the foreground.
+    /// The attributes the line is drawn in, such as a heading level's bold
+    /// and underline. A close of a code span, a link, or a footnote marker
+    /// can end them too, so each one it ends is drawn again after it.
+    context_open: []const u8 = "",
+    /// Re-emitted after a code span, a link, or a footnote marker resets the foreground.
     restore_after_close: []const u8 = "",
     mode: Mode = .committed,
+    nesting: Nesting = .top,
+    table_cell: bool = false,
 };
 
 /// Inline rendering runs in three passes over one line:
@@ -102,7 +140,7 @@ fn renderInline(
 ) !void {
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
-    const scan = try tokenize(alloc, text, &tokens, footnotes, options.mode, null);
+    const scan = try tokenize(alloc, text, &tokens, footnotes, options.mode, options.table_cell, null);
 
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(alloc);
@@ -112,7 +150,37 @@ fn renderInline(
     if (scan.rule_fired or end_closes.items.len > 0 or finalRunLeftLiteral(tokens.items, scan.end)) options.mode.noteFired();
 
     const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
-    try emitTokens(alloc, text, tokens.items, matched, out, options, link_id);
+    try emitTokens(alloc, text, tokens.items, matched, out, options, .{ 0, 0, 0 }, link_id);
+}
+
+const label_scratch_bytes = 4096;
+
+/// Renders a complete link's label as its own inline run, so emphasis pairs
+/// only inside it, as CommonMark's does. `outer_depth` is the styles open
+/// around the link, which a style that closes inside the label keeps on. It
+/// names its error set because it and `emitTokens` call each other.
+fn renderLinkLabel(
+    alloc: Allocator,
+    label: []const u8,
+    out: *std.ArrayList(u8),
+    options: InlineOptions,
+    outer_depth: [3]usize,
+    link_id: *u32,
+) anyerror!void {
+    // A label is short, so its lists usually fit here and take no heap allocation.
+    var scratch_buffer: [label_scratch_bytes]u8 = undefined;
+    var scratch_state = std.heap.BufferFirstAllocator.init(&scratch_buffer, alloc);
+    const scratch = scratch_state.allocator();
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(scratch);
+    const scan = try tokenize(scratch, label, &tokens, null, .committed, false, null);
+    var matches: std.ArrayList(Match) = .empty;
+    defer matches.deinit(scratch);
+    var end_closes: std.ArrayList(u32) = .empty;
+    defer end_closes.deinit(scratch);
+    try matchDelimiters(scratch, tokens.items, &matches, &end_closes, .committed);
+    const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
+    try emitTokens(alloc, label, tokens.items, matched, out, options, outer_depth, link_id);
 }
 
 const Style = enum { bold, italic, strike };
@@ -142,6 +210,8 @@ const Token = union(enum) {
     link: struct { link: InlineLink, visible_prefix: ?[]const u8 },
     footnote: usize,
     delimiter: Delimiter,
+    /// A `<br>` in a table cell (`writeTableCellInline`).
+    line_break,
 };
 
 const Match = struct {
@@ -220,6 +290,7 @@ fn tokenize(
     tokens: *std.ArrayList(Token),
     footnotes: ?*const payload.FootnoteSink,
     mode: Mode,
+    table_cell: bool,
     turned_off: ?*std.ArrayList(PairSpan),
 ) !Scan {
     if (builtin.is_test) tokenized_bytes_for_test += text.len;
@@ -260,9 +331,18 @@ fn tokenize(
             }
             const run = backtickRunLength(text, i);
             if (mode.isOpenEnd()) {
-                // An unpartnered run opens a code span that runs to the end of the text.
+                // An unpartnered run opens a code span that runs to the end
+                // of the text. In a table cell, a shorter run that ends the
+                // text may still grow into its closer, so it shows nothing
+                // yet: a cell that got narrower could bring back a layout
+                // the table had left (`expectOpenCellNeverNarrows`).
+                var content_end = limit;
+                if (table_cell) {
+                    while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
+                    if (limit - content_end >= run) content_end = limit;
+                }
                 try flushLiteral(alloc, text, tokens, literal_start, i);
-                try tokens.append(alloc, .{ .code = text[i + run .. limit] });
+                try tokens.append(alloc, .{ .code = text[i + run .. content_end] });
                 literal_start = limit;
                 i = limit;
                 rule_fired = true;
@@ -282,11 +362,29 @@ fn tokenize(
                 literal_start = i;
                 continue;
             }
+            // In a table cell, the last bytes may still become one
+            // character, so they show nothing yet (`expectOpenCellNeverNarrows`).
+            if (mode.isOpenEnd() and table_cell and entityStillOpen(text[0..limit], i)) {
+                try flushLiteral(alloc, text, tokens, literal_start, i);
+                literal_start = limit;
+                i = limit;
+                rule_fired = true;
+                continue;
+            }
         }
 
         if (c == '\\' and i + 1 == text.len and first_unfinished == null) first_unfinished = i;
         if (c == '\\' and i + 1 == limit and mode.isOpenEnd()) {
             // A lone backslash at the end would escape the next byte, so it shows nothing yet.
+            try flushLiteral(alloc, text, tokens, literal_start, i);
+            literal_start = limit;
+            i = limit;
+            rule_fired = true;
+            continue;
+        }
+        if (c == '!' and i + 1 == text.len and mode.isOpenEnd() and table_cell) {
+            // In a table cell, a `[` after a final `!` would open an image,
+            // so it shows nothing yet (`expectOpenCellNeverNarrows`).
             try flushLiteral(alloc, text, tokens, literal_start, i);
             literal_start = limit;
             i = limit;
@@ -368,13 +466,34 @@ fn tokenize(
 
         if (first_unfinished == null and !mode.isOpenEnd() and bracketStillOpen(text, i, next_close_bracket)) first_unfinished = i;
         if (mode.isOpenEnd()) {
-            if (openEndLinkOpener(text, i, next_close_bracket)) |opener| {
+            if (openEndLinkOpener(text, i, next_close_bracket, table_cell)) |opener| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 i = opener.end;
                 literal_start = i;
                 if (opener.limit) |close| limit = close;
                 rule_fired = true;
                 continue;
+            }
+        }
+
+        if (table_cell and c == '<') {
+            switch (lineBreakTagAt(text[0..limit], i)) {
+                .none => {},
+                .complete => |end| {
+                    try flushLiteral(alloc, text, tokens, literal_start, i);
+                    try tokens.append(alloc, .line_break);
+                    i = end;
+                    literal_start = i;
+                    continue;
+                },
+                // The cell's last bytes may still become a `<br>`, so they show nothing yet.
+                .partial => if (mode.isOpenEnd()) {
+                    try flushLiteral(alloc, text, tokens, literal_start, i);
+                    literal_start = limit;
+                    i = limit;
+                    rule_fired = true;
+                    continue;
+                },
             }
         }
 
@@ -427,13 +546,38 @@ fn tokenize(
     return .{ .end = limit, .rule_fired = rule_fired, .first_unfinished = first_unfinished };
 }
 
+const LineBreakTag = union(enum) {
+    none,
+    /// The text ends inside what can still become the tag.
+    partial,
+    /// The tag ends before this index.
+    complete: usize,
+};
+
+/// Reads a `<br>` tag at `start` as GFM reads an open tag with no attributes
+/// (spec 6.10): any letter case, then optional spaces and an optional `/`,
+/// so `<br>`, `<br/>`, `<br />`, and `<BR>`.
+fn lineBreakTagAt(text: []const u8, start: usize) LineBreakTag {
+    var i = start;
+    for ("<br") |want| {
+        if (i == text.len) return .partial;
+        if (std.ascii.toLower(text[i]) != want) return .none;
+        i += 1;
+    }
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
+    if (i < text.len and text[i] == '/') i += 1;
+    if (i == text.len) return .partial;
+    return if (text[i] == '>') .{ .complete = i + 1 } else .none;
+}
+
 /// How much of an open line, the line a stream has not finished, already
 /// shows in its final form: the whole words before the first mark that has no
 /// partner yet. An unpaired backtick run, `**`, `_`, `~~`, `[`, or `<` may
 /// still pair with later bytes, so it and everything after it wait. The last
 /// word waits too, since later bytes can still join it, and so does a wide
 /// character at the very end, which a skin tone or a combining mark can still
-/// join (FXC-2779).
+/// join. `text` is the line as it renders, its terminal-safe copy:
+/// a control byte that the copy escapes can change which marks pair.
 pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
@@ -447,7 +591,7 @@ pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     const any_note = anyNoteSink(&no_note);
     var turned_off: std.ArrayList(PairSpan) = .empty;
     defer turned_off.deinit(alloc);
-    const scan = try tokenize(alloc, text, &tokens, &any_note, .committed, &turned_off);
+    const scan = try tokenize(alloc, text, &tokens, &any_note, .committed, false, &turned_off);
     try matchDelimiters(alloc, tokens.items, &matches, &end_closes, .committed);
     var cut = scan.first_unfinished orelse text.len;
     if (firstUnpairedOpener(tokens.items)) |start| cut = @min(cut, start);
@@ -533,7 +677,7 @@ fn pairSpans(alloc: Allocator, tokens: []const Token, matches: []const Match) ![
 /// is no end, nor is one inside a link or a code span, which shows as one. A
 /// last word with nothing after it is not whole, since later bytes can join
 /// it, nor is a word end that the next code point joins, such as a ZWJ, a
-/// skin tone, or a combining mark (FXC-2779).
+/// skin tone, or a combining mark.
 fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []const PairSpan) usize {
     var atomic = AtomicTokens{ .text = text, .tokens = tokens };
     var next_span: usize = 0;
@@ -541,7 +685,7 @@ fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []c
     var shown: usize = 0;
     var pos: usize = 0;
     while (pos < cut) {
-        const end = display_width.nextWordPieceEnd(text, pos, false);
+        const end = display_width.nextWordPieceEnd(text, pos);
         if (end <= pos or end > cut) break;
         pos = end;
         const blank_after = text[end - 1] == ' ' or text[end - 1] == '\t';
@@ -624,13 +768,16 @@ const OpenEndOpener = struct {
 
 /// Open-end mode: a `[` or `![` whose link is still unfinished shows only its
 /// text. `close` is the first `]` at or after `i`.
-fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize) ?OpenEndOpener {
+fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize, table_cell: bool) ?OpenEndOpener {
     const bracket = if (text[i] == '!') i + 1 else i;
     if (bracket >= text.len or text[bracket] != '[') return null;
     const end = bracket + 1;
     if (close == null or close.? < bracket) return .{ .end = end };
     const close_at = close.?;
-    if (close_at + 1 >= text.len or text[close_at + 1] != '(') return null;
+    // In a table cell, a `(` may still follow the `]` that ends the text
+    // (`expectOpenCellNeverNarrows`).
+    if (close_at + 1 == text.len) return if (table_cell) .{ .end = end, .limit = close_at } else null;
+    if (text[close_at + 1] != '(') return null;
     if (!destinationStillOpen(text, close_at + 1)) return null;
     return .{ .end = end, .limit = close_at };
 }
@@ -914,52 +1061,322 @@ fn emitTokens(
     matched: Matched,
     out: *std.ArrayList(u8),
     options: InlineOptions,
+    depth_start: [3]usize,
     link_id: *u32,
 ) !void {
-    var depth: [3]usize = .{ 0, 0, 0 };
+    var depth = depth_start;
+    const base = options.restore_after_close;
+    const in_order = drawsInOrder(options);
+    var drawn: DrawnStyles = .{};
     for (tokens) |token| switch (token) {
         .text => |slice| try out.appendSlice(alloc, slice),
         .entity => |entity| try out.appendSlice(alloc, entity.utf8[0..entity.len]),
-        .code => |content| {
-            try out.appendSlice(alloc, ansi.inline_code_open);
-            if (codeSpanUrlEnd(content)) |url_end| {
-                const id = link_id.*;
-                link_id.* +%= 1;
-                var id_buf: [32]u8 = undefined;
-                const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
-                try out.appendSlice(alloc, open);
-                try out.appendSlice(alloc, content[0..url_end]);
-                try out.appendSlice(alloc, "\x1b\\");
-                try out.appendSlice(alloc, content[0..url_end]);
-                try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
-                try out.appendSlice(alloc, content[url_end..]);
-            } else {
+        .code => |content| switch (options.nesting) {
+            .top => {
+                try emitCodeSpan(alloc, out, content, link_id);
+                try restoreAfterSpan(alloc, out, code_close_ends, &drawn, depth, options);
+            },
+            .link_label => |around| {
+                try out.appendSlice(alloc, ansi.inline_code_open);
                 try out.appendSlice(alloc, content);
-            }
-            try out.appendSlice(alloc, ansi.inline_code_close);
-            try out.appendSlice(alloc, options.restore_after_close);
+                try out.appendSlice(alloc, ansi.inline_code_close);
+                try restoreInLinkLabel(alloc, out, &drawn, depth_start, base, around);
+            },
+            .image_description => try out.appendSlice(alloc, content),
         },
-        .link => |item| {
-            try emitInlineLink(alloc, out, item.link, options.restore_underline_after_link, item.visible_prefix, link_id);
-            try out.appendSlice(alloc, options.restore_after_close);
+        .link => |item| switch (options.nesting) {
+            .top => {
+                try emitInlineLink(alloc, out, item.link, .{ .options = options, .drawn = &drawn }, item.visible_prefix, depth, link_id);
+                try restoreAfterSpan(alloc, out, link_close_ends, &drawn, depth, options);
+            },
+            .link_label, .image_description => try appendLinkText(alloc, out, item.link),
         },
-        .footnote => |number| try writeFootnoteMarker(alloc, out, number),
+        .footnote => |number| {
+            try writeFootnoteMarker(alloc, out, number);
+            try restoreAfterSpan(alloc, out, footnote_close_ends, &drawn, depth, options);
+        },
+        .line_break => if (in_order) {
+            try drawn.breakLine(alloc, out);
+        } else {
+            try emitLineBreak(alloc, out, depth, options);
+        },
         .delimiter => |delimiter| {
             var close = delimiter.close_head;
             while (close) |index| : (close = matched.matches[index].next_close) {
-                try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+                if (in_order) {
+                    depth[@backingInt(matched.matches[index].style)] -= 1;
+                } else {
+                    try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+                }
             }
+            if (in_order) try drawn.draw(alloc, out, wantedStyles(depth, depth_start, options), depth_start, options);
             if (!hidesFinalRun(delimiter, matched.end, options.mode)) {
                 try out.appendSlice(alloc, text[delimiter.start .. delimiter.start + delimiter.remaining]);
             }
             var open = delimiter.open_head;
             while (open) |index| : (open = matched.matches[index].next_open) {
-                try emitStyle(alloc, out, matched.matches[index].style, true, &depth, options);
+                if (in_order) {
+                    depth[@backingInt(matched.matches[index].style)] += 1;
+                } else {
+                    try emitStyle(alloc, out, matched.matches[index].style, true, &depth, options);
+                }
             }
+            if (in_order) try drawn.draw(alloc, out, wantedStyles(depth, depth_start, options), depth_start, options);
         },
     };
-    for (matched.end_closes) |index| {
-        try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+    if (in_order) {
+        try drawn.closeAll(alloc, out);
+    } else {
+        for (matched.end_closes) |index| {
+            try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+        }
+    }
+}
+
+/// A run drawn over a base, the link style in a label or the heading color
+/// in a heading, or over a context, a heading level's attributes or a header
+/// cell's bold, draws its styles through `DrawnStyles`. Its escapes are then
+/// the same in every theme, and each redraw of the base or the context
+/// first closes the styles drawn on top of it, the last one first, so a live
+/// switch closes each in its own span (`block_render.zig` "a live switch
+/// retints a heading or a link drawn with inline styles as a render in the
+/// new theme draws it", "a table header cell stays bold around links and
+/// emphasis"). Other runs keep their own escapes.
+fn drawsInOrder(options: InlineOptions) bool {
+    return options.restore_after_close.len != 0 or options.context_open.len != 0;
+}
+
+const all_styles = [_]Style{ .bold, .italic, .strike };
+
+/// The inner styles a run with a base should show: those its own spans open
+/// and draw. A style the spans around the run opened is already on.
+fn wantedStyles(depth: [3]usize, depth_start: [3]usize, options: InlineOptions) [3]bool {
+    var wanted: [3]bool = @splat(false);
+    for (all_styles) |style| {
+        const slot = @backingInt(style);
+        wanted[slot] = styleVisible(style, options) and depth[slot] > 0 and depth_start[slot] == 0;
+    }
+    return wanted;
+}
+
+/// The inner styles a run has drawn on top of its base, in the order drawn,
+/// so they close in reverse order and a live theme switch closes each with
+/// its own span.
+const DrawnStyles = struct {
+    styles: [all_styles.len]Style = undefined,
+    len: usize = 0,
+
+    fn has(self: *const DrawnStyles, style: Style) bool {
+        return std.mem.findScalar(Style, self.styles[0..self.len], style) != null;
+    }
+
+    fn open(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8), style: Style) !void {
+        try out.appendSlice(alloc, styleOpen(style));
+        self.styles[self.len] = style;
+        self.len += 1;
+    }
+
+    fn closeAll(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8)) !void {
+        while (self.len > 0) {
+            self.len -= 1;
+            try out.appendSlice(alloc, styleClose(self.styles[self.len]));
+        }
+    }
+
+    /// Draws `wanted`. A style that turns off closes every drawn style,
+    /// since its close also ends the base's own bold or italic, then draws
+    /// the base again and opens the styles that stay. `outer_depth` is the
+    /// styles open around the run.
+    fn draw(
+        self: *DrawnStyles,
+        alloc: Allocator,
+        out: *std.ArrayList(u8),
+        wanted: [3]bool,
+        outer_depth: [3]usize,
+        options: InlineOptions,
+    ) !void {
+        for (self.styles[0..self.len]) |style| {
+            if (wanted[@backingInt(style)]) continue;
+            try self.closeAll(alloc, out);
+            try drawBaseAgain(alloc, out, outer_depth, options);
+            break;
+        }
+        for (all_styles) |style| {
+            if (wanted[@backingInt(style)] and !self.has(style)) try self.open(alloc, out, style);
+        }
+    }
+
+    /// Writes a table cell's line break with the drawn styles closed before
+    /// it and opened again after it, so each line of the cell stands on its
+    /// own, as `emitLineBreak` does for a run with no base or context.
+    fn breakLine(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8)) !void {
+        const kept = self.*;
+        try self.closeAll(alloc, out);
+        try out.append(alloc, payload.table_cell_line_break);
+        for (kept.styles[0..kept.len]) |style| try self.open(alloc, out, style);
+    }
+
+    /// Draws `context` and the base again after a code span or link reset
+    /// them, with the drawn styles closed before them and opened again
+    /// after them, so the base stays right under them.
+    fn redrawBase(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8), context: []const u8, base: []const u8) !void {
+        const kept = self.*;
+        try self.closeAll(alloc, out);
+        try out.appendSlice(alloc, context);
+        try out.appendSlice(alloc, base);
+        for (kept.styles[0..kept.len]) |style| try self.open(alloc, out, style);
+    }
+};
+
+/// The closes a theme slot's close can hold besides its colors
+/// (`shared_theme.closingFor`), as a bold or italic link style's does.
+const themed_close_ends = ansi.bold_close ++ ansi.italic_close;
+const code_close_ends = themed_close_ends;
+const link_close_ends = themed_close_ends ++ ansi.underline_close;
+const footnote_close_ends = ansi.dim_close;
+
+/// Draws again, after a span whose close can hold `close_ends`, each style of
+/// the line that close can end: in a run drawn in order (`drawsInOrder`), the
+/// context, then the base, with the drawn styles closed before them and
+/// opened again after them, or, in another run, each open emphasis. It reads
+/// what the close can hold in any theme, not in the current one, so a live
+/// switch to another theme draws the line as a render in it does
+/// (`block_render.zig` "a link in an underlined heading or inside emphasis
+/// leaves the heading and the emphasis on after it").
+fn restoreAfterSpan(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    close_ends: []const u8,
+    drawn: *DrawnStyles,
+    depth: [3]usize,
+    options: InlineOptions,
+) !void {
+    if (drawsInOrder(options)) {
+        const context = if (endsAttributeOf(close_ends, options.context_open)) options.context_open else "";
+        return drawn.redrawBase(alloc, out, context, options.restore_after_close);
+    }
+    for (all_styles) |style| {
+        const slot = @backingInt(style);
+        if (depth[slot] > 0 and styleVisible(style, options) and endsAttributeOf(close_ends, styleOpen(style))) {
+            try out.appendSlice(alloc, styleOpen(style));
+        }
+    }
+}
+
+/// Draws a run's base again after the close of a style drawn on it, which
+/// can end the base's own bold or italic. In a link label, that close can
+/// also end the base of the run around the link, a heading color, so that
+/// run draws it again under the link style (`block_render.zig` "emphasis in
+/// a link label keeps an italic heading's italic on the label after it").
+/// It cannot end the context or the emphasis around the link: a label draws
+/// a style only when none of it is open around the link, a run with a
+/// context hides bold, and no context sets italic or strikethrough.
+fn drawBaseAgain(alloc: Allocator, out: *std.ArrayList(u8), outer_depth: [3]usize, options: InlineOptions) !void {
+    const base = options.restore_after_close;
+    switch (options.nesting) {
+        .link_label => |around| if (around.options.restore_after_close.len != 0) {
+            try drawLinkStyleAgain(alloc, out, outer_depth, base, around);
+        } else {
+            try out.appendSlice(alloc, base);
+        },
+        .top, .image_description => try out.appendSlice(alloc, base),
+    }
+}
+
+/// After a code span in a link label, whose close can end the styles around
+/// the link too: closes the label's drawn styles and the link's, lets the
+/// run around the link draw again what a link's close can end, then opens
+/// the link's styles and the drawn ones again. `outer_depth` is the styles
+/// open around the link (`block_render.zig` "a code span in a link label
+/// keeps the emphasis and the heading around the link on after it").
+fn restoreInLinkLabel(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    drawn: *DrawnStyles,
+    outer_depth: [3]usize,
+    link_style: []const u8,
+    around: *const LinkAround,
+) !void {
+    const kept = drawn.*;
+    try drawn.closeAll(alloc, out);
+    try drawLinkStyleAgain(alloc, out, outer_depth, link_style, around);
+    for (kept.styles[0..kept.len]) |style| try drawn.open(alloc, out, style);
+}
+
+/// Closes the link style, lets the run around the link draw again what a
+/// link's close can end, then opens the link style again. A drawn style's
+/// close in the label is a bold or italic close, which `link_close_ends`
+/// holds, or a strikethrough close, and a label draws strikethrough only
+/// when none is open around it.
+fn drawLinkStyleAgain(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    outer_depth: [3]usize,
+    link_style: []const u8,
+    around: *const LinkAround,
+) !void {
+    try closeLinkStyle(alloc, out, link_style);
+    try restoreAfterSpan(alloc, out, link_close_ends, around.drawn, outer_depth, around.options);
+    try openLinkStyle(alloc, out, link_style);
+}
+
+/// The link color opens inside the underline, so drawing it again after a
+/// code span in the label stays the innermost span, as a live theme switch
+/// reads spans (`theme_retint.OpenSpans`).
+fn openLinkStyle(alloc: Allocator, out: *std.ArrayList(u8), link_style: []const u8) !void {
+    try out.appendSlice(alloc, ansi.underline_open);
+    try out.appendSlice(alloc, link_style);
+}
+
+fn closeLinkStyle(alloc: Allocator, out: *std.ArrayList(u8), link_style: []const u8) !void {
+    try out.appendSlice(alloc, shared_theme.closingFor(link_style));
+    try out.appendSlice(alloc, ansi.underline_close);
+}
+
+const Attribute = struct { open: []const u8, close: []const u8 };
+
+/// Each attribute fx opens on its own, with its close. Bold and dim share theirs.
+const attributes = [_]Attribute{
+    .{ .open = ansi.bold_open, .close = ansi.bold_close },
+    .{ .open = ansi.dim_open, .close = ansi.dim_close },
+    .{ .open = ansi.italic_open, .close = ansi.italic_close },
+    .{ .open = ansi.underline_open, .close = ansi.underline_close },
+    .{ .open = ansi.strike_open, .close = ansi.strike_close },
+};
+
+/// True when `closes` holds the close of an attribute that `open` sets.
+fn endsAttributeOf(closes: []const u8, open: []const u8) bool {
+    for (attributes) |attribute| {
+        if (std.mem.find(u8, open, attribute.open) != null and std.mem.find(u8, closes, attribute.close) != null) return true;
+    }
+    return false;
+}
+
+/// A code span at the top level, linked when it holds only a URL.
+fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, link_id: *u32) !void {
+    try out.appendSlice(alloc, ansi.inline_code_open);
+    if (codeSpanUrlEnd(content)) |url_end| {
+        const id = link_id.*;
+        link_id.* +%= 1;
+        var id_buf: [32]u8 = undefined;
+        const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
+        try out.appendSlice(alloc, open);
+        try out.appendSlice(alloc, content[0..url_end]);
+        try out.appendSlice(alloc, "\x1b\\");
+        try out.appendSlice(alloc, content[0..url_end]);
+        try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
+        try out.appendSlice(alloc, content[url_end..]);
+    } else {
+        try out.appendSlice(alloc, content);
+    }
+    try out.appendSlice(alloc, ansi.inline_code_close);
+}
+
+/// A link inside a link label or an image description, as the text it shows.
+fn appendLinkText(alloc: Allocator, out: *std.ArrayList(u8), link: InlineLink) !void {
+    switch (link.label_mode) {
+        .markdown, .escaped => try tu.appendEscapedPunctuation(alloc, out, link.text),
+        .literal => try out.appendSlice(alloc, link.text),
     }
 }
 
@@ -971,17 +1388,9 @@ fn hidesFinalRun(delimiter: Delimiter, end: usize, mode: Mode) bool {
 
 fn emitStyle(alloc: Allocator, out: *std.ArrayList(u8), style: Style, opening: bool, depth: *[3]usize, options: InlineOptions) !void {
     const slot = @backingInt(style);
-    const open_seq: []const u8 = switch (style) {
-        .bold => ansi.bold_open,
-        .italic => ansi.italic_open,
-        .strike => ansi.strike_open,
-    };
-    const close_seq: []const u8 = switch (style) {
-        .bold => ansi.bold_close,
-        .italic => ansi.italic_close,
-        .strike => ansi.strike_close,
-    };
-    const visible = !(style == .bold and options.suppress_bold);
+    const open_seq = styleOpen(style);
+    const close_seq = styleClose(style);
+    const visible = styleVisible(style, options);
     if (opening) {
         depth[slot] += 1;
         if (visible) try out.appendSlice(alloc, open_seq);
@@ -993,6 +1402,40 @@ fn emitStyle(alloc: Allocator, out: *std.ArrayList(u8), style: Style, opening: b
     // Closing an inner span must not switch off an enclosing span of the
     // same style.
     if (depth[slot] > 0) try out.appendSlice(alloc, open_seq);
+}
+
+fn styleOpen(style: Style) []const u8 {
+    return switch (style) {
+        .bold => ansi.bold_open,
+        .italic => ansi.italic_open,
+        .strike => ansi.strike_open,
+    };
+}
+
+fn styleClose(style: Style) []const u8 {
+    return switch (style) {
+        .bold => ansi.bold_close,
+        .italic => ansi.italic_close,
+        .strike => ansi.strike_close,
+    };
+}
+
+fn styleVisible(style: Style, options: InlineOptions) bool {
+    return options.nesting != .image_description and !(style == .bold and options.suppress_bold);
+}
+
+/// Writes a cell's line break with the styles open across it closed before it
+/// and opened again after it, so each line of the cell stands on its own and a
+/// drawer needs no style from earlier lines. That keeps the drawn table linear
+/// in the reply, however many spans and breaks it holds.
+fn emitLineBreak(alloc: Allocator, out: *std.ArrayList(u8), depth: [3]usize, options: InlineOptions) !void {
+    for (all_styles) |style| {
+        if (depth[@backingInt(style)] > 0 and styleVisible(style, options)) try out.appendSlice(alloc, styleClose(style));
+    }
+    try out.append(alloc, payload.table_cell_line_break);
+    for (all_styles) |style| {
+        if (depth[@backingInt(style)] > 0 and styleVisible(style, options)) try out.appendSlice(alloc, styleOpen(style));
+    }
 }
 
 const ParsedFootnoteReference = struct {
@@ -1019,15 +1462,19 @@ const InlineLink = struct {
     url: []const u8,
     end: usize,
     destination_prefix: []const u8 = "",
-    label_mode: enum { escaped, literal } = .escaped,
+    /// How the label shows: Markdown for a `[label](url)` link or an image,
+    /// with backslash escapes resolved for a bare URL, as written for an angle autolink.
+    label_mode: enum { markdown, escaped, literal } = .escaped,
 };
 
+/// `outer_depth` is the styles open around the link.
 fn emitInlineLink(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     link: InlineLink,
-    restore_underline_after_link: bool,
+    around: LinkAround,
     visible_prefix: ?[]const u8,
+    outer_depth: [3]usize,
     link_id: *u32,
 ) !void {
     const id = link_id.*;
@@ -1038,20 +1485,21 @@ fn emitInlineLink(
     try out.appendSlice(alloc, link.destination_prefix);
     try out.appendSlice(alloc, link.url);
     try out.appendSlice(alloc, "\x1b\\");
-    // Link text carries the theme's link color in addition to the underline.
     const link_style = shared_theme.current().link_style;
-    try out.appendSlice(alloc, link_style);
-    try out.appendSlice(alloc, ansi.underline_open);
+    try openLinkStyle(alloc, out, link_style);
     if (visible_prefix) |prefix| try out.appendSlice(alloc, prefix);
     const visible_text = if (link.text.len == 0 and visible_prefix != null) "image" else link.text;
     switch (link.label_mode) {
+        .markdown => try renderLinkLabel(alloc, visible_text, out, .{
+            .suppress_bold = around.options.suppress_bold,
+            .restore_after_close = link_style,
+            .nesting = if (visible_prefix == null) .{ .link_label = &around } else .image_description,
+        }, outer_depth, link_id),
         .escaped => try tu.appendEscapedPunctuation(alloc, out, visible_text),
         .literal => try out.appendSlice(alloc, visible_text),
     }
-    try out.appendSlice(alloc, ansi.underline_close);
-    try out.appendSlice(alloc, shared_theme.closingFor(link_style));
+    try closeLinkStyle(alloc, out, link_style);
     try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
-    if (restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
 }
 
 /// Rejects control bytes so a URL cannot terminate its OSC 8 wrapper.
@@ -1078,6 +1526,7 @@ fn parseInlineBracketDestination(text: []const u8, start: usize, allow_empty_tex
         .text = text[start + 1 .. text_end],
         .url = destination.url,
         .end = destination.end,
+        .label_mode = .markdown,
     };
 }
 
@@ -1214,6 +1663,45 @@ const DecodedEntity = struct {
 /// shorter, so the terminator search never needs to look further.
 const max_entity_name_len = 8;
 
+/// The named HTML entities models commonly emit.
+const named_entities = [_]struct { name: []const u8, codepoint: u21 }{
+    .{ .name = "amp", .codepoint = '&' },
+    .{ .name = "lt", .codepoint = '<' },
+    .{ .name = "gt", .codepoint = '>' },
+    .{ .name = "quot", .codepoint = '"' },
+    .{ .name = "apos", .codepoint = '\'' },
+    .{ .name = "nbsp", .codepoint = 0xA0 },
+    .{ .name = "copy", .codepoint = 0xA9 },
+    .{ .name = "reg", .codepoint = 0xAE },
+    .{ .name = "hellip", .codepoint = 0x2026 },
+    .{ .name = "mdash", .codepoint = 0x2014 },
+    .{ .name = "ndash", .codepoint = 0x2013 },
+    .{ .name = "larr", .codepoint = 0x2190 },
+    .{ .name = "rarr", .codepoint = 0x2192 },
+};
+
+/// True when the `&` at `start` and every byte after it to the end of `text`
+/// can still become a reference `decodeEntity` decodes: no `;` yet, and the
+/// name so far starts a named entity or is a numeric reference's start.
+fn entityStillOpen(text: []const u8, start: usize) bool {
+    const name = text[start + 1 ..];
+    if (name.len > max_entity_name_len) return false;
+    if (name.len == 0) return true;
+    if (name[0] == '#') {
+        var digits = name[1..];
+        const hex = digits.len > 0 and (digits[0] == 'x' or digits[0] == 'X');
+        if (hex) digits = digits[1..];
+        for (digits) |byte| {
+            if (!(if (hex) std.ascii.isHex(byte) else std.ascii.isDigit(byte))) return false;
+        }
+        return true;
+    }
+    for (named_entities) |entry| {
+        if (std.mem.startsWith(u8, entry.name, name)) return true;
+    }
+    return false;
+}
+
 /// Decodes the HTML entities models commonly emit plus numeric references.
 fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
     if (start >= text.len or text[start] != '&') return null;
@@ -1234,22 +1722,7 @@ fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
         if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F))) return null;
         codepoint = if (value == 0 or (value >= 0xD800 and value <= 0xDFFF)) 0xFFFD else value;
     } else {
-        const named = [_]struct { name: []const u8, codepoint: u21 }{
-            .{ .name = "amp", .codepoint = '&' },
-            .{ .name = "lt", .codepoint = '<' },
-            .{ .name = "gt", .codepoint = '>' },
-            .{ .name = "quot", .codepoint = '"' },
-            .{ .name = "apos", .codepoint = '\'' },
-            .{ .name = "nbsp", .codepoint = 0xA0 },
-            .{ .name = "copy", .codepoint = 0xA9 },
-            .{ .name = "reg", .codepoint = 0xAE },
-            .{ .name = "hellip", .codepoint = 0x2026 },
-            .{ .name = "mdash", .codepoint = 0x2014 },
-            .{ .name = "ndash", .codepoint = 0x2013 },
-            .{ .name = "larr", .codepoint = 0x2190 },
-            .{ .name = "rarr", .codepoint = 0x2192 },
-        };
-        codepoint = for (named) |entry| {
+        codepoint = for (named_entities) |entry| {
             if (std.mem.eql(u8, entry.name, name)) break entry.codepoint;
         } else return null;
     }
@@ -1416,15 +1889,17 @@ fn malformedInlineLinkCandidateEnd(text: []const u8, start: usize) ?usize {
     return candidate_end;
 }
 
+/// A link's address must be text that hides none of itself from the reader
+/// (`text_utils.isLinkAddressText`), so one that holds a control or a
+/// character that draws nothing or turns text around makes no link.
 fn isValidLinkUrl(url: []const u8) bool {
     if (url.len == 0 or url.len > ansi.max_link_url_bytes) return false;
-    for (url) |b| if (b < 0x20 or b == 0x7f) return false;
-    return true;
+    return text_utils.isLinkAddressText(url);
 }
 
 fn isValidLinkUrlWithPrefix(prefix: []const u8, url: []const u8) bool {
     if (prefix.len + url.len > ansi.max_link_url_bytes) return false;
-    for (prefix) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    if (!text_utils.isLinkAddressText(prefix)) return false;
     return isValidLinkUrl(url);
 }
 
@@ -1451,7 +1926,7 @@ test "emphasis after a truncated UTF-8 sequence renders instead of panicking" {
     var link_id: u32 = 0;
     // The delimiter follows a three-byte lead with only one continuation
     // byte, so the code point before the run has a mismatched length.
-    try writeInline(alloc, "\xe4\x80*bold*", &out, false, null, &link_id, .committed);
+    try writeInline(alloc, "\xe4\x80*bold*", &out, null, &link_id, .committed);
     try std.testing.expect(std.mem.find(u8, out.items, "bold") != null);
 }
 
@@ -1461,7 +1936,7 @@ fn renderMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
     var link_id: u32 = 1;
     var fired = false;
     const mode: Mode = if (open) .{ .open_end = &fired } else .committed;
-    try writeInline(alloc, text, &out, false, null, &link_id, mode);
+    try writeInline(alloc, text, &out, null, &link_id, mode);
     return out.toOwnedSlice(alloc);
 }
 
@@ -1537,6 +2012,41 @@ test "open end shows an unclosed link or image as its text only" {
     }
 }
 
+test "an open table cell holds what the next bytes can still turn into narrower markup" {
+    const alloc = std.testing.allocator;
+    // `prose` is what an open line shows, `cell` what an open table cell shows.
+    const cases = [_]struct { in: []const u8, prose: []const u8, cell: []const u8 }{
+        .{ .in = "Check [docs]", .prose = "Check [docs]", .cell = "Check docs" },
+        .{ .in = "[docs] then", .prose = "[docs] then", .cell = "[docs] then" },
+        .{ .in = "![alt]", .prose = "![alt]", .cell = "alt" },
+        .{ .in = "Wow!", .prose = "Wow!", .cell = "Wow" },
+        .{ .in = "Wow! ", .prose = "Wow! ", .cell = "Wow! " },
+        .{ .in = "AT&", .prose = "AT&", .cell = "AT" },
+        .{ .in = "AT&amp", .prose = "AT&amp", .cell = "AT" },
+        .{ .in = "a &mda", .prose = "a &mda", .cell = "a " },
+        .{ .in = "x &#x219", .prose = "x &#x219", .cell = "x " },
+        .{ .in = "x &#8594", .prose = "x &#8594", .cell = "x " },
+        .{ .in = "AT&amp;T", .prose = "AT&T", .cell = "AT&T" },
+        .{ .in = "R&D", .prose = "R&D", .cell = "R&D" },
+        .{ .in = "&ampx", .prose = "&ampx", .cell = "&ampx" },
+        .{ .in = "&#xZ", .prose = "&#xZ", .cell = "&#xZ" },
+        .{ .in = "&#123456789", .prose = "&#123456789", .cell = "&#123456789" },
+        .{ .in = "a ``b`", .prose = "a b`", .cell = "a b" },
+        .{ .in = "a ``b``", .prose = "a b", .cell = "a b" },
+        .{ .in = "a ``b```", .prose = "a b```", .cell = "a b```" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |table_cell| {
+        const out = if (table_cell) try renderCellMode(alloc, case.in, true) else try renderMode(alloc, case.in, true);
+        defer alloc.free(out);
+        const shown = try shownTextForTest(alloc, out);
+        defer alloc.free(shown);
+        std.testing.expectEqualStrings(if (table_cell) case.cell else case.prose, shown) catch |err| {
+            std.debug.print("input: {s} table_cell={}\n", .{ case.in, table_cell });
+            return err;
+        };
+    };
+}
+
 test "committed mode keeps unclosed marks, brackets, and backticks as text" {
     const alloc = std.testing.allocator;
     const cases = [_][]const u8{ "Text with **bold", "Text with `code", "Check [this lin" };
@@ -1550,6 +2060,200 @@ test "committed mode keeps unclosed marks, brackets, and backticks as text" {
 test "open end keeps a complete link the same as committed text" {
     const alloc = std.testing.allocator;
     const input = "[a](https://x.com) b";
+    const committed = try renderMode(alloc, input, false);
+    defer alloc.free(committed);
+    const open = try renderMode(alloc, input, true);
+    defer alloc.free(open);
+    try std.testing.expectEqualStrings(committed, open);
+}
+
+/// `rendered` without its SGR and OSC 8 sequences: the text a reader sees.
+/// The caller owns the returned slice.
+fn shownTextForTest(alloc: Allocator, rendered: []const u8) ![]u8 {
+    var shown: std.ArrayList(u8) = .empty;
+    errdefer shown.deinit(alloc);
+    var i: usize = 0;
+    while (i < rendered.len) {
+        if (std.mem.startsWith(u8, rendered[i..], "\x1b[")) {
+            i += 2;
+            while (i < rendered.len and (rendered[i] < 0x40 or rendered[i] > 0x7e)) : (i += 1) {}
+            i += 1;
+        } else if (std.mem.startsWith(u8, rendered[i..], "\x1b]")) {
+            const end = std.mem.findPos(u8, rendered, i, "\x1b\\") orelse return error.UnterminatedOsc;
+            i = end + 2;
+        } else {
+            try shown.append(alloc, rendered[i]);
+            i += 1;
+        }
+    }
+    return shown.toOwnedSlice(alloc);
+}
+
+const link_open_for_test = "\x1b]8;id=fx-";
+
+test "a link label shows the emphasis and code inside it as styles, inside one link" {
+    const alloc = std.testing.allocator;
+    const link_style = shared_theme.current().link_style;
+    const Case = struct { input: []const u8, shown: []const u8, styled: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "Opened [**PR #536**](https://example.com/536) end", .shown = "Opened PR #536 end", .styled = ansi.bold_open ++ "PR #536" ++ ansi.bold_close },
+        .{ .input = "[__PR #536__](https://example.com/536)", .shown = "PR #536", .styled = ansi.bold_open ++ "PR #536" ++ ansi.bold_close },
+        .{ .input = "[*PR #536*](https://example.com/536)", .shown = "PR #536", .styled = ansi.italic_open ++ "PR #536" ++ ansi.italic_close },
+        .{ .input = "[~~old~~](https://example.com/536)", .shown = "old", .styled = ansi.strike_open ++ "old" ++ ansi.strike_close },
+        .{ .input = "[PR **#536** here](https://example.com/536)", .shown = "PR #536 here", .styled = "PR " ++ ansi.bold_open ++ "#536" ++ ansi.bold_close },
+        .{ .input = "[a \\* b &amp; c](https://example.com/536)", .shown = "a * b & c", .styled = "a * b & c" },
+    };
+    for (cases) |case| {
+        const out = try renderMode(alloc, case.input, false);
+        defer alloc.free(out);
+        const shown = try shownTextForTest(alloc, out);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, link_open_for_test));
+        const label_start = std.mem.find(u8, out, link_style).? + link_style.len;
+        try std.testing.expect(std.mem.findPos(u8, out, label_start, case.styled) != null);
+    }
+}
+
+test "a code span in a link label shows as code, and the link color comes back after it" {
+    const alloc = std.testing.allocator;
+    const link_style = shared_theme.current().link_style;
+    const out = try renderMode(alloc, "[`PR #536` merged](https://example.com/536)", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("PR #536 merged", shown);
+    const code = try std.mem.concat(alloc, u8, &.{
+        ansi.inline_code_open,
+        "PR #536",
+        ansi.inline_code_close,
+        shared_theme.closingFor(link_style),
+        ansi.underline_close,
+        ansi.underline_open,
+        link_style,
+        " merged",
+    });
+    defer alloc.free(code);
+    try std.testing.expect(std.mem.find(u8, out, code) != null);
+}
+
+test "emphasis does not pair across the edge of a link label" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "[**a](https://example.com/536)**", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("**a**", shown);
+    try std.testing.expect(std.mem.find(u8, out, ansi.bold_open) == null);
+}
+
+test "closing a bold span inside a link label keeps the bold span around the link on" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "**a [**b**](https://example.com/536) c**", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("a b c", shown);
+    // Bold ends only once, after " c": the label's own bold span changes nothing while the outer one is open.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, ansi.bold_close));
+    try std.testing.expect(std.mem.endsWith(u8, out, " c" ++ ansi.bold_close));
+}
+
+test "a URL inside a link label opens no second link" {
+    const alloc = std.testing.allocator;
+    const Case = struct { input: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "[see https://x.com now](https://example.com/536)", .shown = "see https://x.com now" },
+        .{ .input = "[a <https://x.com> b](https://example.com/536)", .shown = "a https://x.com b" },
+        .{ .input = "[`https://x.com`](https://example.com/536)", .shown = "https://x.com" },
+    };
+    for (cases) |case| {
+        const out = try renderMode(alloc, case.input, false);
+        defer alloc.free(out);
+        const shown = try shownTextForTest(alloc, out);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, link_open_for_test));
+    }
+}
+
+test "a link label in a heading shows its emphasis without bold" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var link_id: u32 = 1;
+    try writeInlineNoBold(alloc, "See [**PR #536**](https://example.com/536)", &out, "", "", null, &link_id, .committed);
+    const shown = try shownTextForTest(alloc, out.items);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("See PR #536", shown);
+    try std.testing.expect(std.mem.find(u8, out.items, ansi.bold_open) == null);
+}
+
+test "an image shows its description as plain text" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "![**alt** `c`](https://example.com/a.png)", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("▧ alt c", shown);
+    try std.testing.expect(std.mem.find(u8, out, ansi.bold_open) == null);
+    try std.testing.expect(std.mem.find(u8, out, ansi.inline_code_open) == null);
+}
+
+test "a bare URL keeps its underscores and stars as text" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "see https://x.com/a_b_c/*d*", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("see https://x.com/a_b_c/*d*", shown);
+    try std.testing.expect(std.mem.find(u8, out, ansi.italic_open) == null);
+}
+
+test "a span that closes inside a link label draws the link style again, whatever style the theme gives links" {
+    const alloc = std.testing.allocator;
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const Case = struct { input: []const u8, close: []const u8 };
+    for ([_][]const u8{ shared_theme.fx_dark.link_style, "\x1b[1;38;5;75m", "\x1b[3;38;5;75m" }) |link_style| {
+        for ([_]Case{
+            .{ .input = "[**PR** #536](https://example.com/536)", .close = ansi.bold_close },
+            .{ .input = "[*PR* #536](https://example.com/536)", .close = ansi.italic_close },
+        }) |case| {
+            var theme = shared_theme.fx_dark;
+            theme.link_style = link_style;
+            shared_theme.activate(theme);
+            const out = try renderMode(alloc, case.input, false);
+            defer alloc.free(out);
+            const label = try std.mem.concat(alloc, u8, &.{ "PR", case.close, link_style, " #536" });
+            defer alloc.free(label);
+            try std.testing.expect(std.mem.find(u8, out, label) != null);
+        }
+    }
+}
+
+fn renderForAllocationSweep(alloc: Allocator, text: []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var link_id: u32 = 1;
+    try writeInline(alloc, text, &out, null, &link_id, .committed);
+}
+
+test "a link label too long for its stack buffer returns each failed allocation and frees what it took" {
+    const alloc = std.testing.allocator;
+    const repeats = 400;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.append(alloc, '[');
+    for (0..repeats) |_| try text.appendSlice(alloc, "**a** `b` ");
+    try text.appendSlice(alloc, "](https://example.com/long)");
+    // Each repeat makes at least four tokens, so the label's tokens fall back to the heap.
+    try std.testing.expect(repeats * 4 * @sizeOf(Token) > label_scratch_bytes);
+    try testing_allocator.expectEachAllocationFailureReturned(renderForAllocationSweep, .{text.items});
+}
+
+test "open end shows a complete link with a styled label as committed text does" {
+    const alloc = std.testing.allocator;
+    const input = "[**a** `b`](https://x.com) c";
     const committed = try renderMode(alloc, input, false);
     defer alloc.free(committed);
     const open = try renderMode(alloc, input, true);
@@ -1571,6 +2275,83 @@ test "open end keeps a double-mark closer with no opener as literal text" {
     try std.testing.expectEqualStrings("word** end", out);
 }
 
+fn renderCellMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var link_id: u32 = 1;
+    var fired = false;
+    const mode: Mode = if (open) .{ .open_end = &fired } else .committed;
+    try writeTableCellInline(alloc, text, &out, false, null, &link_id, mode);
+    return out.toOwnedSlice(alloc);
+}
+
+test "a table cell breaks its line at each form of <br> and keeps the rest literal" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "a<br>b", .want = "a\nb" },
+        .{ .in = "a<br/>b", .want = "a\nb" },
+        .{ .in = "a<br />b", .want = "a\nb" },
+        .{ .in = "a<BR>b", .want = "a\nb" },
+        .{ .in = "a<Br \t/>b", .want = "a\nb" },
+        .{ .in = "a<br><br>b", .want = "a\n\nb" },
+        .{ .in = "a\\<br>b", .want = "a<br>b" },
+        .{ .in = "a<br class=\"x\">b", .want = "a<br class=\"x\">b" },
+        .{ .in = "a<br/ >b", .want = "a<br/ >b" },
+        .{ .in = "a</br>b", .want = "a</br>b" },
+        .{ .in = "a<b>b", .want = "a<b>b" },
+        .{ .in = "a<bra>b", .want = "a<bra>b" },
+        .{ .in = "a &lt;br&gt; b", .want = "a <br> b" },
+        .{ .in = "a<br", .want = "a<br" },
+        .{ .in = "**a<br>b**", .want = ansi.bold_open ++ "a" ++ ansi.bold_close ++ "\n" ++ ansi.bold_open ++ "b" ++ ansi.bold_close },
+        .{ .in = "***a<br>b***", .want = ansi.italic_open ++ ansi.bold_open ++ "a" ++ ansi.bold_close ++ ansi.italic_close ++ "\n" ++ ansi.bold_open ++ ansi.italic_open ++ "b" ++ ansi.bold_close ++ ansi.italic_close },
+    };
+    for (cases) |case| {
+        const out = try renderCellMode(alloc, case.in, false);
+        defer alloc.free(out);
+        std.testing.expectEqualStrings(case.want, out) catch |err| {
+            std.debug.print("input: {s}\n", .{case.in});
+            return err;
+        };
+    }
+    const code = try renderCellMode(alloc, "`a<br>b`", false);
+    defer alloc.free(code);
+    const want_code = try std.mem.concat(alloc, u8, &.{ ansi.inline_code_open, "a<br>b", ansi.inline_code_close });
+    defer alloc.free(want_code);
+    try std.testing.expectEqualStrings(want_code, code);
+    // A link label renders with table_cell off, so its <br> stays text and the link stays on one line.
+    const label = try renderCellMode(alloc, "[a<br>b](https://example.com)", false);
+    defer alloc.free(label);
+    try std.testing.expect(std.mem.find(u8, label, "a<br>b") != null);
+    try std.testing.expect(std.mem.findScalar(u8, label, payload.table_cell_line_break) == null);
+}
+
+test "a <br> outside a table cell stays literal" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "a<br>b", false);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("a<br>b", out);
+}
+
+test "an open table cell shows nothing of a <br> that has not ended yet" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "one<", "one<b", "one<B", "one<br", "one<br ", "one<br /" }) |input| {
+        const out = try renderCellMode(alloc, input, true);
+        defer alloc.free(out);
+        std.testing.expectEqualStrings("one", out) catch |err| {
+            std.debug.print("input: {s}\n", .{input});
+            return err;
+        };
+    }
+    for ([_][]const u8{ "one<a", "one<bra", "one<br/x" }) |input| {
+        const out = try renderCellMode(alloc, input, true);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(input, out);
+    }
+    const ended = try renderCellMode(alloc, "one<br>two", true);
+    defer alloc.free(ended);
+    try std.testing.expectEqualStrings("one\ntwo", ended);
+}
+
 const max_fuzz_bytes = 256;
 
 test "inline open end matches committed text when no open-end rule applies" {
@@ -1584,6 +2365,13 @@ test "inline open end matches committed text when no open-end rule applies" {
             "~~s",
             "snake_case *a* _b_",
             "```sh",
+            "a<br>b",
+            "**a<BR />b",
+            "a<br",
+            "see [docs](",
+            "AT&amp;",
+            "a``a``",
+            "![",
         }) ++ @import("fuzz_corpus").inline_open_end.*),
     });
 }
@@ -1598,28 +2386,63 @@ fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
     try expectOpenEndProperties(std.testing.allocator, input[0..len]);
 }
 
-/// Checks the open-end promises for one line. (i) Rendering in both modes must
-/// not panic. (ii) When the committed matcher leaves no opener open and no
-/// open-end rule fires, both modes render the same bytes. (iii) After open-end
-/// matching, no opener keeps marks that would show as text.
+/// Checks the open-end promises for one line, as text and as a table cell.
+/// (i) Rendering in both modes must not panic. (ii) When the committed matcher
+/// leaves no opener open and no open-end rule fires, both modes render the
+/// same bytes. (iii) After open-end matching, no opener keeps marks that would
+/// show as text. (iv) One more character never narrows an open table cell
+/// (`expectOpenCellNeverNarrows`).
 fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
-    var committed_tokens: std.ArrayList(Token) = .empty;
-    defer committed_tokens.deinit(alloc);
-    _ = try tokenize(alloc, text, &committed_tokens, null, .committed, null);
-    const committed_left_open = try matchesLeaveOpener(alloc, committed_tokens.items, .committed);
+    try expectOpenCellNeverNarrows(alloc, text);
+    for ([_]bool{ false, true }) |table_cell| {
+        var committed_tokens: std.ArrayList(Token) = .empty;
+        defer committed_tokens.deinit(alloc);
+        _ = try tokenize(alloc, text, &committed_tokens, null, .committed, table_cell, null);
+        const committed_left_open = try matchesLeaveOpener(alloc, committed_tokens.items, .committed);
 
-    var open_tokens: std.ArrayList(Token) = .empty;
-    defer open_tokens.deinit(alloc);
-    var fired = false;
-    const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired }, null);
-    if (try matchesLeaveOpener(alloc, open_tokens.items, .{ .open_end = &fired })) return error.OpenerLeftOpen;
+        var open_tokens: std.ArrayList(Token) = .empty;
+        defer open_tokens.deinit(alloc);
+        var fired = false;
+        const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired }, table_cell, null);
+        if (try matchesLeaveOpener(alloc, open_tokens.items, .{ .open_end = &fired })) return error.OpenerLeftOpen;
 
-    const committed_out = try renderMode(alloc, text, false);
-    defer alloc.free(committed_out);
-    const open_out = try renderMode(alloc, text, true);
-    defer alloc.free(open_out);
-    if (committed_left_open or open_scan.rule_fired or finalRunLeftLiteral(open_tokens.items, open_scan.end)) return;
-    try std.testing.expectEqualStrings(committed_out, open_out);
+        const committed_out = if (table_cell) try renderCellMode(alloc, text, false) else try renderMode(alloc, text, false);
+        defer alloc.free(committed_out);
+        const open_out = if (table_cell) try renderCellMode(alloc, text, true) else try renderMode(alloc, text, true);
+        defer alloc.free(open_out);
+        if (committed_left_open or open_scan.rule_fired or finalRunLeftLiteral(open_tokens.items, open_scan.end)) continue;
+        try std.testing.expectEqualStrings(committed_out, open_out);
+    }
+}
+
+/// A table picks its layout from the widths of its cells, so an open cell
+/// that gets narrower can bring back a layout the table had left, and the
+/// frame drops and comes back while the row streams. The cell is the
+/// terminal-safe text that `handleModelLine` passes on, trimmed as
+/// `block_render.splitCells` trims it; a pipe that is not escaped would end it.
+fn expectOpenCellNeverNarrows(alloc: Allocator, text: []const u8) !void {
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    try text_utils.appendTerminalSafeText(alloc, &safe, text);
+    for (safe.items, 0..) |byte, index| {
+        if (byte == '|' and !tu.isEscapedPunctuationAt(safe.items, index)) return;
+    }
+    if (safe.items.len == 0) return;
+    var last_start = safe.items.len - 1;
+    while (last_start > 0 and safe.items[last_start] & 0xc0 == 0x80) last_start -= 1;
+    const before = try widestOpenCellLine(alloc, safe.items[0..last_start]);
+    const after = try widestOpenCellLine(alloc, safe.items);
+    // The fuzz runner saves the input that fails.
+    if (after < before) try std.testing.expectEqual(before, after);
+}
+
+fn widestOpenCellLine(alloc: Allocator, cell: []const u8) !usize {
+    const out = try renderCellMode(alloc, std.mem.trim(u8, cell, " \t"), true);
+    defer alloc.free(out);
+    var widest: usize = 0;
+    var lines = std.mem.splitScalar(u8, out, payload.table_cell_line_break);
+    while (lines.next()) |line| widest = @max(widest, display_width.visibleWidthIgnoringAnsi(line));
+    return widest;
 }
 
 test "the decided part of an open line shows as the line does when it ends there" {
@@ -1645,7 +2468,13 @@ test "every saved input of the decided_open_length fuzz target starts with the l
 fn fuzzDecidedOpenLength(_: void, smith: *std.testing.Smith) !void {
     var input: [max_fuzz_bytes]u8 = undefined;
     const len = smith.slice(&input);
-    try expectDecidedIsShownPrefix(std.testing.allocator, input[0..len]);
+    // fx renders a line only as the terminal-safe copy that
+    // `handleModelLine` makes, so no raw control byte reaches this file.
+    // Rendered raw, an ESC would join the byte after it.
+    var shown_line: std.ArrayList(u8) = .empty;
+    defer shown_line.deinit(std.testing.allocator);
+    try text_utils.appendTerminalSafeText(std.testing.allocator, &shown_line, input[0..len]);
+    try expectDecidedIsShownPrefix(std.testing.allocator, shown_line.items);
 }
 
 /// The decided part of an open line shows the same text as the whole line
@@ -1676,7 +2505,7 @@ fn renderWithNotes(alloc: Allocator, text: []const u8) ![]u8 {
     var link_id: u32 = 1;
     var no_note: u8 = 0;
     const any_note = anyNoteSink(&no_note);
-    try writeInline(alloc, text, &out, false, &any_note, &link_id, .committed);
+    try writeInline(alloc, text, &out, &any_note, &link_id, .committed);
     return out.toOwnedSlice(alloc);
 }
 

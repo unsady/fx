@@ -9,10 +9,10 @@ const io_mod = @import("../../shared/io.zig");
 const cond_wait = @import("../../shared/cond_wait.zig");
 
 pub const max_recorded: usize = 8;
-pub const max_head: usize = 2048;
-pub const max_body: usize = 1024;
+const max_head: usize = 2048;
+const max_body: usize = 1024;
 /// The most body bytes a kept request holds, for a test that reads what was sent.
-pub const max_kept_body: usize = 1024 * 1024;
+const max_kept_body: usize = 1024 * 1024;
 
 const socket_buffer_bytes: usize = 4096;
 const chunk_bytes: usize = 4096;
@@ -32,7 +32,7 @@ pub const Mode = enum {
     hold,
     /// Set `cancel` once the request is read, then hold as `hold` does.
     cancel_then_hold,
-    /// Send `body` as newline-terminated lines, `gap_ms` apart, then close.
+    /// Send `body` as newline-terminated lines, `gap_ms` apart, set `cancel` if given, then close.
     lines_then_close,
     /// Send the lines as `lines_then_close` does, set `cancel` if given, then hold.
     lines_then_hold,
@@ -46,6 +46,9 @@ pub const Reply = struct {
     cancel: ?*std.atomic.Value(bool) = null,
     /// The pause between two lines in the line modes, in milliseconds.
     gap_ms: u64 = 0,
+    /// Set on the test's io, so a test can act then: in the line modes once the lines are sent, and
+    /// in the hold modes once the request is read.
+    sent: ?*std.Io.Event = null,
 };
 
 const Request = struct {
@@ -193,17 +196,24 @@ pub const Server = struct {
             .echo => sendReply(zio, stream, reply.status, body_buffer[0..request.body_len]),
             .too_large => sendSized(zio, stream, reply.size),
             .chunked => sendChunked(zio, stream, reply.status, reply.body),
-            .hold => self.hold(stream),
+            .hold => {
+                if (reply.sent) |event| event.set(io_mod.getIo());
+                self.hold(stream);
+            },
             .cancel_then_hold => {
+                if (reply.sent) |event| event.set(io_mod.getIo());
                 if (reply.cancel) |flag| flag.store(true, .seq_cst);
                 self.hold(stream);
             },
             .lines_then_close => {
                 sendLines(zio, stream, reply.body, reply.gap_ms);
+                if (reply.sent) |event| event.set(io_mod.getIo());
+                if (reply.cancel) |flag| flag.store(true, .seq_cst);
                 stream.close(zio);
             },
             .lines_then_hold => {
                 sendLines(zio, stream, reply.body, reply.gap_ms);
+                if (reply.sent) |event| event.set(io_mod.getIo());
                 if (reply.cancel) |flag| flag.store(true, .seq_cst);
                 self.hold(stream);
             },

@@ -23,6 +23,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 120_000;
 
@@ -146,7 +147,7 @@ async function runTtyPromptPermissionsCase(
     if (outputMode === "json") {
       const json = JSON.parse(stdout) as FxJson;
       expect(json.exit_code).toBe(0);
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({
           name: "shell",
           status: decision === "approve" ? "success" : "error",
@@ -166,7 +167,7 @@ async function runTtyPromptPermissionsCase(
 
 describe("generic permission typed errors", () => {
   test(
-    "a deny rule keyed by the tool name shell refuses a shell call by name and through toolbox (FXC-2496)",
+    "a deny rule keyed by the tool name shell refuses a shell call by name and through toolbox",
     async () => {
       const root = createIsolatedRoot("fx-permission-tool-name-deny-");
       const direct = join(root.workspace, "direct-marker.txt");
@@ -251,7 +252,7 @@ describe("generic permission typed errors", () => {
           timeoutMs: TIMEOUT,
         });
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({
           name: "shell",
           status: "error",
           action: "run",
@@ -320,7 +321,7 @@ describe("generic permission typed errors", () => {
         });
         const json = parseFxJson(result);
         expect(result.stderr).toBe('Running touch "./denied-marker.txt"\n');
-        expect(json.tool_calls).toContainEqual({
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({
           name: "shell",
           status: "error",
           action: "run",
@@ -474,7 +475,8 @@ describe("generic permission typed errors", () => {
 
           expect(result.timedOut).toBe(false);
           expect(result.code).toBe(1);
-          expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+          expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+          expect(result.stderr).not.toContain("reason=");
           expect(result.stderr).not.toContain("Approve? [y/N]");
           if (testCase.mode === "json") {
             const json = JSON.parse(result.stdout) as FxJson & {
@@ -495,7 +497,7 @@ describe("generic permission typed errors", () => {
     TIMEOUT,
   );
 
-  describe("FXC-2262: subagent shell run, interact, and stop obey mixed terminal and bash rules in ask and auto modes", () => {
+  describe("subagent shell run, interact, and stop obey mixed terminal and bash rules in ask and auto modes", () => {
     function toolResultText(body: string, callId: string): string | null {
       const parsed = JSON.parse(body) as {
         prompt?: Array<{ content?: unknown }>;
@@ -529,9 +531,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c1_run",
-            args: { action: "run", command: "printf fxc2262-ask-ok" },
+            args: { action: "run", command: "printf tst2262-ask-ok" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-ask-ok");
+              expect(t).toContain("tst2262-ask-ok");
               expect(t).not.toContain("Not executed");
             },
           },
@@ -545,9 +547,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c2_run",
-            args: { action: "run", command: "printf fxc2262-auto-ok" },
+            args: { action: "run", command: "printf tst2262-auto-ok" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-auto-ok");
+              expect(t).toContain("tst2262-auto-ok");
               expect(t).not.toContain("Not executed");
             },
           },
@@ -592,9 +594,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c4_run",
-            args: { action: "run", command: "printf fxc2262-reviewed" },
+            args: { action: "run", command: "printf tst2262-reviewed" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-reviewed");
+              expect(t).toContain("tst2262-reviewed");
               expect(t).not.toContain("Not executed");
             },
           },

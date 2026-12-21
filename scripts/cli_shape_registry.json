@@ -3,7 +3,7 @@
   "env": {
     "FX_AGENT": {
       "job": "integration",
-      "stability": "stable"
+      "stability": "experimental"
     },
     "FX_AUTH_MODE": {
       "job": "internal",
@@ -59,6 +59,10 @@
       "stability": "internal"
     },
     "FX_GATEWAY_CHAT_URL": {
+      "job": "internal",
+      "stability": "internal"
+    },
+    "FX_GOOGLE_PLAN": {
       "job": "internal",
       "stability": "internal"
     },
@@ -124,6 +128,10 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_RELAUNCH_PROGRAM_STATUS": {
+      "job": "internal",
+      "stability": "internal"
+    },
     "FX_REVIEW_MODEL": {
       "job": "setting-override",
       "stability": "stable",
@@ -131,7 +139,15 @@
     },
     "FX_SESSION_ID": {
       "job": "integration",
-      "stability": "stable"
+      "stability": "experimental"
+    },
+    "FX_SOCKET": {
+      "job": "integration",
+      "stability": "experimental"
+    },
+    "FX_TOKEN": {
+      "job": "integration",
+      "stability": "experimental"
     },
     "FX_SKILL_SYMLINK_AUTHORITIES": {
       "job": "setting-override",
@@ -172,6 +188,10 @@
       "stability": "internal"
     },
     "FX_TEST_APPROVAL_SCREEN_FAIL": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_AUTHORITATIVE_START_RELEASE": {
       "job": "test",
       "stability": "internal"
     },
@@ -403,6 +423,18 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_MONITOR_EVERY_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MONITOR_RUN_TIMEOUT_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_QUESTION_LIMIT_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SHELL_QUIET_NOTICE_MS": {
       "job": "test",
       "stability": "internal"
@@ -598,6 +630,7 @@
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
     "FX_BIN": "Set for each program and hook to the fx that runs it; fx never reads it",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
+    "FX_GOOGLE_PENDING_REVOCATIONS_V1": "Keychain service name for Google logins' kept sign-outs, not an env var",
     "FX_GOOGLE_SESSION_V1": "Keychain service name for Google AI Ultra plan sessions, not an env var",
     "FX_HOOK_EVENT": "Set for each hook process; fx never reads it",
     "FX_MCP_OAUTH_CREDENTIALS_V3": "Keychain service name for MCP OAuth credentials, not an env var",
@@ -634,6 +667,7 @@
     "LC_TERMINAL_VERSION",
     "NO_COLOR",
     "PATH",
+    "PREFIX",
     "REX_BIN_DIR",
     "REX_BLOCK",
     "REX_SERVER",
@@ -646,7 +680,6 @@
     "TERM_PROGRAM_VERSION",
     "TMPDIR",
     "TMUX",
-    "TMUX_PANE",
     "TYPESAFE_API_KEY",
     "TYPESAFE_BASE_URL",
     "USER",

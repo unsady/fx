@@ -23,15 +23,16 @@ import unittest
 from collections.abc import Callable
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts, zig_imports, zig_text
-from scripts.tests.git_env import PlainGitModule
+from scripts import check_architecture_lane, check_architecture_ratchet, check_boundaries, zig_facts, zig_imports, zig_text
+from scripts.tests.git_env import PlainGitModule, run_git
+from scripts.tests.sigterm import default_sigterm
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 # Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
 # other repository variable from the developer's shell or a git hook would
-# point git elsewhere (the review and the gate of #4560).
+# point git elsewhere.
 _PLAIN_GIT = PlainGitModule()
 
 
@@ -44,7 +45,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    run_git(cwd, *args)
 
 COMMAND_START = r"(?:^|[;&|({!`]|\b(?:then|do|else|if|elif|while|until)\b)\s*"
 ASSIGNMENTS = r"((?:\w+=(?:'[^']*'|\"[^\"]*\"|[^\s;&|`()]*)\s+)*)"
@@ -98,7 +99,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_declaration_use.py", "check_libfx_boundary.py", "count_baseline.py", "check_architecture_ratchet.py", "check_architecture_lane.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -119,14 +120,44 @@ class ShellScriptTests(unittest.TestCase):
                     # A scan's allowed places, a file or a folder.
                     for place in getattr(rule, "allowed", ()):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
-                    # A call scan's files whose named functions may hold its calls.
+                    # A scan's files whose named functions may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_in", ())]
+                    # A target pick scan's files whose named function may pick the target.
+                    names += [path for path, _ in getattr(rule, "picks_allowed_in", ())]
+                    # A door scan's files whose named declarations may hold its calls.
+                    names += [path for path, _ in getattr(rule, "allowed_decls", ())]
                     # The files whose functions a start-door rule names.
                     names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
+                    # The files an own-imports rule allows besides its own.
+                    names += list(getattr(rule, "paths", ()))
+                    # A reach rule's banned and step-banned files and folders.
+                    for place in (*getattr(rule, "banned", ()), *getattr(rule, "step_banned", ())):
+                        names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
+            # A front-door module declares the constant its rule names, and a
+            # test file outside src/ names it, as the real code does, so the
+            # declaration check finds it used.
+            front_door_uses = []
+            for rules in check_boundaries.RULES.values():
+                for rule in rules:
+                    if hasattr(rule, "constant"):
+                        (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
+                        front_door_uses.append(f'    _ = @import("../{rule.module}").{rule.constant};\n')
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "front_doors.zig").write_text("test {\n" + "".join(front_door_uses) + "}\n")
+            # Every folder the architecture ratchet counts in, and its baseline.
+            for rule in check_architecture_ratchet.RULES:
+                for folder in rule.sources + rule.targets:
+                    (repo / folder).mkdir(parents=True, exist_ok=True)
+            (repo / check_architecture_ratchet.BASELINE).write_text("{}\n")
+            # The lane check reads the change from origin/main to HEAD, and
+            # the move map from both.
+            (repo / check_architecture_lane.MOVE_MAP).write_text("src/old/\n")
             git(repo, "add", "-A")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
                 with self.subTest(check=check):
@@ -140,7 +171,7 @@ class ShellScriptTests(unittest.TestCase):
         # ./ or ../ goes to the first CDPATH folder that has it, and prints the
         # folder. So each cd runs with CDPATH cleared, captured or not, and
         # with -- so that a folder whose name starts with - is not an option.
-        names = subprocess.run(["git", "ls-files", "-z", "*.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        names = run_git(ROOT, "ls-files", "-z", "*.sh")
         for name in filter(None, names.split("\0")):
             for number, line in enumerate((ROOT / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 for problem in shell_path_problems(line):
@@ -259,7 +290,7 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual("Zig rejects the @import on line 1: it takes one string literal", self.read(f"const a = {call};\n"))
 
     def test_a_source_byte_that_is_not_utf8_stays_that_byte(self) -> None:
-        # The deep review of #4220: this crashed the regex reader with a
+        # Such a byte must not crash the regex reader with a
         # UnicodeEncodeError traceback.
         self.assertEqual([(1, "a\udcff.zig")], self.read(b'const x = @import("a\xff.zig");\n'))
 
@@ -307,8 +338,8 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual("caf\u00e9.zig", zig_imports.display("caf\u00e9.zig"))
 
     def test_a_character_that_changes_the_layout_is_shown_as_an_escape(self) -> None:
-        # The gate of #4620: a right-to-left override can make a name read as
-        # another, and a line separator breaks a line in some terminals.
+        # A right-to-left override can make a name read as another, and a
+        # line separator breaks a line in some terminals.
         self.assertEqual("a\\u202egiz.b", zig_imports.display("a\u202egiz.b"))
         # Each of the 14, by name, not by the set the code uses.
         for o in (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x2028, 0x2029):
@@ -319,14 +350,14 @@ class ReaderTests(unittest.TestCase):
         for text in ("\u05e9\u05dc\u05d5\u05dd", "\U0001f469\u200d\U0001f4bb", "\u6f22\u5b57", ""):
             with self.subTest(text):
                 self.assertEqual(text, zig_imports.display(text))
-        # The neighbours of each range stay (the deep review of #4629).
+        # The neighbours of each range stay.
         for o in (0x061B, 0x061D, 0x200D, 0x2010, 0x2027, 0x202F, 0x2065, 0x206A):
             with self.subTest(hex(o)):
                 self.assertEqual(f"a{chr(o)}b", zig_imports.display(f"a{chr(o)}b"))
 
     def test_the_rule_is_the_same_as_the_zig_skill_s(self) -> None:
         # scripts/zig_imports.py display names the zig skill's zig_source.py
-        # display as its rule; the deep review of #4629 asked to pin that.
+        # display as its rule; this test pins that.
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("zig_source", ROOT / ".fx" / "skills" / "zig" / "scripts" / "zig_source.py")
@@ -371,9 +402,9 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual([], self.read(""))
 
     def test_an_import_in_a_comment_or_a_string_does_not_count_and_an_escaped_path_is_decoded(self) -> None:
-        # FXC-2714: a regex over the whole text listed the first three, which
-        # a check then failed on, and printed the last as written, so a check
-        # that compares paths as text missed it.
+        # A regex over the whole text would list the first three, which a
+        # check then fails on, and print the last as written, so a check that
+        # compares paths as text would miss it.
         text = "\n".join(
             (
                 '// const x = @import("../ui/comment.zig");',
@@ -612,8 +643,6 @@ class ZigTextTests(unittest.TestCase):
     """scripts/zig_text.py, the one reader of Zig source as text."""
 
     def test_every_script_reads_zig_source_through_zig_text(self) -> None:
-        # The gate of #4360 found scripts/themes/audit.py reading theme.zig
-        # with read_text(); on main before #4360 this finds it and 11 more.
         found = []
         for path in sorted((ROOT / "scripts").rglob("*.py")):
             if path != ROOT / "scripts" / "zig_text.py":
@@ -621,9 +650,9 @@ class ZigTextTests(unittest.TestCase):
         self.assertEqual([], found, "read Zig source with scripts/zig_text.py")
 
     def test_the_check_reads_the_separator_of_a_split(self) -> None:
-        # The deep review of #4525 (follow-up 3): only constant arguments
-        # counted, as a list, so `sep=` and a split with a limit were missed,
-        # and a line feed in the limit's place was taken for the separator.
+        # Arguments count by their place and keyword, not as a list of
+        # constants, so `sep=` and a split with a limit are found, and a line
+        # feed in the limit's place is not taken for the separator.
         source = textwrap.dedent(
             """
             def f(path, var):
@@ -638,11 +667,10 @@ class ZigTextTests(unittest.TestCase):
         self.assertEqual(["s.py:4: split", "s.py:5: split", "s.py:7: split"], zig_text_reads(source, "s.py"))
 
     def test_the_check_finds_a_split_of_the_code_of_zig_facts(self) -> None:
-        # The deep review of #4525 (follow-up 1): check_test_sleeps cut
-        # `facts.code`, Zig source as text, at line feeds itself.
-        # The #4586 gate (M4): only an annotated parameter counted, so the
-        # Facts a loop over zig_facts.read gives, as check_test_sleeps'
-        # `sleeps` has them, were missed.
+        # `facts.code` is Zig source as text, so a split of it at line feeds
+        # counts. The Facts a loop over zig_facts.read gives, as
+        # check_test_sleeps' `sleeps` has them, count as an annotated
+        # parameter does.
         source = textwrap.dedent(
             """
             def f(facts: zig_facts.Facts, other):
@@ -710,8 +738,8 @@ class ZigTextTests(unittest.TestCase):
         )
 
     def test_the_check_finds_a_zig_file_opened_by_keyword(self) -> None:
-        # The deep review of #4790: only `open(path)` was looked at, so
-        # `open(file=path)` read a Zig file as text unseen.
+        # `open(file=path)` reads a Zig file as text too, not only
+        # `open(path)`.
         source = textwrap.dedent(
             """
             def a(src):
@@ -725,13 +753,12 @@ class ZigTextTests(unittest.TestCase):
                     codecs.open(filename=path, mode="wb")
             """
         ).encode()
-        # `codecs.open` and `tokenize.open` name it `filename` (the #4831 gate).
+        # `codecs.open` and `tokenize.open` name it `filename`.
         self.assertEqual(["k.py:4: open", "k.py:5: open", "k.py:8: open", "k.py:9: open"], zig_text_reads(source, "k.py"))
 
     def test_the_check_reads_open_and_split_keywords_in_a_double_star(self) -> None:
-        # The deep review of #4880: `open(**{"file": path})` and
-        # `.split(**{"sep": "\\n"})` were missed, because only named
-        # keywords were read.
+        # `open(**{"file": path})` and `.split(**{"sep": "\\n"})` count too,
+        # not only named keywords.
         source = textwrap.dedent(
             """
             def f(src):
@@ -745,9 +772,9 @@ class ZigTextTests(unittest.TestCase):
         self.assertEqual(["s.py:4: open", "s.py:6: split"], zig_text_reads(source, "s.py"))
 
     def test_a_later_double_star_entry_decides_the_mode_or_separator(self) -> None:
-        # The #4915 gate: the check took the first `mode` or `sep` in a dict
-        # written after `**`, but Python keeps the last one, and a later
-        # `**other` can replace it, so these opened text or cut lines unseen.
+        # Python keeps the last `mode` or `sep` in a dict written after `**`,
+        # and a later `**other` can replace it, so the check does not take the
+        # first one, or these would open text or cut lines unseen.
         source = textwrap.dedent(
             """
             def f(src, other, o):
@@ -771,9 +798,8 @@ class ZigTextTests(unittest.TestCase):
         )
 
     def test_the_check_finds_zig_text_read_with_its_path_by_keyword(self) -> None:
-        # The deep review of #4831: `.text(path)` counted as Zig text only
-        # with its path given by position, so `tree.text(path=...)` cut into
-        # lines was missed.
+        # `.text(path)` counts as Zig text with its path given by keyword
+        # too, so `tree.text(path=...)` cut into lines is found.
         source = textwrap.dedent(
             """
             def f(tree, source):
@@ -789,18 +815,17 @@ class ZigTextTests(unittest.TestCase):
             """
         ).encode()
         # Only a path counts, not another keyword, but a `**` can carry the
-        # path (the #4880 gate). A dict written in place counts by its keys,
-        # and a key that is not a written string can be `path` (the deep
-        # review of #4915).
+        # path. A dict written in place counts by its keys, and a key that is
+        # not a written string can be `path`.
         self.assertEqual(
             ["t.py:3: splitlines", "t.py:4: splitlines", "t.py:7: splitlines", "t.py:9: splitlines", "t.py:11: splitlines"],
             zig_text_reads(source, "t.py"),
         )
 
     def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
-        # The deep review of #4418: reads in a class body or a lambda, and
-        # names bound by an annotated assignment or a tuple loop target, were
-        # never looked at, and a shown path with a colon crashed the sort.
+        # Reads in a class body or a lambda, and names bound by an annotated
+        # assignment or a tuple loop target, are looked at, and a shown path
+        # with a colon does not crash the sort.
         source = textwrap.dedent(
             """
             class Theme:
@@ -869,6 +894,8 @@ RAW_STDERR = {
         ),
         "adds the script's own constant lists and line numbers to parts made with display()",
     ),
+    ("scripts/check_alloc_literals.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
+    ("scripts/check_architecture_ratchet.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_test_sleeps.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
@@ -1078,8 +1105,6 @@ class StderrTests(unittest.TestCase):
     (R4.6)."""
 
     def test_every_script_shows_outside_text_on_stderr_through_display(self) -> None:
-        # The deep review of #4525 (follow-up 2) found raw errors and names
-        # on stderr in fuzz_nightly and pgso's entry points.
         found = []
         for path in sorted((ROOT / "scripts").rglob("*.py")):
             relative = path.relative_to(ROOT)
@@ -1089,34 +1114,32 @@ class StderrTests(unittest.TestCase):
         self.assertEqual([], stderr_problems(found, RAW_STDERR), "show outside text on stderr through zig_imports.show_error or display()")
 
     def test_a_sink_given_by_keyword_is_a_stderr_write_too(self) -> None:
-        # The deep review of #4730: a call such as `show(sink=sys.stderr,
-        # text=raw)` passed the check, which looked for sys.stderr only among
-        # the positional arguments.
+        # A call such as `show(sink=sys.stderr, text=raw)` is a stderr write:
+        # the check looks for sys.stderr among the keyword arguments too.
         raw = {
             "show(sink=sys.stderr, text=raw)": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, text=raw)\n',
             "show(raw, sink=sys.stderr)": 'import sys\ndef f(raw):\n    show(raw, sink=sys.stderr)\n',
             "show(text=f'{raw}', sink=sys.stderr, give_up=stop)": 'import sys\ndef f(raw, stop):\n    show(text=f"{raw}", sink=sys.stderr, give_up=stop)\n',
-            # The deep review of #4790: a positional sink with keyword text,
-            # and a `give_up` of a function that is not `show`.
+            # A positional sink with keyword text, and a `give_up` of a
+            # function that is not `show`.
             "show(sys.stderr, text=raw)": 'import sys\ndef f(raw):\n    show(sys.stderr, text=raw)\n',
             "other(sys.stderr, give_up=raw)": 'import sys\ndef f(raw):\n    other(sys.stderr, give_up=raw)\n',
             "print('ok', sep=raw, file=sys.stderr)": 'import sys\ndef f(raw):\n    print("ok", sep=raw, file=sys.stderr)\n',
             "print('ok', end=raw, file=sys.stderr)": 'import sys\ndef f(raw):\n    print("ok", end=raw, file=sys.stderr)\n',
-            # The deep review of #4831: `**options` can supply `sep` or `end`.
+            # `**options` can supply `sep` or `end`.
             "print('ok', file=sys.stderr, **options)": 'import sys\ndef f(options):\n    print("ok", file=sys.stderr, **options)\n',
             "print('ok', file=sys.stderr, **{'sep': raw})": 'import sys\ndef f(raw):\n    print("ok", file=sys.stderr, **{"sep": raw})\n',
-            # The deep review of #4880: a written dict counts by its entries
-            # for any sink, and only the escaping modules are trusted.
+            # A written dict counts by its entries for any sink, and only the
+            # escaping modules are trusted.
             "show(sink=sys.stderr, **{'text': raw})": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, **{"text": raw})\n',
             "print(other.display(raw), file=sys.stderr)": 'import sys\ndef f(other, raw):\n    print(other.display(raw), file=sys.stderr)\n',
-            # The deep review of #5113: a `show` method of another object
-            # gets no `give_up` exemption.
+            # A `show` method of another object gets no `give_up` exemption.
             "other.show(sink=sys.stderr, text='plain', give_up=raw)": 'import sys\ndef f(other, raw):\n    other.show(sink=sys.stderr, text="plain", give_up=raw)\n',
             "pgso.show(sys.stderr, 'plain', give_up=raw)": 'import sys\ndef f(raw):\n    pgso.show(sys.stderr, "plain", give_up=raw)\n',
             "other.show(sys.stderr, 'plain', **{'give_up': raw})": 'import sys\ndef f(other, raw):\n    other.show(sys.stderr, "plain", **{"give_up": raw})\n',
-            # The deep review of #4915: the stderr sink in a written dict, an
-            # emit_progress of another object, display_line of another
-            # object, and dict entries with no written key.
+            # The stderr sink in a written dict, an emit_progress of another
+            # object, display_line of another object, and dict entries with
+            # no written key.
             "print(raw, **{'file': sys.stderr})": 'import sys\ndef f(raw):\n    print(raw, **{"file": sys.stderr})\n',
             "print('ok', **{'file': sys.stderr, 'sep': raw})": 'import sys\ndef f(raw):\n    print("ok", **{"file": sys.stderr, "sep": raw})\n',
             "print(raw, **{key: sys.stderr})": 'import sys\ndef f(raw, key):\n    print(raw, **{key: sys.stderr})\n',
@@ -1137,26 +1160,25 @@ class StderrTests(unittest.TestCase):
             "emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(f"{raw}", sink=sys.stderr)\n',
             "emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(raw, None, sys.stderr)\n',
             "print('ok', end='', file=sys.stderr, flush=True)": 'import sys\ndef f():\n    print("ok", end="", file=sys.stderr, flush=True)\n',
-            # The #4831 gate: `show` called through its module keeps its
-            # `give_up` exemption; only `runner` is its module (the deep
-            # review of #5113).
+            # `show` called through its module keeps its `give_up` exemption;
+            # only `runner` is its module.
             "runner.show(sink=sys.stderr, text='plain', give_up=stop)": 'import sys\ndef f(stop):\n    runner.show(sink=sys.stderr, text="plain", give_up=stop)\n',
             "runner.show(sys.stderr, 'plain', give_up=stop)": 'import sys\ndef f(stop):\n    runner.show(sys.stderr, "plain", give_up=stop)\n',
-            # The deep review of #4831: emit_progress called through its module.
+            # emit_progress called through its module.
             "runner.emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(f"{raw}", sink=sys.stderr)\n',
             "runner.emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(raw, None, sys.stderr)\n',
-            # The #4880 gate: a dict written in place counts by its values.
+            # A dict written in place counts by its values.
             "print('ok', file=sys.stderr, **{'sep': ' '})": 'import sys\ndef f():\n    print("ok", file=sys.stderr, **{"sep": " "})\n',
-            # The deep review of #4880: the escaping helpers called through
-            # their modules, and written dicts read by their entries.
+            # The escaping helpers called through their modules, and written
+            # dicts read by their entries.
             "print(zig_imports.display(raw), file=sys.stderr)": 'import sys\ndef f(raw):\n    print(zig_imports.display(raw), file=sys.stderr)\n',
             "show(sys.stderr, runner.entry_text(raw))": 'import sys\ndef f(raw):\n    show(sys.stderr, runner.entry_text(raw))\n',
             "runner.show(sys.stderr, runner.display_text(raw))": 'import sys\ndef f(raw):\n    runner.show(sys.stderr, runner.display_text(raw))\n',
             "show(sink=sys.stderr, **{'text': 'plain'})": 'import sys\ndef f():\n    show(sink=sys.stderr, **{"text": "plain"})\n',
             "show(sys.stderr, **{'give_up': stop, 'text': 'plain'})": 'import sys\ndef f(stop):\n    show(sys.stderr, **{"give_up": stop, "text": "plain"})\n',
             "print('ok', file=sys.stderr, **{'flush': flag})": 'import sys\ndef f(flag):\n    print("ok", file=sys.stderr, **{"flush": flag})\n',
-            # The deep review of #4915: display_line, by its name and through
-            # its module, an empty written dict, and the sink in one.
+            # display_line, by its name and through its module, an empty
+            # written dict, and the sink in one.
             "print(display_line(raw), file=sys.stderr)": 'import sys\ndef f(raw):\n    print(display_line(raw), file=sys.stderr)\n',
             "print(runner.display_line(raw), file=sys.stderr)": 'import sys\ndef f(raw):\n    print(runner.display_line(raw), file=sys.stderr)\n',
             "print('ok', file=sys.stderr, **{})": 'import sys\ndef f():\n    print("ok", file=sys.stderr, **{})\n',
@@ -1169,16 +1191,16 @@ class StderrTests(unittest.TestCase):
                 self.assertEqual([], raw_stderr_calls(source.encode(), "a.py"))
 
     def test_an_allowed_function_keeps_its_raw_writes_as_listed(self) -> None:
-        # The #4586 gate: the list allowed a function, so one more raw write
-        # in it passed (M3, run 1), and then a count, so one raw write put in
-        # place of another passed (M3, run 2).
+        # The list names each raw write, not only a function, where one more
+        # raw write would pass, or a count, where one raw write put in place
+        # of another would pass.
         allowed = {("a.py", "main"): (("print(problem, file=sys.stderr)",), "why")}
         listed = ("a.py", 3, "main", "print(problem, file=sys.stderr)")
         other = ("a.py", 9, "main", "print(secret, file=sys.stderr)")
         self.assertEqual([], stderr_problems([listed], allowed))
         self.assertEqual(1, len(stderr_problems([listed, other], allowed)), "one more raw write")
         self.assertEqual(1, len(stderr_problems([other], allowed)), "one raw write in place of another")
-        # The #4586 gate (N1): a compare of sets would pass this.
+        # A compare of sets would pass this.
         self.assertEqual(1, len(stderr_problems([listed, listed], allowed)), "a second copy of a listed write")
         self.assertEqual(["a.py: main no longer writes raw text to stderr; RAW_STDERR lists 1"], stderr_problems([], allowed))
         self.assertEqual(["b.py:4: f"], stderr_problems([listed, ("b.py", 4, "f", "print(x, file=sys.stderr)")], allowed))
@@ -1204,8 +1226,8 @@ class StderrTests(unittest.TestCase):
         self.assertEqual(["x.py:5: f", "x.py:7: f", "x.py:9: f"], raw_stderr_writes(source, "x.py"))
 
     def test_the_check_reads_an_exit_message_and_the_names_it_shows(self) -> None:
-        # The #4586 gate (M2): SystemExit(str(error)) wrote a raw path to
-        # stderr, and the check did not see a message given to SystemExit.
+        # SystemExit(str(error)) writes a raw path to stderr, so the check
+        # reads a message given to SystemExit.
         source = textwrap.dedent(
             '''
             import sys
@@ -1237,9 +1259,8 @@ class StderrTests(unittest.TestCase):
                 raise SystemExit(main())
             '''
         ).encode()
-        # The last raw case has the outside text in the `else` side (the
-        # merge check of #4586, N5), so a rule that reads only the `if` side
-        # misses it.
+        # The last raw case has the outside text in the `else` side, so a
+        # rule that reads only the `if` side misses it.
         self.assertEqual(["x.py:5: f", "x.py:9: f", "x.py:14: f", "x.py:15: f", "x.py:20: f", "x.py:22: f", "x.py:24: f", "x.py:25: f"], raw_stderr_writes(source, "x.py"))
 
 
@@ -1288,14 +1309,14 @@ class ToolTests(unittest.TestCase):
     """How scripts/zig_facts.py builds and runs its tool."""
 
     def test_a_relative_cache_folder_is_read_from_where_the_check_runs_and_the_build_writes_nothing_in_the_repository(self) -> None:
-        # The deep review of #4260: with ZIG_GLOBAL_CACHE_DIR=rel-cache, the
-        # build ran in the repository, so Zig wrote its cache there, and the
-        # tool's path stayed relative to the folder the check ran from.
+        # With ZIG_GLOBAL_CACHE_DIR=rel-cache, the build must not run in the
+        # repository, or Zig would write its cache there, and the tool's path
+        # must not stay relative to the folder the check runs from.
         with tempfile.TemporaryDirectory() as folder:
             top = pathlib.Path(folder).resolve()
             repository = top / "repository"
             (repository / "scripts").mkdir(parents=True)
-            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig"):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig"):
                 shutil.copy(ROOT / "scripts" / name, repository / "scripts" / name)
             run = top / "run"
             run.mkdir()
@@ -1343,8 +1364,8 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(["rel-cache"], sorted(path.name for path in run.iterdir()))
 
     def test_a_path_that_is_not_a_regular_file_is_an_error_and_is_never_read(self) -> None:
-        # The deep review of #4260: the tool read a named pipe, and waited on
-        # it forever.
+        # The tool must not read a named pipe, or it would wait on it
+        # forever.
         zig_facts.tool()
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
@@ -1361,15 +1382,16 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(["is not a regular file", "is not a regular file", "((1, 'a.zig'),)"], result.stdout.decode().splitlines())
 
     def test_a_run_of_the_tool_that_does_not_end_fails_with_the_reason(self) -> None:
-        # The deep review of #4260: the run had no time limit, unlike the
-        # runs of Zig.
+        # The run has a time limit, as the runs of Zig do.
         with tempfile.TemporaryDirectory() as folder:
             sleeper = pathlib.Path(folder) / "zig_facts"
             sleeper.write_text("#!/bin/sh\nexec sleep 5\n")
             sleeper.chmod(0o755)
             with mock.patch.object(zig_facts, "_tool", sleeper), mock.patch.object(zig_facts, "READ_SECONDS", 1):
                 start = time.perf_counter()
-                with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"):
+                # A sleeper that ignores SIGTERM, as one from a run under
+                # `trap '' TERM` does, would sleep out its 5 s.
+                with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"), default_sigterm():
                     zig_facts.read_text("const a = 1;\n")
                 self.assertLess(time.perf_counter() - start, 4.0)
 
@@ -1417,8 +1439,8 @@ class ToolBuildTests(unittest.TestCase):
         self.assertEqual(["-O", "ReleaseSafe"], build[2:4])
 
     def test_a_tool_built_with_other_options_is_not_run(self) -> None:
-        # The key of a build for the building machine's CPU, as main made it
-        # before #4490: the source and the Zig version only.
+        # The old key of a build for the building machine's CPU: the source
+        # and the Zig version only.
         old_key = hashlib.sha256(zig_facts.SOURCE.read_bytes() + b"\0" + self.VERSION.encode("utf-8")).hexdigest()[:16]
         old = self.cache / "fx-zig-facts" / old_key / "zig_facts"
         old.parent.mkdir(parents=True)
@@ -1435,8 +1457,8 @@ class ToolBuildTests(unittest.TestCase):
         self.assertEqual(1, len(self.builds()))
 
     def test_a_zig_that_cannot_start_fails_with_the_reason(self) -> None:
-        # The deep review of #4512: a zig on PATH whose interpreter is missing
-        # ended the check with an OSError traceback and exit 1.
+        # A zig on PATH whose interpreter is missing must not end the check
+        # with an OSError traceback and exit 1.
         zig = self.cache.parent / "zig"
         zig.write_text("#!/no/such/interpreter/for/zig\n")
         zig.chmod(0o755)
@@ -1446,7 +1468,7 @@ class ToolBuildTests(unittest.TestCase):
         self.assertIn(f"cannot run {zig} env: ", str(raised.exception))
 
     def test_a_zig_failure_with_no_message_gives_its_status_alone(self) -> None:
-        # The deep review of #4577: an empty stderr left ": " at the end.
+        # An empty stderr leaves no ": " at the end.
         def failing(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
             if command[1] == "env":
                 return self.fake_zig(command, seconds, **options)
@@ -1464,8 +1486,8 @@ class ToolBuildTests(unittest.TestCase):
         self.assertEqual("x failed with status 2: why", zig_facts.failed("x", 2, b"why\n"))
 
     def test_a_tool_that_cannot_start_fails_with_the_reason(self) -> None:
-        # The gate of #4490: a file at the key without its exec bit ended the
-        # check with a PermissionError traceback and exit 1.
+        # A file at the key without its exec bit must not end the check with
+        # a PermissionError traceback and exit 1.
         tool = self.cache / "zig_facts"
         tool.parent.mkdir(parents=True)
         tool.write_bytes(b"#!/bin/sh\n")
@@ -1474,6 +1496,125 @@ class ToolBuildTests(unittest.TestCase):
         with self.assertRaises(zig_facts.FactsError) as raised:
             zig_facts.read(ROOT, ["build.zig"])
         self.assertIn(f"cannot run zig_facts.zig from {tool}: ", str(raised.exception))
+
+
+class PythonAssertTests(unittest.TestCase):
+    """`python3 -O` runs no assert statement, so a check in a script or a
+    test helper that holds a test valid raises on its own.
+    An assert that only narrows a type may stay: under -O the next line
+    fails on the value anyway."""
+
+    def test_no_tracked_python_file_checks_with_assert(self) -> None:
+        # Every tracked Python file, not a list of folders, so a copy of a
+        # helper in a new folder, such as benchmarks/, is read too.
+        names = [name for name in run_git(ROOT, "ls-files", "-z", "--", "*.py").split("\0") if name]
+        self.assertIn("benchmarks/first_frame_test.py", names)
+        found = []
+        for name in names:
+            for node in ast.walk(ast.parse((ROOT / name).read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Assert) and not narrows_a_type(node.test):
+                    found.append(f"{name}:{node.lineno}: assert {ast.unparse(node.test)}")
+        self.assertEqual([], found)
+
+    def test_only_a_test_that_narrows_a_type_narrows_one(self) -> None:
+        narrowing = (
+            "isinstance(x, int)",
+            "callable(f)",
+            "x is not None",
+            "a.b is not None",
+            "a[0] is not None",
+            "x is not None and isinstance(y, str) and callable(z)",
+            "isinstance(a.b, int)",
+            "isinstance(a[0], (int, str))",
+            "isinstance(x, mod.Type)",
+            "callable(a.f)",
+            "a.b[0].c is not None",
+        )
+        checking = (
+            "x == 1",
+            "x",
+            "not x",
+            "len(x)",
+            "obj.isinstance(x, int)",
+            "x is None",
+            "x is not False",
+            "x is not None or y is not None",
+            "x is not None and y == 1",
+            "a is not None is not None",
+            "0 < x < 3",
+            # A call's value is not kept, so no next line fails on it.
+            "f() is not None",
+            "f().attr is not None",
+            "f()[0] is not None",
+            "a[f()] is not None",
+            "a[(y := 1)] is not None",
+            "(x == 1).real is not None",
+            "isinstance(f(), int)",
+            "isinstance(x := f(), int)",
+            "isinstance()",
+            "isinstance(x, int, y)",
+            "isinstance(obj=x, classinfo=int)",
+            "callable(f())",
+            "callable()",
+            # The types are read too, so no type check runs a call that -O drops.
+            "isinstance(x, *t)",
+            "isinstance(x, f())",
+            "isinstance(x, (y := int))",
+            "isinstance(x, (int, f()))",
+            "isinstance(x, (int, *t))",
+        )
+        for text in narrowing:
+            with self.subTest(text):
+                self.assertTrue(narrows_a_type(ast.parse(text, mode="eval").body))
+        for text in checking:
+            with self.subTest(text):
+                self.assertFalse(narrows_a_type(ast.parse(text, mode="eval").body))
+
+
+def narrows_a_type(test: ast.expr) -> bool:
+    """Whether an assert's test is only `isinstance(place, types)`,
+    `callable(place)`, or `place is not None` for a kept place
+    (`kept_place`) and plain types (`plain_types`), or such tests joined by
+    `and`."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return all(narrows_a_type(value) for value in test.values)
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and not test.keywords:
+        if test.func.id == "isinstance":
+            return len(test.args) == 2 and kept_place(test.args[0]) and plain_types(test.args[1])
+        if test.func.id == "callable":
+            return len(test.args) == 1 and kept_place(test.args[0])
+        return False
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)):
+        return False
+    none = test.comparators[0]
+    return isinstance(none, ast.Constant) and none.value is None and kept_place(test.left)
+
+
+def kept_place(node: ast.expr) -> bool:
+    """Whether `node` names a value that a later line reads again: a name,
+    or an attribute or an item of one, by an index that runs nothing. A
+    call's value, or a value built in the test, is not kept, so no later
+    line fails on it under -O."""
+    if isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.Attribute):
+        return kept_place(node.value)
+    if isinstance(node, ast.Subscript):
+        return kept_place(node.value) and runs_nothing(node.slice)
+    return False
+
+
+def plain_types(node: ast.expr) -> bool:
+    """Whether `node`, isinstance's types, is one value as written: no
+    unpacking, which could make more or fewer arguments, and nothing that
+    runs, which -O would skip."""
+    return runs_nothing(node) and not any(isinstance(inner, ast.Starred) for inner in ast.walk(node))
+
+
+def runs_nothing(node: ast.expr) -> bool:
+    """Whether reading `node` runs no call, `:=`, `await`, or `yield`."""
+    runs = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)
+    return not any(isinstance(inner, runs) for inner in ast.walk(node))
 
 
 if __name__ == "__main__":

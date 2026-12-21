@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
-import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { runTrace } from "./trace-report";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -32,6 +32,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { runGit } from "./fixtures/shared-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -152,8 +153,7 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
-// The <permission_review> instruction of a review request, wherever the
-// provider puts it.
+// The <review_data> text of a review request, wherever the provider puts it.
 function reviewInstruction(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -162,9 +162,9 @@ function reviewInstruction(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>"));
-  expect(instruction).toBeDefined();
-  return instruction!;
+  const data = texts.find((text) => text.includes("<review_data"));
+  expect(data).toBeDefined();
+  return data!;
 }
 
 function installRecorder(root: IsolatedRoot, name: string, marker: string) {
@@ -190,15 +190,6 @@ function startGateway(
   const gateway = startFakeGateway(responses, { ...options, classifierResponses });
   gateways.push(gateway);
   return gateway;
-}
-
-// Runs /trace in a TUI session whose clipboard always fails, so the trace is
-// saved under TMPDIR, and returns that trace.
-async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport> {
-  const before = new Set(traceReportNames(tmp));
-  await session.sendText("/trace");
-  await waitForEither(session, ["Clipboard copy failed", "Trace saved at"], TIMEOUT);
-  return waitForNewTraceReport(tmp, before);
 }
 
 // A failing clipboard for /trace, first on PATH.
@@ -290,15 +281,15 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "FXC-2672: a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
+    "a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
     async () => {
       const root = createIsolatedRoot();
       writeFileSync(
         join(root.workspace, ".fx.json"),
         JSON.stringify({ max_tool_result_bytes: 1024 }),
       );
-      const heldMarker = join(root.workspace, "fxc2672-held-must-not-run");
-      const laterMarker = join(root.workspace, "fxc2672-later-ran");
+      const heldMarker = join(root.workspace, "tst2672-held-must-not-run");
+      const laterMarker = join(root.workspace, "tst2672-later-ran");
       // The reviewer keeps at most 240 bytes of its rationale. Each ESC byte
       // is six characters once the JSON escapes it, so the held result passes
       // 1024 bytes and is stored behind a handle.
@@ -306,27 +297,27 @@ describe("lean auto mode reliability", () => {
       let laterReview = "";
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(heldMarker)}`, "fxc2672_held"),
+          commandCall(`touch ${JSON.stringify(heldMarker)}`, "tst2672_held"),
           (body) => {
             const parts = (JSON.parse(body).prompt ?? []).flatMap(
               (message: { content?: unknown[] }) => message.content ?? [],
             );
             const heldPart = parts.find(
               (part: { type?: string; toolCallId?: string }) =>
-                part.type === "tool-result" && part.toolCallId === "fxc2672_held",
+                part.type === "tool-result" && part.toolCallId === "tst2672_held",
             ) as { output: { value?: string; reason?: string } };
             const heldText = heldPart.output.value ?? heldPart.output.reason ?? "";
             expect(heldText).toContain("<tool_result_preview");
             expect(heldText).not.toContain("\x1b");
-            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "fxc2672_later");
+            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "tst2672_later");
           },
           () => fakeGatewayFinalText("Held result recorded."),
         ],
         [
-          fakeGatewayHeldDecision("fxc2672_hold", rationale),
+          fakeGatewayHeldDecision("tst2672_hold", rationale),
           (body) => {
             laterReview = body;
-            return fakeGatewayPermissionDecision("clear", "fxc2672_later_review");
+            return fakeGatewayPermissionDecision("clear", "tst2672_later_review");
           },
         ],
       );
@@ -347,14 +338,14 @@ describe("lean auto mode reliability", () => {
         (line) =>
           line.kind === "item" &&
           line.type === "tool_result" &&
-          line.data?.call_id === "fxc2672_held",
+          line.data?.call_id === "tst2672_held",
       ).data;
       expect(held).toMatchObject({ completeness: "partial", review_feedback: true });
       const view = await savedSession(root.home, sessionId);
       const heldView = view.history
         .flatMap((turn: any) => turn.execution?.tool_steps ?? [])
         .flatMap((step: any) => step.tool_results ?? [])
-        .find((result: any) => result.tool_call_id === "fxc2672_held");
+        .find((result: any) => result.tool_call_id === "tst2672_held");
       expect(heldView.output).toContain("<tool_result_preview");
       const savedStrings = (value: unknown): string[] =>
         typeof value === "string"
@@ -507,8 +498,8 @@ describe("lean auto mode reliability", () => {
     TIMEOUT * 2,
   );
 
-  // The #4550 deep review: a routine command that reloads the startup files
-  // was checked before its own reload and refused with exit 126 on every try.
+  // A routine command that reloads the startup files is checked after its
+  // own reload, so it is not refused with exit 126 on every try.
   test(
     "a routine command that reloads the startup files runs after one review",
     async () => {
@@ -572,13 +563,13 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(0);
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -646,7 +637,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -787,7 +778,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -923,14 +914,18 @@ describe("lean auto mode reliability", () => {
       const review = reviewerText(gateway.classifierRequests[0]!.body);
       expect(review).toContain("review_context_kind: contextual");
       expect(review).toContain("Inspect the local site only");
-      // No later request shares a review's prefix, so the default GPT-5.6
-      // reviewer is asked to write nothing to its prompt cache.
+      // The default GPT-5.6 reviewer uses explicit cache mode with a
+      // breakpoint on the static policy prefix only.
       expect(
         gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
       ).toBe("openai/gpt-5.6-luna");
-      expect(
-        JSON.parse(gateway.classifierRequests[0]!.body).providerOptions,
-      ).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
+      const parsedReview = JSON.parse(gateway.classifierRequests[0]!.body);
+      expect(parsedReview.providerOptions).toEqual({
+        openai: { promptCacheOptions: { mode: "explicit" } },
+      });
+      expect(parsedReview.prompt[0].providerOptions).toEqual({
+        openai: { promptCacheBreakpoint: { mode: "explicit" } },
+      });
       expect(existsSync(marker)).toBe(true);
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
     },
@@ -1080,7 +1075,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "error" }),
       );
       const trace = readFileSync(tracePath, "utf8");
@@ -1155,7 +1150,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(readFileSync(tracePath, "utf8")).toContain(
@@ -2079,7 +2074,10 @@ describe("lean auto mode reliability", () => {
         .join("");
       const prefix = "review_context_kind: contextual\ntrusted_root_context:\n";
       expect(rootContext.startsWith(prefix)).toBe(true);
-      const trustedRootContext = rootContext.slice(prefix.length);
+      const reviewDataMarker = '\n<review_data encoding="xml-escaped-text">';
+      const reviewDataIndex = rootContext.indexOf(reviewDataMarker);
+      expect(reviewDataIndex).toBeGreaterThan(prefix.length);
+      const trustedRootContext = rootContext.slice(prefix.length, reviewDataIndex);
       expect(Buffer.byteLength(trustedRootContext)).toBeLessThanOrEqual(1024);
       expect(trustedRootContext).toContain("current-required-marker");
       expect(trustedRootContext).toContain("first-required-marker");
@@ -2127,7 +2125,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(existsSync(rejectedMarker)).toBe(false);
       expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2436,7 +2434,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("noninteractive_permission_prompt_unavailable");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2629,7 +2627,7 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toBe("");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("NonInteractivePermissionRequired");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -3272,7 +3270,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(heldMarker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(2);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 2,
         reused: 1,
@@ -3358,7 +3356,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // A 400 is not sent again: the person sees why and decides.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(existsSync(marker)).toBe(false);
@@ -3367,7 +3365,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(1);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 1,
         reused: 0,
@@ -3386,7 +3384,7 @@ describe("lean auto mode reliability", () => {
       });
       // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
-        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400 },
+        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400, gateway_reason: "reviewer refused (HTTP 400)" },
       ]);
       expect(held!.risk).toBeUndefined();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3441,7 +3439,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForText("Apply this change?", TIMEOUT);
       // The file review screen gives the same reason as the command prompt.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(readFileSync(startup, "utf8")).toBe(before);
@@ -3533,11 +3531,11 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
-        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503 },
+        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503, gateway_reason: "reviewer busy (HTTP 503)" },
         { result: "answered", elapsed_ms: expect.any(Number) },
       ]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");

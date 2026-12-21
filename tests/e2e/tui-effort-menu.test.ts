@@ -16,7 +16,10 @@ import { onlySessionId } from "./saved-sessions";
 import {
   composerContains,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   heldFakeGatewayFinalText,
+  isComposerLine,
+  isEmptyComposerLine,
   lastComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
@@ -376,6 +379,46 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
   expect(menuViews(current, "direct")).toEqual([]);
 }, TIMEOUT);
 
+const LOADING_MODELS = /Loading models/;
+const TURN_ROW_WITH_SECONDS = /^[• ] ?Working \([1-9]\d*s\)\s*$/m;
+
+/// Waits until a turn that waits for the catalog has shown its row for a
+/// second. The row is the turn's own Working row, which counts from the
+/// turn's start, and never a row of the catalog's own.
+async function waitForTurnRowWhileCatalogLoads(session: TmuxSession): Promise<void> {
+  const pane = await session.waitForPane((pane) => LOADING_MODELS.test(pane) || TURN_ROW_WITH_SECONDS.test(pane), 10_000);
+  expect(pane).not.toMatch(LOADING_MODELS);
+}
+
+/// Reads every frame of the tape from the send of `prompt` until its
+/// request goes out, which shows its token counts, a notice, or the answer:
+/// none says Loading models, the row above the composer is the turn's
+/// Working row in each, and the composer never moves, so the row neither
+/// empties nor jumps while the turn waits for the catalog.
+function expectOneTurnRowWhileWaiting(current: Shell, prompt: string, label: string): void {
+  const grids = replayGrids(FX_BIN, current.tape, join(current.root, `${label}.frames`));
+  const composerOf = (grid: string[]) => grid.findLastIndex((row) => isComposerLine(row));
+  const sent = (grid: string[]) => {
+    const composer = composerOf(grid);
+    return composer > 1 && isEmptyComposerLine(grid[composer]!) && grid.slice(0, composer).some((row) => row.includes(prompt));
+  };
+  const requestShows = (grid: string[]) =>
+    grid.some((row) => row.includes("↑") || row.includes("ANSWER") || row.includes("is not available for model"));
+  const frames = [...grids.entries()].sort((a, b) => a[0] - b[0]).map(([, grid]) => grid);
+  const first = frames.findIndex(sent);
+  expect(first).toBeGreaterThanOrEqual(0);
+  const end = frames.findIndex((grid, at) => at > first && requestShows(grid));
+  const waiting = frames.slice(first, end < 0 ? frames.length : end);
+  const composerRows = new Set<number>();
+  for (const grid of waiting) {
+    expect(grid.join("\n")).not.toMatch(LOADING_MODELS);
+    const composer = composerOf(grid);
+    composerRows.add(composer);
+    expect(grid[composer - 2]!.trimEnd()).toMatch(/^[• ] ?Working(?: \(\d+s\))?$/);
+  }
+  expect([...composerRows]).toHaveLength(1);
+}
+
 const threeLevels = () => [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
 const unlistedNotice = `Reasoning effort "xhigh" is not available for model "${MODEL}" (available: low, medium, high). fx uses the model's default effort instead.`;
 const requestEffort = (current: Shell, prompt: string) =>
@@ -450,8 +493,8 @@ test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is sti
   // The turn waits for the catalog, so no request has gone out.
   await session.waitForPane(() => existsSync(current.trace) && readFileSync(current.trace, "utf8").includes("launch effort catalog wait begin"), 10_000);
   expect(requestEffort(current, "first question")).toEqual([]);
-  // The turn's row says what it waits for.
-  await session.waitForPane((pane) => /^\s*\u2022? ?Loading models \(\d+s\)/m.test(pane), 10_000);
+  await waitForTurnRowWhileCatalogLoads(session);
+  expect(requestEffort(current, "first question")).toEqual([]);
   release();
   await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
   await session.waitForText(unlistedNotice, 5_000);
@@ -459,6 +502,36 @@ test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is sti
   expect(readFileSync(current.trace, "utf8")).toMatch(/launch effort catalog wait outcome=ready waited_ms=\d+/);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
+  expectOneTurnRowWhileWaiting(current, "first question", "launch-effort-wait");
+}, TIMEOUT);
+
+// The first request waits a moment for a catalog that is still loading
+// (`resolveForRequest` in src/core/app/model_cache_runtime.zig). The turn
+// keeps its Working row through that wait, and the prompt goes out once.
+test.skipIf(!tmuxAvailable())("a first prompt that waits for a catalog still loading keeps the turn's Working row and is sent once", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let asked = false;
+  const current = await launch({
+    width: 120,
+    awaitCatalog: false,
+    traceScopes: "input,gateway,catalog",
+    models: async () => {
+      asked = true;
+      await held;
+      return catalog;
+    },
+  });
+  const { session } = current;
+  await session.waitForPane(() => asked, 10_000);
+  await session.sendText("first question");
+  await waitForTurnRowWhileCatalogLoads(session);
+  release();
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  expect(requestEffort(current, "first question")).toHaveLength(1);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  expectOneTurnRowWhileWaiting(current, "first question", "first-prompt-wait");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("a launch --effort stands when the catalog cannot be read", async () => {
@@ -965,7 +1038,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.sendLiteral("plain");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1, 5_000);
   await session.sendKeys("Enter");
-  await session.waitForText(`* Switched to ${PLAIN_MODEL}`, 5_000);
+  await session.waitForText(`» Switched to ${PLAIN_MODEL}`, 5_000);
   // The effort query is not given back as a draft when the /model menu closes.
   await session.waitForPane((pane) => /^┃ *$/m.test(pane) && catalogMenuItemCount(pane.split("\n"), "models") === null, 5_000);
   expect(savedEffort(current)).toBeUndefined();
@@ -1014,7 +1087,7 @@ test.skipIf(!tmuxAvailable())("Tab over the open /effort menu leaves its query a
   // No frame showed a completion that Tab wrote into the query.
   const rows = [...replayGrids(FX_BIN, current.tape, join(current.root, "tab.frames")).values()]
     .flatMap((grid) => grid.map((row) => row.trimEnd()));
-  expect(rows).not.toContain("┃ /effort high");
+  expect(rows.filter((row) => row.includes("┃ /effort high"))).toEqual([]);
   expect(rows.filter((row) => /^┃ \/model \S/.test(row))).toEqual([]);
 }, TIMEOUT);
 
@@ -1055,7 +1128,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
@@ -1068,7 +1141,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
   await quit(current);
-  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=failed_prompt_restored query_bytes=1");
+  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=prompt_given_back query_bytes=1");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card closes the open /effort menu, and the prompt, not its query, comes back as the draft", async () => {
@@ -1084,7 +1157,7 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
@@ -1103,7 +1176,7 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   await quit(current);
   // The card gives the prompt back before it opens the picker, and that
   // closes the menu first.
-  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=failed_prompt_restored query_bytes=1");
+  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=prompt_given_back query_bytes=1");
 }, TIMEOUT);
 
 const ONE_PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -1259,7 +1332,8 @@ test.skipIf(!tmuxAvailable())("a level the model does not offer, or a malformed 
   const current = await launch();
   const { session } = current;
   await session.sendText("/effort turbo");
-  await session.waitForText("turbo is not available for acme/thinker; levels: default, low, medium,", 5_000);
+  // The status line says it, cut with "…" where an 80-column row ends.
+  await session.waitForText("effort: turbo is not available for acme/thinker; levels: default, low", 5_000);
   await session.sendText("/effort !!");
   await session.waitForText("levels for acme/thinker: default, low, medium, high, xhigh", 5_000);
   expect(savedEffort(current)).toBeUndefined();
@@ -1273,8 +1347,10 @@ test.skipIf(!tmuxAvailable())("a model without levels gets a notice instead of a
   const { session } = current;
   await session.sendText("/effort");
   await session.waitForText("acme/plain has no levels to choose from", 5_000);
+  // The note goes from the status line after a few seconds, then the next command says the same.
+  await session.waitForPane((pane) => !pane.includes("acme/plain has no levels to choose from"), 10_000);
   await session.sendText("/effort high");
-  await session.waitForPane((pane) => count(pane, "acme/plain has no levels to choose from") === 2, 5_000);
+  await session.waitForText("acme/plain has no levels to choose from", 5_000);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -1290,7 +1366,7 @@ test.skipIf(!tmuxAvailable())("a level chosen during a turn applies to the next 
   });
   const { session, gateway } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await press(session, "Up");
@@ -1312,7 +1388,7 @@ test.skipIf(!tmuxAvailable())("a level chosen during a turn applies to the next 
   expect(bodies[second]?.reasoning).toBe("xhigh");
   // The menu opened over the running turn, above its activity row.
   const views = menuViews(current, "turn");
-  expect(views[0]?.grid.some((row) => row.includes("Thinking"))).toBe(true);
+  expect(views[0]?.grid.some((row) => row.includes("Working"))).toBe(true);
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("a short terminal shows one level at a time, ↓ scrolls to the last, and the transcript stays in view", async () => {
@@ -1364,7 +1440,7 @@ test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens 
 
   // A level with no match runs as the command, which names the levels.
   await session.sendText("/effort tur");
-  await session.waitForText("tur is not available for acme/thinker; levels: default, low, medium,", 5_000);
+  await session.waitForText("effort: tur is not available for acme/thinker; levels: default, low", 5_000);
   expect(savedEffort(current)).toBe("xhigh");
 
   // /model keeps its own effort column after the model.
@@ -1863,7 +1939,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendKeys("C-p");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, 5_000);
   await session.sendLiteral("pla");
@@ -1893,7 +1969,7 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendHexBytes(["18"]);
   await session.waitForText("Agents 2", 5_000);
   await session.sendLiteral("pro");
@@ -1922,7 +1998,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/help");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
   release();
@@ -1932,7 +2008,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
   await quit(current);
-  expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=failed_prompt_restored menu=help query_bytes=0");
+  expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=prompt_given_back menu=help query_bytes=0");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switches no model", async () => {
@@ -1993,7 +2069,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/agents");
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   release();
@@ -2016,7 +2092,7 @@ function outOfCredits(): Response {
 /// another model", which lends the composer to the model picker.
 async function openCardModelPicker(session: TmuxSession, prompt: string, draft: string, release: () => void): Promise<void> {
   await session.sendText(prompt);
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendLiteral(draft);
   await session.waitForPane((pane) => pane.includes(`┃ ${draft}`), 5_000);
   release();
@@ -2066,6 +2142,86 @@ test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card'
   await session.waitForPane((pane) => pane.includes(`┃ /model ${MODEL} high`), 5_000);
   await session.sendKeys("Enter");
   await session.waitForPane((pane) => pane.includes(`Switched to ${MODEL}`) && /^┃ KEEP MY DRAFT$/m.test(pane), 10_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+/// The skill whose row the `$s1` list shows. Only a row of the list holds
+/// its name on its own; the composer's dim hint joins it to `run $`.
+const DOLLAR_SKILL = "s1r-skill";
+
+/// Whether `pane` shows the composer holding exactly `run $s1`, with or
+/// without the hint that completes it.
+function holdsDollarDraft(pane: string): boolean {
+  const line = lastComposerLine(pane);
+  return line === "┃ run $s1" || line === `┃ run $${DOLLAR_SKILL}`;
+}
+
+/// Whether `pane` shows the `$` list, the one with a row for `DOLLAR_SKILL`.
+function showsDollarList(pane: string): boolean {
+  return pane.split("\n").some((line) => line.trim() === DOLLAR_SKILL || line.trim().startsWith(`${DOLLAR_SKILL} `));
+}
+
+test.skipIf(!tmuxAvailable())("a card's model picker closed over a $ draft gives the draft back with its $ list, unless Esc hid the list first", async () => {
+  let gate = Promise.resolve();
+  let asked = 0;
+  let reads = 0;
+  const current = await launch({
+    prepare: (workspace) => {
+      const dir = join(workspace, ".agents", "skills", DOLLAR_SKILL);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${DOLLAR_SKILL}\ndescription: A skill for the menu test\n---\n\nbody\n`);
+      writeFileSync(join(workspace, "notes.txt"), "notes\n");
+    },
+    respond: (body) => {
+      if (!body.includes("quota question")) return fakeGatewayFinalText("ANSWER");
+      // Each turn reads a file first, so it did work and keeps its prompt:
+      // only the person's draft comes back from the picker.
+      if (reads === asked) {
+        reads += 1;
+        return fakeGatewayToolCall(`quota_read_${reads}`, "read_file", { path: "notes.txt" });
+      }
+      asked += 1;
+      return gate.then(outOfCredits);
+    },
+  });
+  const { session } = current;
+  const cases = [
+    { close: "Escape", hideFirst: false },
+    { close: "C-c", hideFirst: false },
+    { close: "Escape", hideFirst: true },
+  ];
+  for (const [index, { close, hideFirst }] of cases.entries()) {
+    let release!: () => void;
+    gate = new Promise<void>((resolve) => { release = resolve; });
+    await session.sendText(`quota question ${index}`);
+    await session.waitForPane(() => asked === index + 1, 10_000);
+    await session.sendLiteral("run $s1");
+    await session.waitForPane((pane) => holdsDollarDraft(pane) && showsDollarList(pane), 5_000);
+    if (hideFirst) {
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => holdsDollarDraft(pane) && !showsDollarList(pane), 5_000);
+    }
+    release();
+    const card = await session.waitForPane((pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"), 20_000);
+    const digit = card.split("\n").find((line) => line.includes("Switch to another model"))?.match(/([1-9])/)?.[1];
+    expect(digit).toBeDefined();
+    await session.sendKeys(digit!);
+    await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 10_000);
+    await session.sendKeys(close);
+    const back = await session.waitForPane((pane) => holdsDollarDraft(pane) && !/^┃ \/model/m.test(pane), 5_000);
+    if (hideFirst) {
+      // The list stays hidden until the next edit.
+      expect({ close, hideFirst, listed: showsDollarList(back) }).toEqual({ close, hideFirst, listed: false });
+      await session.sendLiteral("r");
+      await session.waitForPane((pane) => /^┃ run \$s1r/.test(lastComposerLine(pane) ?? "") && showsDollarList(pane), 5_000);
+    } else {
+      const listed = await session.waitForPane((pane) => holdsDollarDraft(pane) && showsDollarList(pane), 5_000).then(() => true, () => false);
+      const composer = lastComposerLine(await session.capturePane());
+      expect({ close, hideFirst, listed, composer }).toEqual({ close, hideFirst, listed: true, composer: "┃ run $s1" });
+    }
+    await session.sendKeys("C-u");
+    await session.waitForComposer(5_000);
+  }
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
 

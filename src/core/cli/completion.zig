@@ -101,7 +101,7 @@ fn addEntry(arena: Allocator, list: *std.ArrayList(Entry), entry: Entry) !void {
 /// A flag's fixed values: its `values` list, or the alternatives written in
 /// its placeholder, such as `today`, `7d`, and `month` in `--period <today|7d|month>`.
 /// The caller owns the result when it isn't `doc.values`.
-pub fn fixedValues(arena: Allocator, doc: OptionDoc) ![]const []const u8 {
+fn fixedValues(arena: Allocator, doc: OptionDoc) ![]const []const u8 {
     if (doc.values.len > 0) return doc.values;
     return placeholderValues(arena, doc.flag);
 }
@@ -496,6 +496,48 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
     try std.testing.expect(contains(model.settable_keys.items, "fast_mode"));
     try std.testing.expect(contains(model.setting_keys.items, "permission_mode"));
     try std.testing.expect(!contains(model.settable_keys.items, "permission_mode"));
+}
+
+test "a registry without child cooperation leaves session current, info, and status out of completion, and keeps the other words" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const specs = [_]command_specs.TopLevelSpec{.{
+        .kind = .session,
+        .token = "session",
+        .usage = "session",
+        .summary = "Inspect saved sessions",
+        .subcommands = &.{
+            .{ .usage = "last", .description = "Inspect the current workspace session" },
+            .{ .usage = "current", .description = "Inspect this command's session" },
+            .{ .usage = "info", .description = "Ask the live session" },
+            .{ .usage = "status TEXT", .description = "Set the command's status line" },
+        },
+    }};
+    const registry = command_specs.TopLevelRegistry.fromSpec(.{
+        .specs = &specs,
+        .description = "",
+        .interactive_hint = "",
+        .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
+    });
+    const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
+    for ([_]bool{ false, true }) |dark| {
+        const model = try buildModel(arena, if (dark) registry.withoutChildCooperation() else registry, launch);
+        var last = false;
+        var current = false;
+        var info = false;
+        var status = false;
+        for (model.nodes.items) |n| {
+            if (std.mem.eql(u8, n.path, "session last")) last = true;
+            if (std.mem.eql(u8, n.path, "session current")) current = true;
+            if (std.mem.eql(u8, n.path, "session info")) info = true;
+            if (std.mem.eql(u8, n.path, "session status")) status = true;
+        }
+        try std.testing.expect(last);
+        try std.testing.expectEqual(!dark, current);
+        try std.testing.expectEqual(!dark, info);
+        try std.testing.expectEqual(!dark, status);
+    }
 }
 
 test "descriptions are quoted for each shell" {

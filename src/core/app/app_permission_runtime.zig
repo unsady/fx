@@ -12,6 +12,7 @@ const render_request = @import("../../ui/render_request.zig");
 const session_commands = @import("../session/session_commands.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 pub const State = struct {
     authority_mutex: std.Io.Mutex = .init,
@@ -26,7 +27,7 @@ pub const yolo_warning_compact_text = "Full access";
 pub const ModeChange = enum { applied, refused, pending };
 
 /// Where a mode change came from. A typed `/permissions` prints its notice when the change applies; Shift+Tab prints none.
-pub const ChangeOrigin = enum { typed, shortcut };
+const ChangeOrigin = enum { typed, shortcut };
 
 const yolo_warning_visible_ms: i64 = 4000;
 
@@ -148,8 +149,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `agent`'s permission mode: an instance's own, or a subagent's as
-        /// its tool calls resolve it: the one chosen on its screen, else
-        /// its profile's, else its parent's current one. A subagent whose
+        /// its tool calls resolve it: the one chosen on its screen, else the
+        /// stricter of its profile's and its parent's current one. A subagent whose
         /// run can't resolve it shows the mode the run was admitted with,
         /// and one with no run its root instance's. Never call it for a
         /// subagent while holding the authority lock, which resolving a
@@ -216,11 +217,7 @@ pub fn Runtime(comptime App: type) type {
             const live = grantsLocked(app, agent);
             const merged = try arena.alloc(types.PermissionGrant, own.len + live.len);
             @memcpy(merged[0..own.len], own);
-            for (live, merged[own.len..]) |grant, *slot| slot.* = .{
-                .tool_name = try arena.dupe(u8, grant.tool_name),
-                .target_path = try arena.dupe(u8, grant.target_path),
-                .shell_epoch = grant.shell_epoch,
-            };
+            for (live, merged[own.len..]) |grant, *slot| slot.* = try types.dupePermissionGrant(arena, grant);
             return merged;
         }
 
@@ -328,6 +325,19 @@ pub fn Runtime(comptime App: type) type {
             syncQueuedPermissionSnapshot(app, agent);
         }
 
+        /// A fork that opens in an instance of its own takes `source`'s mode
+        /// and whether the person chose it, as an in-place fork keeps its
+        /// agent's (`forkAtSelection` in `app_session_runtime.zig`),
+        /// never the launch's. Runs before the fork's worker starts.
+        pub fn carryForkMode(app: *App, source: *AppAgent, fork: *AppAgent) void {
+            if (comptime !per_instance) return;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const owner = permissionOwner(app, source);
+            fork.permission_mode = owner.permission_mode;
+            if (comptime agents.hasAgentField(App, "permission_mode_chosen")) fork.permission_mode_chosen = owner.permission_mode_chosen;
+        }
+
         /// Whether the person chose `agent`'s instance mode in this run
         /// (`setMode`, or the reset), rather than startup or a profile.
         pub fn chosenMode(app: *App, agent: *AppAgent) bool {
@@ -373,6 +383,36 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .mode = instanceMode(app, permissionOwner(app, agent)),
             };
+        }
+
+        /// The mode chosen on subagent `agent`'s own screen, if any. `setMode`
+        /// writes it on the UI thread under the authority lock while the
+        /// subagent's worker reads it, so this read takes the lock too. Never
+        /// call it while holding the lock.
+        pub fn screenModeOf(app: *App, agent: *AppAgent) ?types.PermissionMode {
+            if (comptime !agents.hasAgentField(App, "permission_mode")) return null;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return agent.permission_mode;
+        }
+
+        /// The permission rules, copied under the authority lock: an
+        /// `/allowlist` reload frees the live rules on the UI thread while a
+        /// worker's tool call reads them. The caller owns the copy, in `alloc`.
+        pub fn rulesCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!types.PermissionRuleSet {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return types.dupePermissionRuleSet(alloc, app.permission_engine.rules);
+        }
+
+        /// The rules every MCP path reads for `agent` (`permissions.mcpRules`),
+        /// copied under the authority lock: an `/allowlist` reload frees the
+        /// live rules on the UI thread. The caller owns the copy, in `alloc`.
+        pub fn mcpRulesCopy(app: *App, agent: anytype, alloc: std.mem.Allocator) std.mem.Allocator.Error!types.PermissionRuleSet {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const mode = instanceMode(app, permissionOwner(app, agent));
+            return types.dupePermissionRuleSet(alloc, permissions.mcpRules(mode, app.permission_engine.rules));
         }
 
         pub fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
@@ -492,7 +532,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The notice a typed `/permissions <mode>` prints once the mode is set.
         pub fn writeModeNotice(app: *App, mode: types.PermissionMode) !void {
-            try app.writeDomainNotice(.{
+            try status_note.showNamedOn(app, .{
                 .topic = "permissions",
                 .tone = if (mode == .yolo) .warning else .neutral,
                 .body = switch (mode) {
@@ -500,12 +540,12 @@ pub fn Runtime(comptime App: type) type {
                     .auto => "mode set to auto",
                     .yolo => "mode set to full access",
                 },
-            }, true);
+            });
         }
 
         /// The notice a typed `/permissions reset` prints once the reset is made.
         pub fn writeResetNotice(app: *App) !void {
-            try app.writeDomainNotice(.{ .topic = "permissions", .tone = .neutral, .body = "permissions reset to ask, session grants cleared" }, true);
+            try status_note.showNamedOn(app, .{ .topic = "permissions", .tone = .neutral, .body = "permissions reset to ask, session grants cleared" });
         }
 
         /// A notice about a gated change (a permission mode or a model) that waits, was refused, or was dropped. A notice

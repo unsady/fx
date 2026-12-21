@@ -4,6 +4,8 @@ const browser_callback = @import("browser_callback.zig");
 const io_mod = @import("../shared/io.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
+const jwt_claims = @import("jwt_claims.zig");
+const types = @import("../shared/types.zig");
 const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
@@ -44,12 +46,15 @@ pub const Metadata = struct {
     device_authorization_endpoint: []u8,
     token_endpoint: []u8,
     revocation_endpoint: ?[]u8 = null,
+    /// Where an access token names its account (`accountOfAccessToken`).
+    userinfo_endpoint: ?[]u8 = null,
 
     pub fn deinit(self: *Metadata, alloc: Allocator) void {
         alloc.free(self.issuer);
         alloc.free(self.device_authorization_endpoint);
         alloc.free(self.token_endpoint);
         if (self.revocation_endpoint) |value| alloc.free(value);
+        if (self.userinfo_endpoint) |value| alloc.free(value);
         self.* = undefined;
     }
 };
@@ -77,10 +82,37 @@ pub const TokenSet = struct {
     expires_in: i64,
     scope: []u8,
     token_type: []u8,
+    /// The Vercel account the response's `id_token` names, if any.
+    account_id: ?[]u8 = null,
 
     pub fn deinit(self: *TokenSet, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.access_token);
         if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        if (self.account_id) |value| alloc.free(value);
+        if (self.scope.len > 0) alloc.free(self.scope);
+        if (self.token_type.len > 0) alloc.free(self.token_type);
+        self.* = undefined;
+    }
+};
+
+/// A token endpoint's answer to a refresh. Unlike `TokenSet`, its lifetime is
+/// as the reply gave it, unchecked, or null when the reply gave none that is
+/// an integer. The caller checks it with `expiryTimestampMs` after it holds
+/// the rotated refresh token, so a reply that rotated the token reaches the
+/// caller's plan whatever lifetime it gave (`plan.afterFailedRefresh`).
+const RefreshedTokenSet = struct {
+    access_token: []u8,
+    refresh_token: ?[]u8 = null,
+    expires_in: ?i64,
+    scope: []u8,
+    token_type: []u8,
+    /// The Vercel account the response's `id_token` names, if any.
+    account_id: ?[]u8 = null,
+
+    pub fn deinit(self: *RefreshedTokenSet, alloc: Allocator) void {
+        secret.zeroAndFree(alloc, self.access_token);
+        if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        if (self.account_id) |value| alloc.free(value);
         if (self.scope.len > 0) alloc.free(self.scope);
         if (self.token_type.len > 0) alloc.free(self.token_type);
         self.* = undefined;
@@ -126,7 +158,7 @@ pub fn takeBrowserPollResult(
     } };
 }
 
-pub const TokenTypeHint = enum {
+const TokenTypeHint = enum {
     access_token,
     refresh_token,
 };
@@ -141,9 +173,13 @@ pub fn rejectedLoginRotates(saved_access_token: []const u8, rejected_token: []co
     return saved_expired or std.mem.eql(u8, saved_access_token, rejected_token);
 }
 
-pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: i64) OAuthError!i64 {
-    if (expires_in_seconds <= 0) return OAuthError.InvalidOAuthResponse;
-    const duration_ms = std.math.mul(i64, expires_in_seconds, std.time.ms_per_s) catch
+/// When a token that lives `expires_in_seconds` from `now_ms` expires, or
+/// `InvalidOAuthResponse` for no lifetime, one of zero or less, or one that
+/// overflows an i64 in milliseconds from now.
+pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: ?i64) OAuthError!i64 {
+    const seconds = expires_in_seconds orelse return OAuthError.InvalidOAuthResponse;
+    if (seconds <= 0) return OAuthError.InvalidOAuthResponse;
+    const duration_ms = std.math.mul(i64, seconds, std.time.ms_per_s) catch
         return OAuthError.InvalidOAuthResponse;
     return std.math.add(i64, now_ms, duration_ms) catch OAuthError.InvalidOAuthResponse;
 }
@@ -206,7 +242,7 @@ pub fn discover(
 ) !Metadata {
     const url = try alloc.print("{s}/.well-known/openid-configuration", .{issuer_url});
     defer alloc.free(url);
-    const bytes = try fetchJson(alloc, transport, .get, url, null, .{});
+    const bytes = try fetchMetadata(alloc, transport, url);
     defer alloc.free(bytes);
     var metadata = try parseMetadata(alloc, bytes);
     errdefer metadata.deinit(alloc);
@@ -279,7 +315,7 @@ pub fn refreshToken(
     metadata: Metadata,
     client_id: []const u8,
     refresh_token: []const u8,
-) !TokenSet {
+) !RefreshedTokenSet {
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
@@ -287,16 +323,51 @@ pub fn refreshToken(
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "refresh_token");
     try form.append(&writer.writer, "refresh_token", refresh_token);
-    const bytes = try fetchJson(
-        alloc,
-        transport,
-        .post_form,
-        metadata.token_endpoint,
-        writer.written(),
-        .{ .outlives_cancel = true },
-    );
-    defer secret.zeroAndFree(alloc, bytes);
-    return parseTokenSet(alloc, bytes);
+    var response = try transport.execute(alloc, .{
+        .method = .post_form,
+        .url = metadata.token_endpoint,
+        .payload = writer.written(),
+        .outlives_cancel = true,
+    });
+    defer response.deinit(alloc);
+    if (response.disposition == .accepted) return parseRefreshedTokenSet(alloc, response.body);
+    // The error a refusal names can end the saved login, so it is read only
+    // from the issuer's own refusal, never from a redirect, a 429, or a 5xx.
+    if (response.refusedByIssuer()) try mapOAuthHttpError(alloc, response.body);
+    return OAuthError.OAuthRequestFailed;
+}
+
+/// The Vercel account `access_token` belongs to: the `sub` the issuer's
+/// userinfo endpoint names for it. It spends no refresh token, so another fx
+/// holding the same login is not disturbed. Null when the issuer advertises
+/// no userinfo endpoint or names no account fx can use. The issuer refusing
+/// the token, a 401 or a 403, is `error.OAuthRequestFailed`; any other answer,
+/// such as a 429, a 5xx, or a redirect, is `error.UserInfoUnavailable`, which
+/// says nothing about the token.
+pub fn accountOfAccessToken(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    metadata: Metadata,
+    access_token: []const u8,
+) !?[]u8 {
+    const endpoint = metadata.userinfo_endpoint orelse return null;
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{access_token});
+    defer secret.zeroAndFree(alloc, authorization);
+    var response = try transport.execute(alloc, .{
+        .method = .get,
+        .url = endpoint,
+        .authorization = authorization,
+    });
+    defer response.deinit(alloc);
+    if (!response.redirected() and (response.status == 401 or response.status == 403)) return OAuthError.OAuthRequestFailed;
+    if (response.redirected() or response.disposition != .accepted) return error.UserInfoUnavailable;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const sub = parsed.value.object.get("sub") orelse return null;
+    if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
+    return try alloc.dupe(u8, sub.string);
 }
 
 /// Runs once just before a logout asks the issuer to revoke its login, so the
@@ -355,11 +426,14 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
     errdefer alloc.free(token_endpoint);
     const revocation_endpoint = try dupeOptionalString(alloc, object, "revocation_endpoint");
     errdefer if (revocation_endpoint) |value| alloc.free(value);
+    const userinfo_endpoint = try dupeOptionalString(alloc, object, "userinfo_endpoint");
+    errdefer if (userinfo_endpoint) |value| alloc.free(value);
     return .{
         .issuer = issuer_value,
         .device_authorization_endpoint = device_authorization_endpoint,
         .token_endpoint = token_endpoint,
         .revocation_endpoint = revocation_endpoint,
+        .userinfo_endpoint = userinfo_endpoint,
     };
 }
 
@@ -389,7 +463,23 @@ pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuth
     };
 }
 
-pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
+fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
+    var reply = try parseRefreshedTokenSet(alloc, bytes);
+    const expires_in = reply.expires_in orelse {
+        reply.deinit(alloc);
+        return OAuthError.InvalidOAuthResponse;
+    };
+    return .{
+        .access_token = reply.access_token,
+        .refresh_token = reply.refresh_token,
+        .expires_in = expires_in,
+        .scope = reply.scope,
+        .token_type = reply.token_type,
+        .account_id = reply.account_id,
+    };
+}
+
+fn parseRefreshedTokenSet(alloc: Allocator, bytes: []const u8) !RefreshedTokenSet {
     var wiping: secret.Wiping = .init(alloc);
     var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
@@ -405,14 +495,39 @@ pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = try dupeOptionalString(alloc, object, "refresh_token");
     errdefer if (refresh_token) |value| secret.zeroAndFree(alloc, value);
-    const expires_in = try requiredInteger(object, "expires_in");
+    const expires_in: ?i64 = if (object.get("expires_in")) |value| switch (value) {
+        .integer => |seconds| seconds,
+        else => null,
+    } else null;
+    const account_id = try accountOf(alloc, object);
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
         .expires_in = expires_in,
         .scope = scope,
         .token_type = token_type,
+        .account_id = account_id,
     };
+}
+
+/// The Vercel account a token response names: the `sub` claim of its
+/// `id_token`, or null when it has none that fx can use as a store name. The
+/// response came straight from the token endpoint over TLS, so fx files the
+/// login under it without checking the signature (OpenID Connect Core
+/// 3.1.3.7). It never fails a sign-in: a login with no account is kept by
+/// its team alone.
+fn accountOf(alloc: Allocator, object: std.json.ObjectMap) Allocator.Error!?[]u8 {
+    const value = object.get("id_token") orelse return null;
+    if (value != .string) return null;
+    var wiping: secret.Wiping = .init(alloc);
+    var claims = jwt_claims.parse(&wiping, value.string) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidJwt => return null,
+    };
+    defer claims.deinit();
+    const sub = claims.value.object.get("sub") orelse return null;
+    if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
+    return try alloc.dupe(u8, sub.string);
 }
 
 pub fn parseBrowserTokenSet(
@@ -445,7 +560,6 @@ fn fetchJson(
     bounds: struct {
         cancel_flag: ?*std.atomic.Value(bool) = null,
         deadline: ?std.Io.Clock.Timestamp = null,
-        outlives_cancel: bool = false,
     },
 ) ![]u8 {
     var response = try transport.execute(alloc, .{
@@ -454,7 +568,6 @@ fn fetchJson(
         .url = url,
         .cancel_flag = bounds.cancel_flag,
         .deadline = bounds.deadline,
-        .outlives_cancel = bounds.outlives_cancel,
     });
     defer response.deinit(alloc);
 
@@ -464,6 +577,17 @@ fn fetchJson(
     if (response.disposition == .accepted) return response.takeBody();
     try mapOAuthHttpError(alloc, response.body);
     return OAuthError.OAuthRequestFailed;
+}
+
+/// Fetches the discovery document at `url`; the caller owns the bytes.
+/// Discovery answers only with metadata, never with an OAuth error, so any
+/// answer but a 200 is a failed request whatever its body says. A 429 or a
+/// 5xx proxy page that quotes `invalid_grant` must not refuse a login.
+fn fetchMetadata(alloc: Allocator, transport: oauth_transport.Provider, url: []const u8) ![]u8 {
+    var response = try transport.execute(alloc, .{ .method = .get, .url = url });
+    defer response.deinit(alloc);
+    if (response.redirected() or response.disposition != .accepted) return OAuthError.OAuthRequestFailed;
+    return response.takeBody();
 }
 
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
@@ -497,7 +621,7 @@ pub const FormBody = struct {
     }
 };
 
-pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
+fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
     const hex = "0123456789ABCDEF";
     for (value) |byte| {
         const safe = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.' or byte == '~';
@@ -511,7 +635,7 @@ pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
     }
 }
 
-pub const QueryError = std.mem.Allocator.Error || error{
+const QueryError = std.mem.Allocator.Error || error{
     MissingQueryParameter,
     InvalidPercentEncoding,
     EmptyQueryValue,
@@ -544,7 +668,7 @@ pub fn queryValueNonEmptyAlloc(
     return value;
 }
 
-pub fn percentDecodeAlloc(alloc: Allocator, value: []const u8) QueryError![]u8 {
+fn percentDecodeAlloc(alloc: Allocator, value: []const u8) QueryError![]u8 {
     return percentDecodeAllocDetailed(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidPercentEncoding,
@@ -981,8 +1105,8 @@ test "oauth polling forwards bounds and preserves pending responses" {
     try std.testing.expectEqual(PollResult.pending, result);
 }
 
-/// An issuer that answers every request with a redirect whose body is `body`,
-/// and counts the requests it gets.
+/// An issuer that answers every request with a refusal, such as a redirect,
+/// of status `status` and body `body`, and counts the requests it gets.
 const RedirectingIssuer = struct {
     status: u16,
     body: []const u8,
@@ -1033,6 +1157,26 @@ test "a device code start or a refresh that gets a redirect fails without readin
     var refresh: RedirectingIssuer = .{ .status = 302, .body = "{\"error\":\"invalid_grant\"}" };
     try std.testing.expectError(OAuthError.OAuthRequestFailed, refreshToken(std.testing.allocator, refresh.provider(), redirect_test_metadata, "client", "refresh"));
     try std.testing.expectEqual(@as(usize, 1), refresh.requests);
+}
+
+test "a discovery that is not answered with a 200 is a failed request, whatever its body says" {
+    // A 429 or a 5xx proxy page that quotes invalid_grant used to make an fx
+    // login refresh say the login was refused. Discovery never answers an
+    // OAuth error.
+    const bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":\"invalid_client\"}",
+        "{\"error\":\"access_denied\"}",
+        "{\"error\":\"expired_token\"}",
+        "{\"error\":\"slow_down\"}",
+    };
+    for ([_]u16{ 307, 400, 401, 404, 429, 500, 502, 503 }) |status| {
+        for (bodies) |body| {
+            var issuer: RedirectingIssuer = .{ .status = status, .body = body };
+            try std.testing.expectError(OAuthError.OAuthRequestFailed, discover(std.testing.allocator, issuer.provider(), "https://vercel.test"));
+            try std.testing.expectEqual(@as(usize, 1), issuer.requests);
+        }
+    }
 }
 
 test "a reduced grant names the scope the issuer withheld" {
@@ -1146,6 +1290,40 @@ const ReplyTransport = struct {
         return .{ .disposition = .accepted, .body = try alloc.dupe(u8, self.reply) };
     }
 };
+
+test "a token reply names its Vercel account by the id_token's sub, and a reply fx cannot file by it names none" {
+    const alloc = std.testing.allocator;
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const Case = struct { claims: []const u8, account: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .claims = "{\"iss\":\"https://vercel.com\",\"sub\":\"user_X1\"}", .account = "user_X1" },
+        // A sub that is no store name, such as one with a dot or a path.
+        .{ .claims = "{\"sub\":\"a.b\"}", .account = null },
+        .{ .claims = "{\"sub\":\"../x\"}", .account = null },
+        .{ .claims = "{\"sub\":42}", .account = null },
+        .{ .claims = "{}", .account = null },
+    };
+    for (cases) |case| {
+        var payload: [256]u8 = undefined;
+        const reply = try alloc.print(
+            "{{\"access_token\":\"a\",\"refresh_token\":\"r\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"eyJhbGciOiJSUzI1NiJ9.{s}.c2ln\"}}",
+            .{encoder.encode(&payload, case.claims)},
+        );
+        defer alloc.free(reply);
+        var set = try parseTokenSet(alloc, reply);
+        defer set.deinit(alloc);
+        if (case.account) |account| try std.testing.expectEqualStrings(account, set.account_id.?) else try std.testing.expect(set.account_id == null);
+    }
+    // A reply with no id_token, or one that is no JWT, still signs in.
+    for ([_][]const u8{
+        "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"not-a-jwt\"}",
+    }) |reply| {
+        var set = try parseTokenSet(alloc, reply);
+        defer set.deinit(alloc);
+        try std.testing.expect(set.account_id == null);
+    }
+}
 
 test "parsing an OAuth reply gives back no block that still holds its secrets" {
     {
@@ -1314,7 +1492,7 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     const text = reply.written();
     const bytes = if (recipe.len % 3 == 1) text[0 .. text.len * recipe[recipe.len - 1] / 256] else text;
 
-    inline for (.{ parseTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
+    inline for (.{ parseTokenSet, parseRefreshedTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
         if (parse(alloc, bytes)) |value| {
@@ -1328,4 +1506,57 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     // only the blocks its parse gives back count here, so the error is dropped.
     mapOAuthHttpError(scan.allocator(), bytes) catch {};
     try std.testing.expectEqual(@as(usize, 0), scan.holding);
+}
+
+const UserInfoProbe = struct {
+    status: u16 = 200,
+    body: []const u8,
+    authorization: [64]u8 = undefined,
+    authorization_len: usize = 0,
+
+    fn provider(self: *UserInfoProbe) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *UserInfoProbe = @ptrCast(@alignCast(raw.?));
+        const authorization = request.authorization orelse return error.UnexpectedOAuthRequest;
+        @memcpy(self.authorization[0..authorization.len], authorization);
+        self.authorization_len = authorization.len;
+        return .{ .disposition = if (self.status == 200) .accepted else .rejected, .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+test "an access token's account comes from the issuer's userinfo, without a refresh" {
+    const alloc = std.testing.allocator;
+    var metadata = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"d\",\"token_endpoint\":\"t\",\"userinfo_endpoint\":\"https://vercel.com/userinfo\"}");
+    defer metadata.deinit(alloc);
+    try std.testing.expectEqualStrings("https://vercel.com/userinfo", metadata.userinfo_endpoint.?);
+
+    var probe: UserInfoProbe = .{ .body = "{\"sub\":\"user_x\",\"email\":\"a@example.com\"}" };
+    const account = (try accountOfAccessToken(alloc, probe.provider(), metadata, "access")).?;
+    defer alloc.free(account);
+    try std.testing.expectEqualStrings("user_x", account);
+    try std.testing.expectEqualStrings("Bearer access", probe.authorization[0..probe.authorization_len]);
+
+    // No account fx can name, or none at all, is null; a refusal fails.
+    probe.body = "{\"sub\":\"a.b\"}";
+    try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), metadata, "access")) == null);
+    probe.body = "not json";
+    try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), metadata, "access")) == null);
+    probe.body = "{\"sub\":\"user_x\"}";
+    for ([_]u16{ 401, 403 }) |status| {
+        probe.status = status;
+        try std.testing.expectError(error.OAuthRequestFailed, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
+    }
+    // An answer that is not about the token, such as an outage, refuses
+    // nothing.
+    for ([_]u16{ 429, 500, 503 }) |status| {
+        probe.status = status;
+        try std.testing.expectError(error.UserInfoUnavailable, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
+    }
+
+    var without = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"d\",\"token_endpoint\":\"t\"}");
+    defer without.deinit(alloc);
+    try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), without, "access")) == null);
 }

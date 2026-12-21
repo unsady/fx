@@ -2,6 +2,7 @@ const std = @import("std");
 const toolbox = @import("../../tooling/toolbox.zig");
 const skill_invocation = @import("../../skills/skill_invocation.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
+const tool_image_display = @import("../../images/tool_image_display.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -24,6 +25,10 @@ pub const Config = struct {
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The configured MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},
+    /// Where the menu a conversation makes first reads those servers' tool
+    /// names; a server it names no tools of is listed by name. Null lists
+    /// every server by name.
+    toolbox_mcp_tools: ?toolbox.MenuTools = null,
     /// Built-in tools the toolbox menu lists instead of fx sending them.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     skill_bindings: []const skill_invocation.ExplicitBinding = &.{},
@@ -55,11 +60,28 @@ pub const Config = struct {
     /// waits for one closes without a new login, so the request tries the
     /// saved login once more.
     recovery_sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person switches provider while a
+    /// request waits for their answer, so the request ends instead of
+    /// resending on the old provider.
+    recovery_end_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person picks another model for a
+    /// waiting subagent request, which then goes on with it at once.
+    recovery_model_pick_flag: ?*std.atomic.Value(bool) = null,
     /// Set by a host that restarts between steps, which only the TUI does
     /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
     /// after its first model request (`src/core/quiesce/`).
     yield_flag: ?*const std.atomic.Value(bool) = null,
-    review_enabled: bool = false,
+    /// Set once fx exits. A cancel that this exit makes while the turn's
+    /// request waits to be sent again leaves the turn open, as a closed
+    /// window does, so the next launch goes on with it and nothing the
+    /// person sent is lost (`tests/tla/recovery/Resume.tla` QuitKeepsWait).
+    /// Null where a turn's request cannot wait for the person.
+    exit_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set by the turn while its request waits to be sent again, so the
+    /// exit that `exit_flag` names leaves the turn's workspace captures
+    /// running until it saves its start capture
+    /// (`WorkerRuntime.requestShutdown`). Null where `exit_flag` is.
+    resend_wait_flag: ?*std.atomic.Value(bool) = null,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,
@@ -73,8 +95,14 @@ pub const Config = struct {
     reject_response_language_mismatch: bool = false,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
+    /// Set by a host whose terminal draws images: each tool image is copied
+    /// there for the terminal to read (`ToolResultMemory.tool_image_views`).
+    tool_image_display: ?*tool_image_display.Store = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     subagent_id: u64 = 0,
+    /// The chat this turn's work belongs to (`diagnostics.openChat`), which
+    /// its trace records carry; a subagent's turn takes its instance's.
+    trace_chat: u64 = 0,
     context_limits: context_limits.Values = .{},
 
     /// What a request of this turn sends with `resolved`, the options its model

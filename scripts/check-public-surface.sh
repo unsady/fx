@@ -28,7 +28,11 @@ sys.stderr.buffer.write("\n".join(display(line) for line in text.split("\n")).en
 ' "$script_path"
 }
 
-repo_root="$(git rev-parse --show-toplevel)"
+# git runs on this repository alone, whatever the shell set (clean-git.sh,
+# beside this script).
+# shellcheck source=scripts/clean-git.sh
+source "${script_path%/*}/clean-git.sh"
+repo_root="$(clean_git . rev-parse --show-toplevel)"
 CDPATH='' cd -- "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
@@ -38,7 +42,7 @@ CDPATH='' cd -- "$repo_root"
 # optional because the match before takes it: in /Users/example/Users/alice/
 # the second path is matched as Users/alice/, which no allowed path is.
 personal_paths="$({
-  git grep -a -n -o -E '/?Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
+  clean_git . grep -a -n -o -E '/?Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
 } | grep -a -Ev ':/Users/(example|tester|private|me|<you>)/$' || true)"
 if [[ -n "$personal_paths" ]]; then
   printf 'Tracked personal paths found:\n%s\n' "$personal_paths" | report
@@ -46,22 +50,62 @@ if [[ -n "$personal_paths" ]]; then
 fi
 
 real_team_ids="$({
-  git grep -a -n -o -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
+  clean_git . grep -a -n -o -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
 } | grep -a -Ev ':team_0{24}$' || true)"
 if [[ -n "$real_team_ids" ]]; then
   printf 'Tracked real-looking team identifiers found:\n%s\n' "$real_team_ids" | report
   exit 1
 fi
 
-internal_slugs="$(git grep -n -E 'vercel-internal-[a-z0-9-]+' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
+internal_slugs="$(clean_git . grep -n -E 'vercel-internal-[a-z0-9-]+' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
 if [[ -n "$internal_slugs" ]]; then
   printf 'Tracked internal team slugs found:\n%s\n' "$internal_slugs" | report
   exit 1
 fi
 
-personal_project_slugs="$(git grep -n -E '[a-z]+-[0-9]+s-projects' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
+personal_project_slugs="$(clean_git . grep -n -E '[a-z]+-[0-9]+s-projects' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
 if [[ -n "$personal_project_slugs" ]]; then
   printf 'Tracked personal project slugs found:\n%s\n' "$personal_project_slugs" | report
+  exit 1
+fi
+
+# Which ticket, pull request, or review led to a line is history: it goes in
+# the commit and the pull request, not in code, a comment, or a test name
+# (R4.9, R6.4). The patterns, in any case: a ticket ID with or without its
+# dash; a review stage; a pull request named as the source of a line; a
+# security finding ID; a #number in a comment, which reads as a pull request,
+# so a comment writes "the 100th event", not "event #100"; and a #number in
+# markdown prose. Only the code folders are scanned, because ci/arch-v2/ names
+# its check files by ticket, and binary files are skipped, since they hold no
+# comments. Each slow pattern sits behind a cheap one with --and, which is
+# checked first, and letter classes stand in for the slower -i. A scan exits 1
+# when nothing matches; any other failure stops the check, so a broken scan
+# never passes.
+code_paths=(src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig
+  ':(exclude)scripts/check-public-surface.sh' ':(exclude)sdk/AGENTS.md')
+history_status=0
+history_notes="$(clean_git . grep -n -I -E \
+  \( -e '[Ff][Xx][Cc]' --and -e '(^|[^A-Za-z0-9])[Ff][Xx][Cc][-_]?[0-9]+' \) --or \
+  \( -e '[Rr][Ee][Vv][Ii][Ee][Ww]|[Gg][Aa][Tt][Ee]' --and \
+    \( -e '(^|[^A-Za-z])[Dd][Ee][Ee][Pp][ -][Rr][Ee][Vv][Ii][Ee][Ww]([^A-Za-z]|$)' \
+    -e '(^|[^A-Za-z])[Ss][Hh][Ii][Pp] [Gg][Aa][Tt][Ee]([^A-Za-z]|$)' \
+    -e '([Gg][Aa][Tt][Ee]|[Rr][Ee][Vv][Ii][Ee][Ww]) [Oo][Ff] #[0-9]+' \) \) --or \
+  \( -e '#[0-9]' --and \
+    \( -e "#[0-9]{3,}'s" -e '(^|[^A-Za-z0-9])[Ff][Xx]#[0-9]+' \
+    -e '((^|[^:])//|(^|[[:space:]])(#[[:space:]]|\\\*|\(\*|%%|/\*|\*[[:space:]]|<!--)).*[^A-Za-z0-9_/]#[0-9]{3,5}([^0-9A-Za-z]|$)' \) \) --or \
+  -e 'vercel-labs/fx/[0-9]+' \
+  -- "${code_paths[@]}")" || history_status=$?
+markdown_status=0
+markdown_notes="$(clean_git . grep -n -I -E -e '(^|[[:space:](])#[0-9]{3,5}([^0-9A-Za-z]|$)' \
+  -- ':(glob)src/**/*.md' ':(glob)tests/**/*.md' ':(glob)scripts/**/*.md' ':(glob)benchmarks/**/*.md' \
+  ':(glob)sdk/**/*.md' ':(exclude)sdk/AGENTS.md')" || markdown_status=$?
+if ((history_status > 1 || markdown_status > 1)); then
+  printf 'The scan for ticket IDs and review notes failed (scan exit %s and %s)\n' "$history_status" "$markdown_status" | report
+  exit 2
+fi
+history_notes="$history_notes${history_notes:+${markdown_notes:+$'\n'}}$markdown_notes"
+if [[ -n "$history_notes" ]]; then
+  printf 'Tracked ticket IDs or review notes found; keep that history in the commit and the pull request:\n%s\n' "$history_notes" | report
   exit 1
 fi
 

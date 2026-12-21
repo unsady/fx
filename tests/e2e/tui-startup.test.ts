@@ -20,6 +20,8 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import {
+  expectedBuild,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeShellRun,
@@ -34,7 +36,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { execFxSync } from "./fx-spawn";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
@@ -80,7 +82,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 45", 5_000);
+      const pane = await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -292,8 +294,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
 
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -312,12 +313,12 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         for (const command of ["/clear", "/reset", "/new"]) {
           await session.sendText("/allowlist");
-          await session.waitForText("* allowlist: effective", 5_000);
+          await session.waitForText("» allowlist: effective", 5_000);
           await session.sendText(command);
           const pane = await session.waitForPane(
             (value) =>
               value.includes(banner) &&
-              !value.includes("* allowlist:") &&
+              !value.includes("» allowlist:") &&
               hasEmptyComposer(value),
             5_000,
           );
@@ -352,8 +353,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "session.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -375,20 +375,20 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           await session.waitForComposer(5_000);
         }
         const before = await session.captureFullScrollback();
-        const lastNotice = before.slice(before.lastIndexOf("* allowlist:"));
-        expect(lastNotice).toContain("* allowlist: effective persistent allow rules: (none)");
+        const lastNotice = before.slice(before.lastIndexOf("» allowlist:"));
+        expect(lastNotice).toContain("» allowlist: effective persistent allow rules: (none)");
 
         await session.sendText("/new");
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           5_000,
         );
         const after = await session.captureFullScrollback();
-        const priorNotice = after.slice(after.lastIndexOf("* allowlist:"), after.lastIndexOf(banner)).trimEnd();
+        const priorNotice = after.slice(after.lastIndexOf("» allowlist:"), after.lastIndexOf(banner)).trimEnd();
         expect(priorNotice).toBe(lastNotice.split("\n┃")[0]?.trimEnd());
         expect(priorNotice).not.toContain("Commands 1");
         expect(priorNotice).not.toContain("run /login ·");
-        expect(await session.capturePane()).not.toContain("* allowlist:");
+        expect(await session.capturePane()).not.toContain("» allowlist:");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -412,8 +412,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIXTURE_REPLY_OK"));
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -647,8 +646,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "resize.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -668,27 +666,27 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         // Three local notices, one after another.
         for (const view of ["effective", "workspace", "global"]) {
           await session.sendText(`/allowlist view ${view}`);
-          await session.waitForPane((pane) => pane.includes(`* allowlist: ${view} persistent allow rules`), 5_000);
+          await session.waitForPane((pane) => pane.includes(`» allowlist: ${view} persistent allow rules`), 5_000);
         }
         const before = await session.captureFullScrollback();
-        const expectedNotice = before.slice(before.lastIndexOf("* allowlist: effective")).split("\n┃")[0]?.trimEnd();
-        expect(expectedNotice).toContain("* allowlist: global persistent allow rules: (none)");
+        const expectedNotice = before.slice(before.lastIndexOf("» allowlist: effective")).split("\n┃")[0]?.trimEnd();
+        expect(expectedNotice).toContain("» allowlist: global persistent allow rules: (none)");
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 18, 0);
         await Bun.sleep(40);
         session.sendKeysImmediate(["Enter"]);
 
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           10_000,
         );
         const history = await session.captureFullScrollback();
-        const oldNotice = history.slice(history.lastIndexOf("* allowlist: effective"), history.lastIndexOf(banner));
+        const oldNotice = history.slice(history.lastIndexOf("» allowlist: effective"), history.lastIndexOf(banner));
         let lastIndex = -1;
         for (const field of [
-          "* allowlist: effective persistent allow rules: (none)",
-          "* allowlist: workspace persistent allow rules: (none)",
-          "* allowlist: global persistent allow rules: (none)",
+          "» allowlist: effective persistent allow rules: (none)",
+          "» allowlist: workspace persistent allow rules: (none)",
+          "» allowlist: global persistent allow rules: (none)",
         ]) {
           const index = oldNotice.indexOf(field);
           expect(index).toBeGreaterThan(lastIndex);
@@ -699,7 +697,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(oldNotice).not.toContain("run /login ·");
         expect(session.isAlive()).toBe(true);
         await session.sendText("/allowlist");
-        await session.waitForPane((pane) => pane.includes("* allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
+        await session.waitForPane((pane) => pane.includes("» allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
@@ -734,7 +732,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("/allowlist");
-        await session.waitForText("* allowlist: effective persistent allow rules", 5_000);
+        await session.waitForText("» allowlist: effective persistent allow rules", 5_000);
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 3, 0);
         session.sendKeysImmediate(["Enter"]);
@@ -765,7 +763,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
   test(
-    "an unresponsive MCP server blocks neither startup nor quitting",
+    "a launch starts no MCP server, and an unresponsive one blocks neither /mcp nor quitting",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-startup-")));
       const home = join(root, "home");
@@ -806,8 +804,10 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         });
         const pane = await session.waitForComposer(5_000);
         expect(hasEmptyComposer(pane)).toBe(true);
-        // After the first frame the shell starts every server in the
-        // background; this one never answers. Quitting waits for no server.
+        // A launch starts no server: nothing reached this one by the time the composer is up. The first `/mcp`
+        // command starts it in the background; it never answers, and quitting waits for no server.
+        expect(requests).toBe(0);
+        await session.sendText("/mcp list");
         const connectDeadline = Date.now() + 5_000;
         while (requests < 1 && Date.now() < connectDeadline) {
           await Bun.sleep(25);
@@ -822,6 +822,59 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         }
         server.stop(true);
         endPending(pending);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "after the first frame the status line names a stdio MCP server whose command is missing, and starts no server",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-missing-")));
+      const home = join(root, "home");
+      const pidPath = join(root, "works-mcp.pid");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            works: {
+              type: "local",
+              command: [process.execPath, MODERN_FIXTURE],
+              enabled: true,
+              environment: { FX_MCP_PID_PATH: pidPath, FX_MCP_MODE: "normal" },
+            },
+            broken: { type: "local", command: ["fx-e2e-no-such-mcp-program"], enabled: true },
+          },
+        }),
+      );
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await TmuxSession.create({
+          cwd: root,
+          env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1" },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+        await session.waitForComposer(5_000);
+        await session.waitForText("broken command not found · /mcp", 5_000);
+        const pane = (await session.capturePaneGrid()).join("\n");
+        expect(pane).not.toContain("works command not found");
+        // The check reads only the file system: neither server started.
+        expect(existsSync(pidPath)).toBe(false);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(5_000)).toBe(true);
+        expect(existsSync(pidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
         rmSync(root, { recursive: true, force: true });
       }
     },
@@ -921,7 +974,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         while (!loaded() && Date.now() < deadline) await Bun.sleep(50);
         expect(loaded()).toBe(true);
         await session.sendKeys("Enter");
-        await session.waitForText("  Remove        /mcp remove remote", 5_000);
+        await session.waitForText("  Remove        /mcp remove --global remote", 5_000);
       } finally {
         holder.kill();
         if (session) {
@@ -1287,7 +1340,10 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
     options: {
       fxTheme?: string;
       settingsTheme?: string;
-      colorFgBg: string;
+      /** Unset leaves the terminal's mode to its replies. */
+      colorFgBg?: string;
+      /** The pane's background, which tmux answers OSC 11 with. */
+      paneBackground?: string;
       tape?: string;
       gateway?: { baseUrl: string; chatUrl: string };
       /** fx outside tmux in Terminal.app, which redraws its history with RIS. */
@@ -1331,6 +1387,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
       stderrPath,
       width: 100,
       height: 30,
+      paneBackground: options.paneBackground,
     });
     const pane = await session.waitForComposer(10_000);
     const escapes = await session.capturePaneEscapes();
@@ -1419,6 +1476,108 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "a /theme switch out of a pinned theme draws the variant for the terminal's mode, as a start in that theme does",
+    async () => {
+      // A launch with the theme pinned never learns the terminal's mode, so
+      // in a light terminal `/theme geist` could draw geist's dark
+      // variant. tmux answers OSC 11 only with a pane background, and
+      // then it sends its color-scheme report too, which fx followed before.
+      let reply = "";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      const roots: string[] = [];
+      // A turn's time and the recording notice's tape path differ by run.
+      const normal = (escapes: string) =>
+        escapes.replace(/\d+(?:\.\d+)?s(?= \()/g, "Ns").replace(/fx-e2e-theme-unpin-\w+/g, "fx-e2e-theme-unpin-X");
+      type Terminal = { colorFgBg?: string; paneBackground?: string };
+      // The pane after a styled reply and `/theme geist`, in an fx that
+      // started in `theme`: once two reads 300 ms apart agree, or, given
+      // `want`, once it matches or 5 s passed, since the terminal's replies
+      // may redraw it.
+      const afterSwitch = async (theme: string, terminal: Terminal, heading: boolean, task: boolean, want?: string) => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-unpin-")));
+        roots.push(root);
+        const tape = join(root, "unpin.fxtape");
+        reply = `${heading ? "## Head one two\n\n" : ""}text \`code a b\` and [link c d](https://example.com/x) words\n\n${task ? "- [x] done item\n\n" : ""}UNPIN_REPLY_DONE\n`;
+        const { stderrPath } = await startThemedSession(root, {}, { settingsTheme: theme, ...terminal, gateway, tape });
+        await session!.sendText("Show the styled reply.");
+        await session!.waitForReplyAndTurnEnd("UNPIN_REPLY_DONE", TIMEOUT);
+        const startup = Buffer.concat((await readWholeStdoutFrames(tape, TIMEOUT)).map((frame) => frame.payload)).toString();
+        await session!.sendText("/theme geist");
+        await session!.waitForText("theme: geist", TIMEOUT);
+        const capture = () => normal(session!.run(["capture-pane", "-t", session!.name, "-e", "-p", "-J"], { stdio: "pipe", encoding: "utf-8" }));
+        let escapes = capture();
+        if (want === undefined) {
+          let previous = "";
+          await waitForCondition(() => {
+            previous = escapes;
+            escapes = capture();
+            return escapes === previous;
+          }, 5_000, 300);
+        } else {
+          await waitForCondition(() => (escapes = capture()) === want, 5_000);
+        }
+        const all = Buffer.concat((await readWholeStdoutFrames(tape, TIMEOUT)).map((frame) => frame.payload)).toString();
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        await session!.kill();
+        session = null;
+        return { escapes, startup, switched: all.slice(startup.length) };
+      };
+      const backgroundQuery = "\x1b]11;?";
+      const expectSameCells = (got: string, want: string, label: string) => {
+        const gotRows = got.split("\n");
+        const wantRows = want.split("\n");
+        const diff = wantRows.flatMap((row, index) =>
+          row === gotRows[index] ? [] : [`row ${index}\n  got  ${JSON.stringify(gotRows[index])}\n  want ${JSON.stringify(row)}`],
+        );
+        if (diff.length > 0) throw new Error(`${label}: the switch draws other cells than a start in geist\n${diff.join("\n")}`);
+        expect(gotRows.length).toBe(wantRows.length);
+      };
+      try {
+        const references = new Map<string, string>();
+        for (const scenario of [
+          // The terminal's mode comes from COLORFGBG.
+          { name: "off, light terminal", start: "off", terminal: { colorFgBg: "0;15" }, heading: true },
+          // fx's own dark theme leaves its headings without a slot of their
+          // own, which no switch can map, so this reply has none.
+          { name: "dark, light terminal", start: "dark", terminal: { colorFgBg: "0;15" }, heading: false },
+          // Unchanged: a dark terminal, and a terminal whose color-scheme
+          // report says light before any OSC 11 reply.
+          { name: "off, dark terminal", start: "off", terminal: { colorFgBg: "15;0" }, heading: true },
+          { name: "off, light pane", start: "off", terminal: { paneBackground: "#ffffff" }, heading: true },
+          // A dark terminal whose COLORFGBG still says
+          // light, as a tmux or ssh session started from a light terminal
+          // keeps it. The terminal's own reply wins.
+          { name: "off, dark pane, light COLORFGBG", start: "off", terminal: { colorFgBg: "0;15", paneBackground: "#000000" }, heading: true },
+          // On a dark 256-color terminal, a switch out of fx's own dark theme
+          // must not draw inline code in the hint color (38;5;254) or the
+          // check mark in the warning color (38;5;214), as it would if those
+          // builtin slots shared one escape.
+          { name: "dark, dark terminal", start: "dark", terminal: { colorFgBg: "15;0" }, heading: false, task: true },
+        ]) {
+          const task = "task" in scenario && scenario.task === true;
+          const key = JSON.stringify([scenario.terminal, scenario.heading, task]);
+          if (!references.has(key)) references.set(key, (await afterSwitch("geist", scenario.terminal, scenario.heading, task)).escapes);
+          const want = references.get(key)!;
+          const got = await afterSwitch(scenario.start, scenario.terminal, scenario.heading, task, want);
+          expectSameCells(got.escapes, want, scenario.name);
+          // A pinned start asks the terminal nothing; the switch reads its
+          // background.
+          expect(got.startup).not.toContain(backgroundQuery);
+          expect(got.switched).toContain(backgroundQuery);
+        }
+      } finally {
+        gateway.stop();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        for (const root of roots) rmSync(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
   );
 
   test(
@@ -2160,6 +2319,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
 
         session = await startTrustSession(repo, home, restartStderrPath);
         await session.waitForComposer(15_000);
+        // The trust is remembered: the next launch starts no server, and `/mcp show` needs it, which starts it.
+        await session.sendText("/mcp show project");
         await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
         const restartGrid = await session.capturePaneGrid();
         expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");

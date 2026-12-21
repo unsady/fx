@@ -8,6 +8,9 @@ const execution_memory = @import("execution_memory.zig");
 const lifecycle_runtime = @import("lifecycle.zig");
 const telemetry = @import("telemetry.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
+const recovery_prompt = @import("../../shared/recovery_prompt.zig");
+const continuation = @import("../../continuation/continuation.zig");
 
 const Allocator = std.mem.Allocator;
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
@@ -42,6 +45,14 @@ pub const TurnFinalizationGuard = struct {
     lifecycle: LifecycleContext,
     state: State = .open,
     outcome: ?types.TurnPresentationOutcome = null,
+    /// The provider's words for the error that ends the turn, kept by
+    /// `noteFailure`, which the turn's end reports when the turn failed.
+    failure: ?types.ModelFailureDiagnostic = null,
+    /// Every message the turn answers is a monitor's event: the prompt that
+    /// opened it (`noteOpeningPrompt`) and each message that joined it
+    /// (`noteJoined`). One message from the person or another agent makes
+    /// the turn theirs, so it ends with its turn-end sound.
+    monitor_events_only: bool = false,
     /// The user stopped the turn with a cancel, not a steering message. Set in `finish`
     /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
     ended_by_user: bool = false,
@@ -60,6 +71,10 @@ pub const TurnFinalizationGuard = struct {
     /// the turn carries them, from the first (D106).
     turn_effort: ?types.ReasoningEffort = null,
     effort_update: ?types.ReasoningEffort = null,
+    /// The rules this turn gathered for the conversation's instructions, if
+    /// it did. Every save of the turn carries them (D93). Borrowed from the
+    /// turn's arena.
+    saved_sent_rules: ?types.SavedSentRules = null,
     lease_allocator: Allocator = std.heap.c_allocator,
     agent_terminal_leases: std.ArrayList([]u8) = .empty,
     /// The turn's settled model calls, in the order they settled, for
@@ -73,10 +88,20 @@ pub const TurnFinalizationGuard = struct {
     /// its end is written, so a failure that ends it must end it there too
     /// (`AgentRuntimeDeps.session_log_turns`).
     turn_saved: bool = false,
+    /// The prompt's write at the turn's start failed, and no write of the
+    /// turn has landed since, so the next send writes it first.
+    prompt_unsaved: bool = false,
     /// The step an error ended had its request closed for a closed window,
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
     request_closed: bool = false,
+    /// The turn's prompt went back to the person's composer, and the host
+    /// left the turn out of the conversation (`give_back_prompt`), so the
+    /// turn ends with nothing saved and no history of it.
+    given_back: bool = false,
+    /// A copy of the turn's prompt went to the composer, and the turn kept
+    /// the prompt (`copy_prompt_back`), so no second copy follows.
+    prompt_copied: bool = false,
     /// Shows the Ctrl+O lines of the running step's calls that still wait,
     /// so every line of the turn comes before its end, where a resume shows
     /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
@@ -93,6 +118,24 @@ pub const TurnFinalizationGuard = struct {
     pub fn showWaitingRows(self: *TurnFinalizationGuard) void {
         const rows = self.waiting_rows orelse return;
         rows.show(rows.ctx);
+    }
+
+    /// Notes whether a monitor's event opened the turn, from the prompt
+    /// that begins it, and, for a resumed turn, whether every message that
+    /// joined it before the stop was a monitor's event too.
+    pub fn noteOpeningPrompt(self: *TurnFinalizationGuard, job: QueuedPrompt) void {
+        self.monitor_events_only = isMonitorEvent(job.author, job.prompt);
+        const checkpoint = job.resumed.checkpoint orelse return;
+        for (checkpoint.execution.steering) |saved| {
+            if (joinedFromSomeoneElse(saved.text)) self.monitor_events_only = false;
+        }
+    }
+
+    /// Notes the messages that joined the turn at a boundary.
+    pub fn noteJoined(self: *TurnFinalizationGuard, guidance: []const worker_runtime.SteeringMessage) void {
+        for (guidance) |message| {
+            if (!isMonitorEvent(message.author, message.text)) self.monitor_events_only = false;
+        }
     }
 
     pub fn init(
@@ -142,17 +185,18 @@ pub const TurnFinalizationGuard = struct {
         with_records.toolbox_noted = self.toolbox_noted;
         with_records.turn_effort = self.turn_effort;
         with_records.effort_update = self.effort_update;
+        with_records.sent_rules = self.saved_sent_rules;
         return with_records;
     }
 
     /// Keeps a settled call's record for every later save of the turn. One
     /// that can't be kept is traced and dropped: it only shows in Ctrl+O. A
     /// record the session would not read back (a model ID it refuses) is one
-    /// of those, so the save never fails on it. A retry cause the session
-    /// would refuse is left out instead, as a read leaves it out, so the
-    /// record and its tries are saved (`types.withShowableRetryCauses`).
+    /// of those, so the save never fails on it. Failure words the session
+    /// would refuse are left out instead, as a read leaves them out, so the
+    /// record and its tries are saved (`types.withShowableFailureWords`).
     pub fn recordModelCall(self: *TurnFinalizationGuard, settled: types.ModelCallRecord) void {
-        const record = types.withShowableRetryCauses(settled);
+        const record = types.withShowableFailureWords(settled);
         if (!session_event.modelCallRecordReadable(record)) {
             debug_trace.logf("agent", "model call record dropped turn={d} model_len={d} dropped=saved_call_record reason=session_would_not_read", .{ self.turn_id, record.model.len });
             return;
@@ -244,6 +288,13 @@ pub const TurnFinalizationGuard = struct {
         };
     }
 
+    /// Keeps the provider's words for the error that ends this turn, so its
+    /// end tells a subagent's parent why it failed. The first error stays:
+    /// later ones follow from it.
+    pub fn noteFailure(self: *TurnFinalizationGuard, diagnostic: types.ModelFailureDiagnostic) void {
+        if (self.failure == null) self.failure = diagnostic;
+    }
+
     /// Leaves a turn that yielded open: its host resumes the same turn, and
     /// that run reports how it ends (`tests/tla/recovery/Resume.tla`
     /// Relaunch). The terminal leases this run took are still released.
@@ -270,9 +321,23 @@ pub const TurnFinalizationGuard = struct {
             );
             return;
         }
+        // The prompt is the person's again, so no save of the turn may bring
+        // it back into the conversation.
+        if (self.given_back) if (finished_prompt) |finished| {
+            debug_trace.logf("agent", "given-back turn's save dropped turn_id={d} dropped=finished_prompt reason=prompt_given_back", .{self.turn_id});
+            types.freeFinishedPrompt(std.heap.c_allocator, finished);
+            return self.finish(outcome, disposition, null);
+        };
 
         self.showWaitingRows();
         self.cleanup_agent_terminal_leases();
+        // The turn's last reply ends here, failed or not, so the answer of a
+        // turn after it, such as one for a subagent's report, starts a new
+        // answer. Only a host's display reads it, so a failed send ends no
+        // turn.
+        self.deps.push_text(self.deps.ctx, .answer_break) catch |err| {
+            debug_trace.logf("agent", "dropped the answer break at the end of turn_id={d}: {s}", .{ self.turn_id, @errorName(err) });
+        };
         // Decided before the report, since a prompt typed once the turn is
         // reported can join its ending as steering. The stops start after
         // it and run in the background: a command that ignores SIGTERM takes
@@ -283,7 +348,12 @@ pub const TurnFinalizationGuard = struct {
         const stop_detached = self.stops_steering_detached_commands(ended_by_user);
 
         const settled = settledDisposition(outcome, disposition, finished_prompt != null);
-        self.deps.finalize_turn(self.deps.ctx, self.turn_id, outcome, settled) catch |err| {
+        self.deps.finalize_turn(self.deps.ctx, .{
+            .turn_id = self.turn_id,
+            .outcome = outcome,
+            .disposition = settled,
+            .failure = if (outcome == .failed) self.failure else null,
+        }) catch |err| {
             self.state = .fatal;
             if (stop_detached) self.stop_steering_detached_commands();
             if (finished_prompt) |finished| {
@@ -300,16 +370,48 @@ pub const TurnFinalizationGuard = struct {
             .turn_id = self.turn_id,
             .outcome = outcome,
             .provider_disposition = settled,
+            .monitor_events_only = self.monitor_events_only,
         });
 
         if (finished_prompt) |finished| {
             var qualified_finished = finished;
             qualified_finished.terminal_outcome = outcome;
             qualified_finished.turn_id = self.turn_id;
-            try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = qualified_finished });
+            const boxed = worker_runtime.box(std.heap.c_allocator, qualified_finished) catch |err| {
+                types.freeFinishedPrompt(std.heap.c_allocator, qualified_finished);
+                return err;
+            };
+            try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = boxed });
         }
     }
 };
+
+/// A monitor's event reaches the agent as another agent's message in a
+/// monitor's frame, which fx writes itself.
+fn isMonitorEvent(author: types.MessageAuthor, prompt: []const u8) bool {
+    return author == .child and agent_frame.monitorHeaderLen(prompt) != null;
+}
+
+/// Whether saved steering `text` is a message from the person or another
+/// agent. A saved turn keeps no author, so a monitor's event is known by its
+/// frame alone, as the restored turn shows it to the model. An empty boundary
+/// mark, fx's prompt to a stalled turn, and its resume notice are fx's own.
+fn joinedFromSomeoneElse(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (recovery_prompt.fromSaved(text) != null) return false;
+    if (std.mem.eql(u8, text, continuation.resume_notice)) return false;
+    return agent_frame.monitorHeaderLen(text) == null;
+}
+
+test "only a message in a monitor's frame from fx counts as a monitor's event" {
+    const event = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n";
+    try std.testing.expect(isMonitorEvent(.child, event));
+    try std.testing.expect(isMonitorEvent(.child, agent_frame.legacy_monitor_header ++ "{}\n"));
+    // The person typing the frame's words is still the person.
+    try std.testing.expect(!isMonitorEvent(.user, event));
+    try std.testing.expect(!isMonitorEvent(.child, agent_frame.message_header ++ "{}\n"));
+    try std.testing.expect(!isMonitorEvent(.parent, event));
+}
 
 /// What a finish tells its host about the turn's place in the history. A
 /// disposition the caller passed stays. A failed finish that carries a

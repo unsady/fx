@@ -28,7 +28,7 @@ const isLoopbackHttpUrl = oauth.isLoopbackHttpUrl;
 const pkceChallengeAlloc = oauth.pkceChallengeAlloc;
 const randomUrlSafeSecret = oauth.randomUrlSafeSecret;
 
-pub const authorize_url = "https://accounts.google.com/o/oauth2/v2/auth";
+const authorize_url = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const token_url = "https://oauth2.googleapis.com/token";
 pub const revoke_url = "https://oauth2.googleapis.com/revoke";
 pub const connections_url = "https://myaccount.google.com/connections";
@@ -37,16 +37,16 @@ pub const plan_help_url = "https://ai.dev/connect";
 
 pub const required_scope = "https://www.googleapis.com/auth/generative-language.peruserquota";
 pub const browser_scope = "openid email profile " ++ required_scope;
-pub const redirect_path = "/oauth2callback";
+const redirect_path = "/oauth2callback";
 pub const browser_login_timeout_seconds: i64 = 10 * 60;
-pub const accepted_issuer_https = "https://accounts.google.com";
-pub const accepted_issuer_host = "accounts.google.com";
-pub const id_token_clock_skew_s: i64 = 60;
+const accepted_issuer_https = "https://accounts.google.com";
+const accepted_issuer_host = "accounts.google.com";
+const id_token_clock_skew_s: i64 = 60;
 
 const default_access_token_ttl_s: i64 = 3599;
 const default_refresh_token_ttl_s: i64 = 7 * std.time.s_per_day;
 const max_granted_scopes: usize = 32;
-pub const http_date_len: usize = 29;
+const http_date_len: usize = 29;
 
 const placeholder_client_id = "GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER";
 const placeholder_client_secret = "GOOGLE_DESKTOP_CLIENT_SECRET_PLACEHOLDER";
@@ -65,7 +65,7 @@ const e2e_revoke_url_env = "FX_TEST_GOOGLE_REVOKE_URL";
 const e2e_client_id_env = "FX_TEST_GOOGLE_CLIENT_ID";
 const e2e_client_secret_env = "FX_TEST_GOOGLE_CLIENT_SECRET";
 
-pub const SignInOptions = struct {
+const SignInOptions = struct {
     force_consent: bool = false,
     login_hint: ?[]const u8 = null,
 };
@@ -89,14 +89,14 @@ pub const Access = struct {
     }
 };
 
-pub const DisconnectResult = struct {
+const DisconnectResult = struct {
     local_deleted: bool,
     remote_revoked: bool,
     refresh_token_found: bool,
     retry_kept: bool = false,
 };
 
-pub const LocalDisconnect = struct {
+const LocalDisconnect = struct {
     local_deleted: bool,
     /// Owned by caller; release with `secret.zeroAndFree`.
     refresh_token: ?[]u8 = null,
@@ -224,7 +224,7 @@ pub fn startSignIn(
     return startSignInWithOptions(runtime, alloc, transport, .{});
 }
 
-pub fn startSignInWithOptions(
+fn startSignInWithOptions(
     runtime: *login_flow.SignInRuntime,
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -497,12 +497,12 @@ fn completeSignIn(
     return completion;
 }
 
-fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion) !void {
+fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion, gate: login_flow.SaveGate) !void {
     const account = switch (completion) {
         .google => |account| account,
         .vercel, .chatgpt, .grok => return error.InvalidSignInCompletion,
     };
-    var mutation = try google_session.beginMutation(alloc);
+    var mutation = try google_session.beginCancellableMutation(alloc, gate.cancel_flag);
     defer mutation.deinit(alloc);
 
     var record = if (mutation.record) |*existing|
@@ -523,6 +523,7 @@ fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCom
         .dpop_nonce = account.dpop_nonce,
         .granted_scopes = account.granted_scopes,
     }, true);
+    if (!gate.enter()) return error.Cancelled;
     try mutation.save(alloc, record);
 }
 
@@ -530,57 +531,6 @@ fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
     const context: *BrowserLoginContext = @ptrCast(@alignCast(raw.?));
     context.finishCallback(alloc, saved);
 }
-
-const supports_cli_interrupt = !builtin.is_test and switch (builtin.target.os.tag) {
-    .windows, .wasi, .freestanding => false,
-    else => true,
-};
-
-const LoginInterrupt = if (supports_cli_interrupt) struct {
-    var interrupted = std.atomic.Value(bool).init(false);
-
-    fn handle(_: std.posix.SIG) callconv(.c) void {
-        interrupted.store(true, .seq_cst);
-    }
-
-    const Scope = struct {
-        old_sigint: std.posix.Sigaction = undefined,
-        installed: bool = false,
-
-        fn install() Scope {
-            interrupted.store(false, .seq_cst);
-            const action: std.posix.Sigaction = .{
-                .handler = .{ .handler = handle },
-                .mask = std.posix.sigemptyset(),
-                .flags = 0,
-            };
-            var scope = Scope{};
-            std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint);
-            scope.installed = true;
-            return scope;
-        }
-
-        fn deinit(self: *Scope) void {
-            if (!self.installed) return;
-            std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint, null);
-            self.installed = false;
-        }
-
-        fn requested(self: *const Scope) bool {
-            return self.installed and interrupted.load(.seq_cst);
-        }
-    };
-} else struct {
-    const Scope = struct {
-        fn install() Scope {
-            return .{};
-        }
-        fn deinit(_: *Scope) void {}
-        fn requested(_: *const Scope) bool {
-            return false;
-        }
-    };
-};
 
 /// Runs the CLI plan sign-in with `options` and returns the connected email (owned by caller).
 pub fn runLoginWithOptions(
@@ -613,15 +563,12 @@ pub fn runLoginWithOptions(
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
 
-    var sigint = LoginInterrupt.Scope.install();
+    var sigint = login_flow.CliInterrupt.Scope.install(.{});
     defer sigint.deinit();
     var stdin_url: StdinManualUrlReader = .{};
     defer stdin_url.deinit();
     while (true) {
-        if (sigint.requested()) {
-            _ = runtime.cancel(alloc);
-            return error.Interrupted;
-        }
+        if (sigint.caught() != .none) return endOnInterrupt(&runtime, alloc);
         if (try stdin_url.poll()) |pasted| {
             defer stdin_url.clear();
             _ = runtime.submitManualCode(alloc, pasted) catch |err| switch (err) {
@@ -643,18 +590,37 @@ pub fn runLoginWithOptions(
                 try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
-            .succeeded => |completion| {
-                var owned = completion;
-                defer owned.deinit(alloc);
-                return switch (owned) {
-                    .google => |account| try alloc.dupe(u8, account.email),
-                    else => return error.InvalidGoogleOAuthResponse,
-                };
-            },
+            .succeeded => |completion| return connectedEmail(alloc, completion),
             .failed => |err| return err,
-            .cancelled => return if (sigint.requested()) error.Interrupted else error.GoogleAccessDenied,
+            .cancelled => return if (sigint.caught() != .none) error.Interrupted else error.GoogleAccessDenied,
         }
     }
+}
+
+/// Ends a CLI sign-in on Ctrl+C. A cancel that comes after the login was
+/// saved is too late, so the sign-in's own end stands, and an interrupted
+/// sign-in never leaves a saved login (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// ToldMatchesSaved). Returns the connected email, owned by the caller.
+fn endOnInterrupt(runtime: *login_flow.SignInRuntime, alloc: Allocator) ![]u8 {
+    if (runtime.cancel(alloc)) return error.Interrupted;
+    // The cancel did not wait: a save that passed its gate still ends on its
+    // own, and its end is what fx reports.
+    runtime.awaitSave(null);
+    return switch (runtime.pollTransition(alloc)) {
+        .succeeded => |completion| connectedEmail(alloc, completion),
+        .failed => |err| err,
+        .none, .cancelled => error.Interrupted,
+    };
+}
+
+/// The email of a sign-in's completion, owned by the caller. Frees `completion`.
+fn connectedEmail(alloc: Allocator, completion: login_flow.SignInCompletion) ![]u8 {
+    var owned = completion;
+    defer owned.deinit(alloc);
+    return switch (owned) {
+        .google => |account| try alloc.dupe(u8, account.email),
+        else => error.InvalidGoogleOAuthResponse,
+    };
 }
 
 const StdinManualUrlReader = struct {
@@ -689,6 +655,9 @@ const StdinManualUrlReader = struct {
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
+        // The command's paste tracker sees every byte read, also those after
+        // the line's end that this read drops.
+        login_flow.noteStdinBytes(chunk[0..read_len]);
         const line_end = std.mem.findScalar(u8, chunk[0..read_len], '\n') orelse read_len;
         if (line_end > self.buffer.len - self.len) return error.GoogleCallbackUrlTooLong;
         @memcpy(self.buffer[self.len..][0..line_end], chunk[0..line_end]);
@@ -752,23 +721,29 @@ fn appendFormFields(writer: *std.Io.Writer, fields: []const [2][]const u8) !void
     }
 }
 
+/// A form body that holds the authorization code, the code verifier, the
+/// client secret, or a token. It grows as it is written, so it is written
+/// through `secret.Wiping`: each block the growth gives back is wiped first
+/// (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 const SecretFormBody = struct {
-    body: std.Io.Writer.Allocating,
+    alloc: Allocator,
+    bytes: []u8,
 
     fn init(alloc: Allocator, fields: []const [2][]const u8) !SecretFormBody {
-        var self: SecretFormBody = .{ .body = .init(alloc) };
-        errdefer self.deinit();
-        try appendFormFields(&self.body.writer, fields);
-        return self;
+        var wiping: secret.Wiping = .init(alloc);
+        var body: std.Io.Writer.Allocating = .init(wiping.allocator());
+        errdefer body.deinit();
+        try appendFormFields(&body.writer, fields);
+        // The result comes straight from `alloc`, so `deinit` frees it there.
+        return .{ .alloc = alloc, .bytes = try body.toOwnedSlice() };
     }
 
-    fn written(self: *SecretFormBody) []const u8 {
-        return self.body.written();
+    fn written(self: *const SecretFormBody) []const u8 {
+        return self.bytes;
     }
 
     fn deinit(self: *SecretFormBody) void {
-        std.crypto.secureZero(u8, self.body.writer.buffer);
-        self.body.deinit();
+        secret.zeroAndFree(self.alloc, self.bytes);
     }
 };
 
@@ -978,6 +953,15 @@ fn validateIdTokenClaims(
     };
 }
 
+/// Whether Google accounts are saved on this device while none is active:
+/// the active one signed out and the person has not picked another by
+/// signing in. Errors read as false.
+pub fn savedWithoutActive(alloc: Allocator) bool {
+    var record = (google_session.load(alloc) catch return false) orelse return false;
+    defer record.deinit(alloc);
+    return record.active_account_sub == null and record.accounts.items.len > 0;
+}
+
 pub fn sourceExists(alloc: Allocator) !bool {
     var account = (try google_session.loadActiveAccount(alloc)) orelse return false;
     defer account.deinit(alloc);
@@ -997,10 +981,14 @@ pub fn activeEmailInto(alloc: Allocator, out: []u8) ?[]const u8 {
     return out[0..safe.bytes.len];
 }
 
+/// `expected_subject` is the account the caller holds; a load that would
+/// refresh or adopt another account fails with `error.GoogleAccountChanged`.
+/// Null takes the active account.
 pub fn loadAccess(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     mode: RefreshMode,
+    expected_subject: ?[]const u8,
 ) !?Access {
     if (mode == .stored) {
         var account = (try google_session.loadActiveAccount(alloc)) orelse return null;
@@ -1011,7 +999,15 @@ pub fn loadAccess(
     var mutation = (try google_session.beginExistingMutation(alloc)) orelse return null;
     defer mutation.deinit(alloc);
     const record = &(mutation.record orelse return null);
-    const active = record.activeAccount() orelse return null;
+    const active = record.activeAccount() orelse {
+        // The account the caller holds signed out and no account is active:
+        // it refreshes no other account and says so.
+        if (expected_subject != null) {
+            debug_trace.logf("auth", "Google refresh refused: no Google account is active", .{});
+            return error.GoogleNoActiveAccount;
+        }
+        return null;
+    };
 
     const now_s = nowSeconds();
     const rejected: ?[]const u8 = switch (mode) {
@@ -1020,7 +1016,11 @@ pub fn loadAccess(
         .replace_rejected => |token| token,
     };
 
-    switch (google_refresh.decide(active.asSavedAccess(), rejected, now_s)) {
+    switch (google_refresh.decideForAccount(active.subject, active.asSavedAccess(), expected_subject, rejected, now_s)) {
+        .account_changed => {
+            debug_trace.logf("auth", "Google refresh refused: the active account is not the one this login holds", .{});
+            return error.GoogleAccountChanged;
+        },
         .sign_in_required => return error.GoogleSignInRequired,
         .adopt => return try cloneAccess(alloc, active.*),
         .refresh => {},
@@ -1419,6 +1419,11 @@ fn parseErrorCodeAlloc(alloc: Allocator, body: []const u8) ?[]u8 {
     return alloc.dupe(u8, err_val.string) catch null;
 }
 
+pub fn clientConfigured() bool {
+    _ = configuredClientCredentials() catch return false;
+    return true;
+}
+
 fn configuredClientCredentials() !ClientCredentials {
     const token_override = io_mod.getenv(e2e_token_url_env);
     const has_loopback_token_override = if (token_override) |url| blk: {
@@ -1498,7 +1503,7 @@ fn buildBrowserAuthorizationUrl(
     return out.toOwnedSlice();
 }
 
-pub fn parseManualCallbackTargetAlloc(
+fn parseManualCallbackTargetAlloc(
     alloc: Allocator,
     input: []const u8,
     expected_redirect_uri: []const u8,
@@ -1543,7 +1548,8 @@ pub fn parseManualCallbackTargetAlloc(
     };
     if (raw_query.len == 0) return error.InvalidGoogleCallbackUrl;
 
-    return alloc.print(redirect_path ++ "?{s}", .{raw_query});
+    // The query holds the authorization code.
+    return secret.allocPrint(alloc, redirect_path ++ "?{s}", .{raw_query});
 }
 
 fn parseBrowserCallbackTarget(
@@ -1611,7 +1617,9 @@ fn splitScopesAlloc(alloc: Allocator, granted: []const u8) ![][]u8 {
     var tokens = std.mem.tokenizeScalar(u8, granted, ' ');
     while (tokens.next()) |scope| {
         if (list.items.len >= max_granted_scopes) break;
-        try list.append(alloc, try alloc.dupe(u8, scope));
+        const copy = try alloc.dupe(u8, scope);
+        errdefer alloc.free(copy);
+        try list.append(alloc, copy);
     }
     return list.toOwnedSlice(alloc);
 }
@@ -1635,7 +1643,7 @@ const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Ju
 
 /// Parses an RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
 /// seconds, or null if malformed or before 1970-01-01.
-pub fn parseHttpDate(raw: []const u8) ?i64 {
+fn parseHttpDate(raw: []const u8) ?i64 {
     const s = std.mem.trim(u8, raw, " \t");
     if (s.len != http_date_len) return null;
     if (s[3] != ',' or s[4] != ' ' or s[7] != ' ' or s[11] != ' ' or s[16] != ' ' or
@@ -2070,6 +2078,107 @@ test "Google manual fallback refuses bare code and accepts full callback URL" {
     try testing.expectEqualStrings("4/abc", cb.code);
 }
 
+const SignInTokenTransport = struct {
+    nonce: []const u8 = "",
+
+    fn provider(self: *SignInTokenTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *SignInTokenTransport = @ptrCast(@alignCast(raw.?));
+        const id_token = try buildTestIdToken(a, accepted_issuer_https, "test-client-id", nowSeconds() + 3600, self.nonce, "sub-save-wait", "save-wait@example.com");
+        defer a.free(id_token);
+        const body = try a.print(
+            "{{\"access_token\":\"fxsentinel-l3-access\",\"refresh_token\":\"fxsentinel-l3-refresh\",\"expires_in\":3599,\"token_type\":\"Bearer\",\"scope\":\"openid {s}\",\"id_token\":\"{s}\"}}",
+            .{ required_scope, id_token },
+        );
+        return .{ .disposition = .accepted, .status = 200, .body = body };
+    }
+};
+
+/// Starts a Google sign-in through `transport` and pastes its callback URL,
+/// so the worker exchanges the code and goes on to save. The caller frees the
+/// returned query, which `transport` borrows its nonce from.
+fn startPastedSignIn(runtime: *login_flow.SignInRuntime, alloc: Allocator, transport: *SignInTokenTransport) !AuthQueryParams {
+    try testing.expect(try startSignIn(runtime, alloc, transport.provider()));
+    var params = try AuthQueryParams.fromRuntime(alloc, runtime);
+    errdefer params.deinit(alloc);
+    transport.nonce = params.nonce;
+    const pasted = try alloc.print("{s}?code=4%2Fsave-wait&state={s}", .{ params.redirect_uri, params.state });
+    defer alloc.free(pasted);
+    try testing.expect(try runtime.submitManualCode(alloc, pasted));
+    return params;
+}
+
+/// Far below the 17 s lock wait, and far above its 10 ms tries.
+const cancel_ends_lock_wait_within_ms: i64 = 2_000;
+
+test "cancel while saveSignIn waits on google-auth.lock leaves no saved login" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var transport: SignInTokenTransport = .{};
+    var params: ?AuthQueryParams = null;
+    defer if (params) |*query| query.deinit(alloc);
+    var runtime: login_flow.SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    // Another fx holds google-auth.lock, so the sign-in's save waits for it.
+    // It lets go before `runtime.deinit` awaits the worker on every way out.
+    var other_fx = try google_session.beginMutation(alloc);
+    var other_fx_holds = true;
+    defer if (other_fx_holds) other_fx.deinit(alloc);
+    var save_waits: std.Io.Event = .unset;
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    defer leased_lock.test_busy_event.store(null, .release);
+
+    params = try startPastedSignIn(&runtime, alloc, &transport);
+    try testing.expect(testing_event.setInTime(&save_waits));
+
+    // The person cancels while the other fx still holds the lock: `cancel`
+    // retires the attempt at once, and the save's lock wait ends at the
+    // attempt's cancel, so the retired attempt ends while the hold lasts.
+    try testing.expect(runtime.cancel(alloc));
+    try testing.expectEqual(std.meta.Tag(login_flow.SignInTransition).cancelled, std.meta.activeTag(runtime.pollTransition(alloc)));
+    runtime.awaitRetired(io_mod.awakeMilliTimestamp() + cancel_ends_lock_wait_within_ms);
+    // The issuer granted the tokens, so they are kept for the caller to revoke.
+    var late = runtime.takeLate() orelse return error.TestExpectedLateTokens;
+    defer late.tokens.deinit(alloc);
+    try testing.expectEqualStrings("fxsentinel-l3-refresh", late.tokens.refresh_token.?);
+
+    other_fx.deinit(alloc);
+    other_fx_holds = false;
+    var saved = try google_session.loadActiveAccount(alloc);
+    defer if (saved) |*account| account.deinit(alloc);
+    try testing.expectEqual(@as(?[]const u8, null), if (saved) |account| account.subject else null);
+}
+
+test "a Ctrl+C after the Google login was saved reports the saved login" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var transport: SignInTokenTransport = .{};
+    var params: ?AuthQueryParams = null;
+    defer if (params) |*query| query.deinit(alloc);
+    var runtime: login_flow.SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    params = try startPastedSignIn(&runtime, alloc, &transport);
+    // The save landed and the worker returned before the Ctrl+C.
+    try runtime.awaitEndForTest(5_000);
+
+    const email = try endOnInterrupt(&runtime, alloc);
+    defer alloc.free(email);
+    try testing.expectEqualStrings("save-wait@example.com", email);
+    var saved = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedSavedLogin;
+    defer saved.deinit(alloc);
+    try testing.expectEqualStrings("sub-save-wait", saved.subject);
+}
+
 test "Google sign-in runtime saves account through pasted callback URL and refuses bare code" {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
@@ -2235,6 +2344,20 @@ test "Google token response checks required scope and id_token claims" {
     try testing.expectError(error.GoogleIdTokenInvalidNonce, validateIdTokenClaims(alloc, bad_nonce, "cid", "n1", now_s));
 }
 
+fn splitThreeScopes(alloc: Allocator, granted: []const u8) !void {
+    const scopes = try splitScopesAlloc(alloc, granted);
+    defer {
+        for (scopes) |scope| alloc.free(scope);
+        alloc.free(scopes);
+    }
+    try testing.expectEqual(@as(usize, 3), scopes.len);
+}
+
+test "a granted scope copied before its list could grow is freed when the growth runs out of memory" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, splitThreeScopes, .{"openid email https://www.googleapis.com/auth/cloud-platform"});
+}
+
 test "checking a Google ID token gives back no block that still holds its claims" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
     const now_s: i64 = 1_700_000_000;
@@ -2369,6 +2492,51 @@ test "a Google error reply that fails its parse after a token gives back no bloc
     try scan.expectWiped();
 }
 
+test "a Google code exchange, refresh, or revoke form body gives back no block that still holds its secrets" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // Long enough that the body grows again after it holds the secret.
+    const long = "SECRET_MARK" ++ @as([4096]u8, @splat('x'));
+    const bodies = [_][]const [2][]const u8{
+        &.{
+            .{ "grant_type", "authorization_code" },
+            .{ "code", long },
+            .{ "code_verifier", long },
+            .{ "redirect_uri", "http://127.0.0.1:53682/oauth2callback" },
+            .{ "client_id", "cid" },
+            .{ "client_secret", long },
+        },
+        &.{
+            .{ "grant_type", "refresh_token" },
+            .{ "refresh_token", long },
+            .{ "client_id", "cid" },
+            .{ "client_secret", long },
+        },
+        &.{.{ "token", long }},
+    };
+    for (bodies) |fields| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        {
+            var body = try SecretFormBody.init(scan.allocator(), fields);
+            defer body.deinit();
+            try testing.expect(std.mem.find(u8, body.written(), "SECRET_MARK") != null);
+        }
+        try scan.expectWiped();
+    }
+}
+
+test "a pasted Google callback URL with a long code gives back no block that still holds the code" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // Long enough that the copy grows after it holds the code.
+    const code = "SECRET_MARK" ++ @as([3900]u8, @splat('c'));
+    const query = "code=" ++ code ++ "&state=st";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    const target = try parseManualCallbackTargetAlloc(alloc, "http://127.0.0.1:53682/oauth2callback?" ++ query, "http://127.0.0.1:53682/oauth2callback");
+    try testing.expectEqualStrings(redirect_path ++ "?" ++ query, target);
+    secret.zeroAndFree(alloc, target);
+    try scan.expectWiped();
+}
+
 test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears on invalid_grant, and keeps on 503" {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
@@ -2403,7 +2571,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         }
     };
     var nonce_probe = NonceProbe{};
-    var access = (try loadAccess(alloc, .{ .context = &nonce_probe, .execute_fn = NonceProbe.execute }, .if_needed)).?;
+    var access = (try loadAccess(alloc, .{ .context = &nonce_probe, .execute_fn = NonceProbe.execute }, .if_needed, null)).?;
     defer access.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), nonce_probe.calls);
     try testing.expect(nonce_probe.saw_nonce_on_second);
@@ -2415,7 +2583,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     // 2. 503 keeps the saved account.
     try testing.expectError(
         error.GoogleOAuthRequestFailed,
-        loadAccess(alloc, FixedResponseTransport(503, "{}").provider(), .force),
+        loadAccess(alloc, FixedResponseTransport(503, "{}").provider(), .force, null),
     );
     var kept = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedKeptGoogleAccount;
     kept.deinit(alloc);
@@ -2423,7 +2591,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     // 3. invalid_grant removes the account and returns GoogleSignInRequired.
     try testing.expectError(
         error.GoogleSignInRequired,
-        loadAccess(alloc, FixedResponseTransport(400, "{\"error\":\"invalid_grant\"}").provider(), .force),
+        loadAccess(alloc, FixedResponseTransport(400, "{\"error\":\"invalid_grant\"}").provider(), .force, null),
     );
     try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
 
@@ -2438,7 +2606,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         });
         try testing.expectError(
             error.InvalidGoogleSession,
-            loadAccess(alloc, oauth_transport.unavailable_provider, .if_needed),
+            loadAccess(alloc, oauth_transport.unavailable_provider, .if_needed, null),
         );
         try tmp_fx.deleteFile(testing.io, google_session.auth_file_name);
     }
@@ -2471,7 +2639,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         }
     };
     var clock_probe = ClockProbe{};
-    var clock_access = (try loadAccess(alloc, .{ .context = &clock_probe, .execute_fn = ClockProbe.execute }, .if_needed)).?;
+    var clock_access = (try loadAccess(alloc, .{ .context = &clock_probe, .execute_fn = ClockProbe.execute }, .if_needed, null)).?;
     defer clock_access.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), clock_probe.calls);
     try testing.expect(clock_probe.saw_server_iat);
@@ -2525,7 +2693,7 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            if (loadAccess(std.testing.allocator, self.transport, .if_needed)) |maybe_access| {
+            if (loadAccess(std.testing.allocator, self.transport, .if_needed, null)) |maybe_access| {
                 if (maybe_access) |access_val| {
                     var owned = access_val;
                     self.token = std.testing.allocator.dupe(u8, owned.access_token) catch null;
@@ -2574,6 +2742,120 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
     try testing.expectEqual(@as(usize, 1), probe.calls.load(.seq_cst));
     try testing.expectEqualStrings("ya29.shared-new", w1.token.?);
     try testing.expectEqualStrings("ya29.shared-new", w2.token.?);
+}
+
+test "a load that holds no account yet uses, and refreshes when due, only the account active under google-auth.lock" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    const seed: [dpop.seed_bytes]u8 = @splat(0x43);
+    const encoded_key = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(seed));
+    defer secret.zeroAndFree(alloc, encoded_key);
+    const Input = struct {
+        fn of(sub: []const u8, refresh_token: []const u8, access_token: []const u8, access_exp_s: i64, key: []const u8) google_session.AccountInput {
+            return .{
+                .subject = sub,
+                .email = "user@example.com",
+                .client_id = "test-client-id",
+                .refresh_token = refresh_token,
+                .refresh_token_expires_at_s = nowSeconds() + 86400,
+                .access_token = access_token,
+                .access_token_expires_at_s = access_exp_s,
+                .dpop_private_key = key,
+                .granted_scopes = &.{ "openid", required_scope },
+            };
+        }
+    };
+    const Probe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        sent_b: std.atomic.Value(bool) = .init(false),
+        sent_other: std.atomic.Value(bool) = .init(false),
+        fn execute(raw: ?*anyopaque, a: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            if (std.mem.find(u8, request.payload orelse "", "fxsentinel-load-refresh-B") != null) {
+                self.sent_b.store(true, .seq_cst);
+            } else {
+                self.sent_other.store(true, .seq_cst);
+            }
+            return .{
+                .disposition = .accepted,
+                .status = 200,
+                .body = try a.dupe(u8, "{\"access_token\":\"ya29.load-B-new\",\"expires_in\":3599}"),
+            };
+        }
+    };
+    const Worker = struct {
+        transport: oauth_transport.Provider,
+        access: ?Access = null,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.access = loadAccess(std.testing.allocator, self.transport, .if_needed, null) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    const Case = struct { b_access_exp_s: i64, b_access: []const u8, sends: usize };
+    // B's token due, so the load refreshes B; and B's token live, so it adopts it.
+    const cases = [_]Case{
+        .{ .b_access_exp_s = nowSeconds() - 10, .b_access = "ya29.load-B-new", .sends = 1 },
+        .{ .b_access_exp_s = nowSeconds() + 3600, .b_access = "ya29.load-B-live", .sends = 0 },
+    };
+    for (cases) |case| {
+        {
+            var mutation = try google_session.beginMutation(alloc);
+            defer mutation.deinit(alloc);
+            var record = google_session.Record{};
+            defer record.deinit(alloc);
+            // A, active and due, so a load that read it would refresh A.
+            try record.upsertAccount(alloc, Input.of("sub-A", "1//fxsentinel-load-refresh-A", "ya29.load-A", nowSeconds() - 10, encoded_key), true);
+            try mutation.save(alloc, record);
+        }
+        var probe: Probe = .{};
+        var worker: Worker = .{ .transport = .{ .context = &probe, .execute_fn = Probe.execute } };
+        defer if (worker.access) |*access| access.deinit(alloc);
+
+        // Another fx holds google-auth.lock while it signs in B and makes it
+        // active; the load waits for the lock and holds no account until it
+        // reads the record inside it.
+        var other_fx = (try google_session.beginExistingMutation(alloc)).?;
+        var other_fx_holds = true;
+        defer if (other_fx_holds) other_fx.deinit(alloc);
+        var load_waits: std.Io.Event = .unset;
+        leased_lock.test_busy_event.store(&load_waits, .release);
+        defer leased_lock.test_busy_event.store(null, .release);
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        {
+            defer thread.join();
+            // Lets the load go on every way out, before the join.
+            defer if (other_fx_holds) {
+                other_fx.deinit(alloc);
+                other_fx_holds = false;
+            };
+            try testing.expect(testing_event.setInTime(&load_waits));
+            const record = &(other_fx.record orelse return error.TestExpectedSavedRecord);
+            const b_access = if (case.sends == 0) case.b_access else "ya29.load-B-due";
+            try record.upsertAccount(alloc, Input.of("sub-B", "1//fxsentinel-load-refresh-B", b_access, case.b_access_exp_s, encoded_key), true);
+            try other_fx.save(alloc, record.*);
+        }
+
+        try testing.expectEqual(@as(?anyerror, null), worker.err);
+        const access = worker.access orelse return error.TestExpectedAccess;
+        try testing.expectEqualStrings("sub-B", access.account_id);
+        try testing.expectEqualStrings(case.b_access, access.access_token);
+        try testing.expectEqual(case.sends, probe.calls.load(.seq_cst));
+        try testing.expectEqual(case.sends == 1, probe.sent_b.load(.seq_cst));
+        try testing.expect(!probe.sent_other.load(.seq_cst));
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try testing.expectEqualStrings("1//fxsentinel-load-refresh-A", saved.findAccount("sub-A").?.refresh_token);
+        try testing.expectEqualStrings("ya29.load-A", saved.findAccount("sub-A").?.access_token);
+        try testing.expectEqualStrings(case.b_access, saved.findAccount("sub-B").?.access_token);
+    }
 }
 
 test "Google revoke posts token without DPoP and deletes local tokens even when offline" {
@@ -2791,6 +3073,78 @@ test "Google OAuth callback parsers handle fuzzed URLs and targets cleanly" {
 
 test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_oauth_callback, google_oauth_callback_buffer_bytes);
+}
+
+test "a sign-out of the active Google account leaves no account active and keeps the others saved" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
+    defer home.deinit();
+
+    // A, then B, which the newest sign-in makes active.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of A, which is not active, keeps B active.
+    try testing.expect(try signOutOnDevice(alloc, "sub-A"));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try testing.expect(saved.findAccount("sub-A") == null);
+    }
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of the active B on this device leaves no account active,
+    // and A stays saved.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+    try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    // With no account active there is nothing to sign out of by default.
+    try testing.expect(!try signOutOnDevice(alloc, null));
+
+    // The same for a disconnect of the active account.
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const local = try disconnectLocally(alloc, null);
+    defer if (local.refresh_token) |rt| secret.zeroAndFree(alloc, rt);
+    defer if (local.kept != null) pending_revocation.forget(alloc, .google, local.refresh_token.?);
+    try testing.expect(local.local_deleted);
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+}
+
+test "with no Google account active a load refreshes no account: a held account refuses, a startup load finds none" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    // A and B are saved, both due; B was active and signed out.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() - 10, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() - 10, nowSeconds() + 86400, null);
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expect(try signOutOnDevice(alloc, null));
+    try testing.expect(savedWithoutActive(alloc));
+
+    var transport = ErrorTransport(error.ConnectionRefused){};
+    // An fx that held B, or A, refuses and refreshes neither.
+    try testing.expectError(error.GoogleNoActiveAccount, loadAccess(alloc, transport.provider(), .force, "sub-B"));
+    try testing.expectError(error.GoogleNoActiveAccount, loadAccess(alloc, transport.provider(), .if_needed, "sub-A"));
+    // A startup load holds no account yet and finds none to use.
+    try testing.expect((try loadAccess(alloc, transport.provider(), .if_needed, null)) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
+    try testing.expectEqual(@as(usize, 0), transport.calls);
+    try testing.expect(!(try sourceExists(alloc)));
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
@@ -3111,7 +3465,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{});
 }
 
-test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
+test "StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
@@ -3132,7 +3486,7 @@ test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a clos
     try testing.expectError(error.TerminalHungUp, pty_reader.pollFromFd(pty.slave));
 }
 
-test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
+test "StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3143,7 +3497,7 @@ test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a clos
     try testing.expectError(error.TerminalHungUp, reader.pollFromFd(pipe[0]));
 }
 
-test "FXC-2465: StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
+test "StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const null_fd = try std.posix.openatZ(std.posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -3185,7 +3539,7 @@ const StdoutAt = struct {
     }
 };
 
-test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
+test "writeStdout maps a broken stdout pipe to OutputReaderGone" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3193,10 +3547,10 @@ test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
     defer _ = std.c.close(pipe[1]);
     const stdout_at = try StdoutAt.point(pipe[1]);
     defer stdout_at.restore();
-    try testing.expectError(error.OutputReaderGone, writeStdout("FXC-2465 hello\n"));
+    try testing.expectError(error.OutputReaderGone, writeStdout("hello\n"));
 }
 
-test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
+test "writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
@@ -3206,5 +3560,5 @@ test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHu
     _ = std.c.close(pty.master);
     const stdout_at = try StdoutAt.point(pty.slave);
     defer stdout_at.restore();
-    try testing.expectError(error.TerminalHungUp, writeStdout("FXC-2465 hello\n"));
+    try testing.expectError(error.TerminalHungUp, writeStdout("hello\n"));
 }

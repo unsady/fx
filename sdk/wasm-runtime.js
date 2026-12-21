@@ -35,6 +35,13 @@ function validWorkspacePath(path) {
   return path.slice(1).split("/").every((part) => part && part !== "." && part !== "..");
 }
 
+// A custom reader may lack a cancel.
+async function cancelReader(reader) {
+  try {
+    await reader?.cancel();
+  } catch {}
+}
+
 function workspacePathInside(root, path) {
   return root === "/" ? path.startsWith("/") : path === root || path.startsWith(`${root}/`);
 }
@@ -157,6 +164,8 @@ function createRuntime(options) {
   const streams = new Map();
   const httpRequests = new Set();
   const steering = [];
+  // A journal takes an input id once per turn (journal.zig input_accepted).
+  const steeringIds = new Set();
   let steeringBytes = 0;
   let steeringOpen = false;
   // A steer that cannot join the running turn waits to run next.
@@ -175,6 +184,11 @@ function createRuntime(options) {
   let nextHandle = 1;
   let exitedResolve;
   let exitCode = null;
+  // Once `abort()` settled `exited`, the host may start another fx on the same
+  // stores while this module still runs, so no new request, workspace call,
+  // session, sign-in, configuration, or prompt history write, host tool call,
+  // journal flush, URL open, or clipboard copy starts; each gets the status of
+  // a refusal (`sdk/tests/test-wasm-abort-effects.mjs`).
   let aborted = false;
   let coreOutput;
   let outputError;
@@ -185,6 +199,7 @@ function createRuntime(options) {
   const markExited = (code) => {
     if (exitCode !== null) return;
     exitCode = code;
+    closeSteering();
     // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
     try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
@@ -324,6 +339,12 @@ function createRuntime(options) {
   function streamOpen(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen) {
     const controller = new AbortController();
     const handle = nextHandle++;
+    if (aborted) {
+      // Never sent: its status reads as the cancel an abort gives a stream.
+      controller.abort(abortReason);
+      streams.set(handle, { controller, responseError: abortReason, responseSettled: Promise.resolve(), leftover: new Uint8Array() });
+      return handle;
+    }
     const state = {
       controller,
       reader: null,
@@ -345,6 +366,7 @@ function createRuntime(options) {
       redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
+      if (controller.signal.aborted) return void cancelResponseBody(response);
       const hidden = redirectStatus(response) === 0;
       state.response = response;
       state.status = hidden ? 0 : response.status;
@@ -360,6 +382,7 @@ function createRuntime(options) {
     const state = streams.get(handle);
     if (!state) return -1;
     const settled = () => {
+      if (state.controller.signal.aborted) return -2;
       if (state.responseError) return state.responseError?.name === "AbortError" ? -2 : -1;
       if (!state.response) return 0;
       new DataView(memory().buffer).setUint16(statusOut, state.status, true);
@@ -392,7 +415,15 @@ function createRuntime(options) {
       state.leftover = chunk.subarray(written.length);
       return written.length;
     };
+    // A cancel drops what the core did not read and any failure the host
+    // recorded, as the native host does (`src/napi_fetch_state.zig` `decide`),
+    // so the turn ends cancelled (`sdk/tests/test-wasm-stream-cancel.mjs`).
     const consume = () => {
+      if (state.controller.signal.aborted) {
+        state.leftover = new Uint8Array();
+        state.readResult = null;
+        return -2;
+      }
       if (state.leftover.length) return copy(state.leftover);
       if (state.readError) return state.readError?.name === "AbortError" ? -2 : -1;
       if (!state.readResult) return null;
@@ -422,7 +453,16 @@ function createRuntime(options) {
     });
   }
 
+  // A fetch that ignores the abort keeps its body open.
+  function streamClose(handle) {
+    const state = streams.get(handle);
+    streams.delete(handle);
+    state?.controller.abort(abortReason);
+    void cancelReader(state?.reader);
+  }
+
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
+    if (aborted) return -1;
     const controller = new AbortController();
     httpRequests.add(controller);
     let onAbort;
@@ -462,10 +502,19 @@ function createRuntime(options) {
 
   function clearSteering() {
     steering.length = 0;
+    steeringIds.clear();
     steeringBytes = 0;
     steeringHandoff = false;
-    if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened or closed");
+    if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened");
     yieldRequested = false;
+  }
+
+  // The running turn takes no more steering: a later steer is refused, a queued
+  // one waits for the engine to hand it back, and the core's next pulse reads
+  // steering as closed and cancels the turn
+  // (`sdk/tests/test-wasm-abort-effects.mjs`, `sdk/tests/test-core-steering-close.mjs`).
+  function closeSteering() {
+    steeringOpen = false;
   }
 
   function queueSteering(text, id = "") {
@@ -477,6 +526,10 @@ function createRuntime(options) {
     }
     if (steering.length >= maxSteeringMessages || value.length > maxSteeringQueueBytes - steeringBytes) {
       throw new Error("steering queue is full");
+    }
+    if (id) {
+      if (steeringIds.has(id)) throw new Error("Invalid or repeated input id");
+      steeringIds.add(id);
     }
     steering.push({ id, value });
     steeringBytes += value.length;
@@ -493,6 +546,7 @@ function createRuntime(options) {
 
   // Each message is its input id, a newline, then the text.
   function steeringTake(outputPtr, outputCap) {
+    if (!steeringOpen) return 0;
     const entry = steering[0];
     if (!entry) return 0;
     const output = checkedBytes(outputPtr, outputCap);
@@ -541,13 +595,14 @@ function createRuntime(options) {
 
   // Resolves once the agent's journal holds every event the core sent.
   function journalFlush() {
-    if (typeof options.journalFlush !== "function") return -1;
+    if (aborted || typeof options.journalFlush !== "function") return -1;
     return Promise.resolve().then(() => options.journalFlush()).then(() => 0, () => -1);
   }
 
   let pendingHostToolResult = null;
   function hostToolCall(namePtr, nameLen, argumentsPtr, argumentsLen, outputPtr, outputCap, statusPtr, callIdPtr, callIdLen) {
     pendingHostToolResult = null;
+    if (aborted) return -2;
     if (typeof options.hostToolExecutor !== "function") return -1;
     if (options.traceWasi) console.error("fx host tool call start");
     let input;
@@ -568,12 +623,13 @@ function createRuntime(options) {
   }
 
   function openUrl(urlPtr, urlLen) {
-    if (typeof options.openUrl !== "function") return 0;
+    if (aborted || typeof options.openUrl !== "function") return 0;
     return Promise.resolve().then(() => options.openUrl(text(urlPtr, urlLen))).then((accepted) =>
       accepted === false ? 0 : 1).catch(() => 0);
   }
 
   function clipboardCopy(valuePtr, valueLen) {
+    if (aborted) return Promise.resolve(0);
     let clipboard = options.clipboard;
     if (clipboard === undefined) {
       try { clipboard = globalThis.navigator?.clipboard; } catch { clipboard = null; }
@@ -606,7 +662,7 @@ function createRuntime(options) {
   }
 
   function oauthSessionCommit(valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
-    if (!options.oauthSessionStore?.commit) return -1;
+    if (aborted || !options.oauthSessionStore?.commit) return -1;
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     const value = bytes(valuePtr, valueLen).slice();
     return Promise.resolve().then(() => options.oauthSessionStore.commit(value, expectedRevision)).then((result) => {
@@ -620,7 +676,7 @@ function createRuntime(options) {
   }
 
   function oauthSessionRemove(expectedPtr, expectedLen) {
-    if (!options.oauthSessionStore?.remove) return -1;
+    if (aborted || !options.oauthSessionStore?.remove) return -1;
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     return Promise.resolve().then(() => options.oauthSessionStore.remove(expectedRevision)).then((result) =>
       result === false || result === "missing" ? 1 : 0
@@ -645,6 +701,9 @@ function createRuntime(options) {
   }
 
   function configSet(idPtr, idLen, valuePtr, valueLen) {
+    // A host without a store keeps nothing, which is no failure; a write
+    // after `abort()` is refused as a failed one.
+    if (aborted) return -1;
     if (!options.configStore?.set) return 0;
     const configId = text(idPtr, idLen);
     const value = text(valuePtr, valueLen);
@@ -676,7 +735,7 @@ function createRuntime(options) {
   }
 
   function promptHistoryAppend(timestampMs, workspacePtr, workspaceLen, valuePtr, valueLen) {
-    if (!options.promptHistoryStore?.append) return -1;
+    if (aborted || !options.promptHistoryStore?.append) return -1;
     const workspaceRoot = text(workspacePtr, workspaceLen);
     const value = text(valuePtr, valueLen);
     return Promise.resolve().then(() => options.promptHistoryStore.append(workspaceRoot, value, Number(timestampMs))).then((result) => {
@@ -691,7 +750,7 @@ function createRuntime(options) {
   }
 
   function promptHistoryClear(workspacePtr, workspaceLen) {
-    if (!options.promptHistoryStore?.clear) return -1;
+    if (aborted || !options.promptHistoryStore?.clear) return -1;
     const workspaceRoot = text(workspacePtr, workspaceLen);
     return Promise.resolve().then(() => options.promptHistoryStore.clear(workspaceRoot)).then(() => {
       options.emit?.("history.clear", { workspaceRoot });
@@ -717,7 +776,7 @@ function createRuntime(options) {
   }
 
   function sessionCommit(idPtr, idLen, valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
-    if (!options.sessionStore) return -1;
+    if (aborted || !options.sessionStore) return -1;
     const id = text(idPtr, idLen);
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     return Promise.resolve().then(() => options.sessionStore.commit(id, bytes(valuePtr, valueLen).slice(), expectedRevision)).then((result) => {
@@ -740,7 +799,7 @@ function createRuntime(options) {
   }
 
   function sessionRemove(idPtr, idLen) {
-    if (!options.sessionStore) return -1;
+    if (aborted || !options.sessionStore) return -1;
     return Promise.resolve().then(() => options.sessionStore.remove(text(idPtr, idLen))).then(() => 0).catch(() => -1);
   }
 
@@ -755,6 +814,7 @@ function createRuntime(options) {
   }
 
   function workspaceExec(commandPtr, commandLen, timeoutMs, outputPtr, outputCap, resultPtr) {
+    if (aborted) return Promise.resolve(-3);
     if (!workspace.present) return Promise.resolve(-2);
     if (!workspace.valid) return Promise.resolve(-4);
     const commandBytes = checkedBytes(commandPtr, commandLen);
@@ -815,6 +875,7 @@ function createRuntime(options) {
   }
 
   function workspaceReadFile(pathPtr, pathLen, outPtr, outCap, resultPtr) {
+    if (aborted) return Promise.resolve(-3);
     if (!workspace.present || (workspace.valid && typeof workspace.adapter.readFile !== "function")) {
       return Promise.resolve(-2);
     }
@@ -961,7 +1022,7 @@ function createRuntime(options) {
     fx_http_stream_open: streamOpen,
     fx_http_stream_status: new WebAssembly.Suspending(streamStatus),
     fx_http_stream_next: new WebAssembly.Suspending(streamNext),
-    fx_http_stream_close(handle) { const state = streams.get(handle); state?.controller.abort(abortReason); streams.delete(handle); },
+    fx_http_stream_close: streamClose,
     fx_http_stream_retry_after: streamRetryAfter,
     fx_http_request: new WebAssembly.Suspending(httpRequest),
     fx_host_tool_call: new WebAssembly.Suspending(hostToolCall),
@@ -974,7 +1035,7 @@ function createRuntime(options) {
     },
     fx_host_tool_result_release() { pendingHostToolResult = null; },
     fx_steering_take: steeringTake,
-    fx_steering_close() { steeringOpen = false; clearSteering(); },
+    fx_steering_close: closeSteering,
     // -1 once the turn takes no more steering, else twice how many steers
     // wait, plus one when a handoff does.
     fx_steering_state() { return steeringOpen ? steering.length * 2 + (steeringHandoff ? 1 : 0) : -1; },
@@ -1017,8 +1078,12 @@ function createRuntime(options) {
     },
     discardAttachments() { inboundAttachments.clear(); },
     wake() { stdin.wake(); },
-    closeStdin() { steeringOpen = false; clearSteering(); stdin.close(); },
-    openSteering() { clearSteering(); steeringOpen = true; },
+    closeStdin() { closeSteering(); stdin.close(); },
+    openSteering() {
+      if (aborted || stdin.closed || exitCode !== null) return;
+      clearSteering();
+      steeringOpen = true;
+    },
     steer: queueSteering,
     withdrawSteering,
     // Ends the running turn at its next safe point; false when none runs.
@@ -1033,14 +1098,17 @@ function createRuntime(options) {
       yieldRequested = true;
       return true;
     },
-    closeSteering() { steeringOpen = false; clearSteering(); },
+    closeSteering,
     abortHostEffects,
     abort(error) {
       aborted = true;
-      outputError = error;
+      if (outputError === undefined) outputError = error;
       coreOutput?.close();
-      abortHostEffects();
+      // An abort listener in a host effect then finds no turn to steer, hand
+      // off, or yield (`sdk/tests/test-wasm-abort-effects.mjs`).
+      closeSteering();
       stdin.close();
+      abortHostEffects();
       markExited(130);
     },
     markExited,

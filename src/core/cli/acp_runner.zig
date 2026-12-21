@@ -60,6 +60,8 @@ pub const Config = struct {
     /// Grok and a configured provider) without a credential; the host adds one
     /// at its fetch edge. Gateway keeps `auth_mode`.
     provider_auth_mode: credentials.AuthMode = .local,
+    /// Returns an owned report for the session's Google account. Native fx only.
+    google_usage: ?*const fn (Allocator, []const u8, *const std.atomic.Value(bool)) anyerror![]u8 = null,
     /// For `minimal_kernel` runs: a settings-style providers object whose
     /// providers the run may use. Borrowed for the server's lifetime.
     configured_providers_json: ?[]const u8 = null,
@@ -90,6 +92,13 @@ pub const Config = struct {
     /// every other host, whose journal waits on a `libfx/journal_flush`
     /// request.
     journal_flush: ?*const fn () error{JournalFlushFailed}!void = null,
+    /// Aborts the model request a libfx host has open for fx: the Node
+    /// addon's fetch bridge. fx calls it when it takes the host's cancel,
+    /// after it marks the turn cancelling and sets the cancel flags, so the
+    /// request's end can only end the turn as cancelled
+    /// (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`). Null for
+    /// every other host.
+    host_fetch_abort: ?HostFetchAbort = null,
 
     /// libfx's kernel: fx-core.wasm and the Node addon. `fx acp` runs the full one.
     pub inline fn minimalKernel(self: *const Config) bool {
@@ -108,6 +117,16 @@ pub const Config = struct {
     }
 };
 
+/// A host's door to abort its open model request (`Config.host_fetch_abort`).
+const HostFetchAbort = struct {
+    context: *anyopaque,
+    abort_fn: *const fn (context: *anyopaque) void,
+
+    pub fn abort(self: HostFetchAbort) void {
+        self.abort_fn(self.context);
+    }
+};
+
 /// A kernel switch holds a value only in unit tests, so no other build can
 /// set one that disagrees with `build_options.libfx_kernel`.
 const KernelSwitch = if (builtin.is_test) bool else void;
@@ -116,7 +135,7 @@ fn kernelSwitch(comptime value: bool) KernelSwitch {
     return if (builtin.is_test) value else {};
 }
 
-pub const RunFn = *const fn (?*anyopaque, Allocator, Config) anyerror!void;
+const RunFn = *const fn (?*anyopaque, Allocator, Config) anyerror!void;
 
 pub const Runner = struct {
     context: ?*anyopaque = null,

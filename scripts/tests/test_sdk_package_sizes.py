@@ -22,17 +22,26 @@ import tempfile
 import unittest
 import zipfile
 
-from scripts.tests.git_env import PlainGitModule
-from scripts.tests.workflow_text import comment_out, has_line, workflow_job, workflow_step
+from scripts.tests.git_env import PlainGitModule, run_git
+from scripts.tests.workflow_text import (
+    comment_out,
+    has_line,
+    permissions_entries,
+    step_or_empty,
+    step_start,
+    workflow_job,
+    workflow_step,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
 BASE_SCRIPT = REPO_ROOT / "scripts" / "sdk-package-size-base.sh"
 DIFF_BASE_SCRIPT = REPO_ROOT / "scripts" / "ci-diff-base.sh"
+CLEAN_GIT_SCRIPT = REPO_ROOT / "scripts" / "clean-git.sh"
 
 JOB = "sdk-package-guards"
-PERMISSIONS = ("contents: read", "actions: read", "pull-requests: read")
+PERMISSIONS = {"contents": "read", "actions": "read", "pull-requests": "read"}
 RULES_STEP = "      - name: Test the package size rules\n"
 BASE_STEP = "      - name: Find the base package sizes\n"
 CHECK_STEP = "      - name: Check package sizes\n"
@@ -40,31 +49,28 @@ UPLOAD_STEP = "      - name: Upload the package sizes of this main commit\n"
 SIZES_FILE = "$RUNNER_TEMP/package-sizes.json"
 
 
-def permissions_block(job: str) -> str:
-    """The lines under the job's `permissions:` key, or an empty string."""
-    found = re.search(r"(?m)^    permissions:[ \t]*(?:#.*)?\n((?:      .*\n|[ \t]*#.*\n)*)", job)
-    return "" if found is None else found.group(1)
-
-
-def granted(block: str) -> set[str]:
-    return {line for line in PERMISSIONS + ("contents: write", "actions: write", "pull-requests: write") if has_line(block, line, indent="      ")}
+def job_permissions(job: str) -> dict[str, str]:
+    """The `key: value` entries of the job's `permissions:` block, read with
+    permissions_entries, or an empty dict when the job has none."""
+    return permissions_entries(job, "    ") or {}
 
 
 def problems(ci: str, dev_release: str) -> list[str]:
     found = []
+    wanted = ", ".join(f"{key}: {value}" for key, value in PERMISSIONS.items())
     job = workflow_job(ci, JOB)
-    if granted(permissions_block(job)) != set(PERMISSIONS):
-        found.append(f"{JOB} must have exactly the permissions {', '.join(PERMISSIONS)}")
+    if job_permissions(job) != PERMISSIONS:
+        found.append(f"{JOB} must have exactly the permissions {wanted}")
     if not has_line(job, "fetch-depth: 2"):
         found.append(f"{JOB} must check out 2 commits, so a pull request can diff against its first parent")
-    gate = workflow_job(dev_release, "gate")
-    if not set(PERMISSIONS) <= granted(permissions_block(gate)):
-        found.append(f"dev-release.yml's gate must grant {', '.join(PERMISSIONS)}, or ci.yml cannot start")
+    gate = job_permissions(workflow_job(dev_release, "gate"))
+    if any(gate.get(key) != value for key, value in PERMISSIONS.items()):
+        found.append(f"dev-release.yml's gate must grant {wanted}, or ci.yml cannot start")
 
-    if RULES_STEP not in job or not has_line(workflow_step(job, RULES_STEP), "run: node sdk/tests/test-package-size-rules.mjs"):
+    if not has_line(step_or_empty(job, RULES_STEP), "run: node sdk/tests/test-package-size-rules.mjs"):
         found.append("a step must run sdk/tests/test-package-size-rules.mjs")
 
-    base = workflow_step(job, BASE_STEP) if BASE_STEP in job else ""
+    base = step_or_empty(job, BASE_STEP)
     if not has_line(base, "if: github.event_name == 'pull_request' || github.event_name == 'merge_group'"):
         found.append("the base sizes must be looked up only on pull_request and merge_group")
     if not has_line(base, "GH_TOKEN: ${{ github.token }}"):
@@ -72,7 +78,7 @@ def problems(ci: str, dev_release: str) -> list[str]:
     if not has_line(base, 'run: scripts/sdk-package-size-base.sh "$RUNNER_TEMP/package-size-base.json"'):
         found.append("the base lookup must run scripts/sdk-package-size-base.sh")
 
-    check = workflow_step(job, CHECK_STEP) if CHECK_STEP in job else ""
+    check = step_or_empty(job, CHECK_STEP)
     if not has_line(check, "GH_TOKEN: ${{ github.token }}"):
         found.append("the size check needs GH_TOKEN to read the labels")
     if not has_line(check, "PR_NUMBER: ${{ github.event.pull_request.number }}"):
@@ -84,7 +90,7 @@ def problems(ci: str, dev_release: str) -> list[str]:
     if 'test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" "${args[@]}"' not in check:
         found.append("the size check must pass its arguments to test-package-size.mjs")
 
-    upload = workflow_step(job, UPLOAD_STEP) if UPLOAD_STEP in job else ""
+    upload = step_or_empty(job, UPLOAD_STEP)
     if not has_line(upload, "if: ${{ !cancelled() && github.event_name == 'push' }}"):
         found.append("the sizes must be uploaded only on push")
     if not has_line(upload, "uses: actions/upload-artifact@v4"):
@@ -95,7 +101,8 @@ def problems(ci: str, dev_release: str) -> list[str]:
         found.append("the artifact must hold the sizes the check wrote")
     if not has_line(upload, "retention-days: 30"):
         found.append("the artifact must be kept 30 days")
-    if UPLOAD_STEP in job and CHECK_STEP in job and job.index(UPLOAD_STEP) < job.index(CHECK_STEP):
+    upload_start, check_start = step_start(job, UPLOAD_STEP), step_start(job, CHECK_STEP)
+    if upload_start != -1 and check_start != -1 and upload_start < check_start:
         found.append("the sizes must be uploaded after the check writes them")
     return found
 
@@ -126,6 +133,69 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(line):
                 broken = self.ci.replace(job, comment_out(job, line))
                 self.assertNotEqual([], problems(broken, self.dev_release))
+
+    def test_a_permissions_header_with_a_glued_hash_has_no_block(self) -> None:
+        # `permissions:#note` is no permissions key, as YAML reads it, so its
+        # lines are not the job's permissions.
+        job = workflow_job(self.ci, JOB)
+        self.assertIn("    permissions:\n", job)
+        broken = self.ci.replace(job, job.replace("    permissions:\n", "    permissions:#note\n", 1))
+        with self.assertRaisesRegex(AssertionError, "not a whole permissions: header"):
+            problems(broken, self.dev_release)
+        spaced = self.ci.replace(job, job.replace("    permissions:\n", "    permissions: # note\n", 1))
+        self.assertEqual([], problems(spaced, self.dev_release))
+
+    def test_a_permissions_block_yaml_refuses_raises(self) -> None:
+        # The shared reader raises on a key twice, which YAML refuses, instead
+        # of reading both values.
+        job = workflow_job(self.ci, JOB)
+        self.assertIn("      contents: read\n", job)
+        twice = self.ci.replace(job, job.replace("      contents: read\n", "      contents: read\n      contents: write\n", 1))
+        with self.assertRaisesRegex(AssertionError, "appears twice"):
+            problems(twice, self.dev_release)
+        gate = workflow_job(self.dev_release, "gate")
+        self.assertIn("      actions: read\n", gate)
+        twice = self.dev_release.replace(gate, gate.replace("      actions: read\n", "      actions: read\n      actions: none\n", 1))
+        with self.assertRaisesRegex(AssertionError, "appears twice"):
+            problems(self.ci, twice)
+
+    def test_the_job_needs_exactly_its_permissions(self) -> None:
+        # Any other permission, or a wider one, fails the job's check; the
+        # gate may grant more, since ci.yml asks for only these.
+        job = workflow_job(self.ci, JOB)
+        wider = self.ci.replace(job, job.replace("      contents: read\n", "      contents: read\n      issues: write\n", 1))
+        self.assertNotEqual([], problems(wider, self.dev_release))
+        written = self.ci.replace(job, job.replace("      actions: read\n", "      actions: write\n", 1))
+        self.assertNotEqual([], problems(written, self.dev_release))
+        gate = workflow_job(self.dev_release, "gate")
+        wide_gate = self.dev_release.replace(gate, gate.replace("      actions: read\n", "      actions: read\n      issues: write\n", 1))
+        self.assertEqual([], problems(self.ci, wide_gate))
+
+    def test_a_deeper_copy_of_a_step_line_does_not_stand_for_a_renamed_step(self) -> None:
+        # With the real step renamed, a deeper copy of its name line, as in a
+        # block scalar, does not stand in for it: problems() reports the step
+        # instead of raising.
+        job = workflow_job(self.ci, JOB)
+        for step in (RULES_STEP, BASE_STEP, CHECK_STEP, UPLOAD_STEP):
+            with self.subTest(step):
+                renamed = job.replace(step, "  " + step + step.replace("- name: ", "- name: Renamed ", 1), 1)
+                broken = self.ci.replace(job, renamed)
+                self.assertNotEqual(self.ci, broken)
+                self.assertNotEqual([], problems(broken, self.dev_release))
+
+    def test_a_deeper_copy_of_the_upload_line_does_not_move_the_upload(self) -> None:
+        job = workflow_job(self.ci, JOB)
+        early = job.replace(CHECK_STEP, "  " + UPLOAD_STEP + CHECK_STEP, 1)
+        broken = self.ci.replace(job, early)
+        self.assertNotEqual(self.ci, broken)
+        self.assertEqual([], problems(broken, self.dev_release))
+
+    def test_an_upload_before_the_check_is_caught(self) -> None:
+        job = workflow_job(self.ci, JOB)
+        upload = UPLOAD_STEP + workflow_step(job, UPLOAD_STEP)
+        moved = job.replace(upload, "", 1).replace(CHECK_STEP, upload + CHECK_STEP, 1)
+        broken = self.ci.replace(job, moved)
+        self.assertIn("the sizes must be uploaded after the check writes them", problems(broken, self.dev_release))
 
     def test_an_upload_on_every_event_is_caught(self) -> None:
         broken = self.ci.replace("if: ${{ !cancelled() && github.event_name == 'push' }}", "if: ${{ !cancelled() }}")
@@ -174,7 +244,7 @@ sys.stdout.write(result.stdout)
 
 # The tests run git in repositories of their own; a GIT_DIR, GIT_INDEX_FILE or
 # other repository variable from the developer's shell or a git hook would
-# point git elsewhere (the gate of #4576).
+# point git elsewhere.
 _PLAIN_GIT = PlainGitModule()
 
 
@@ -187,7 +257,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    return run_git(cwd, *args).strip()
 
 
 class BaseScriptTests(unittest.TestCase):
@@ -214,7 +284,7 @@ class BaseScriptTests(unittest.TestCase):
         # Like actions/checkout with fetch-depth 2 on a pull request: a merge
         # commit whose first parent is the base.
         self.checkout = root / "checkout"
-        subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{origin}", str(self.checkout)], check=True)
+        run_git(root, "clone", "-q", "--depth=1", f"file://{origin}", str(self.checkout))
         git(self.checkout, "config", "user.email", "ci@example.com")
         git(self.checkout, "config", "user.name", "CI")
         git(self.checkout, "config", "commit.gpgsign", "false")
@@ -225,7 +295,7 @@ class BaseScriptTests(unittest.TestCase):
         self.assertEqual(self.base, git(self.checkout, "rev-parse", "HEAD^1"))
         scripts = self.checkout / "scripts"
         scripts.mkdir()
-        for script in (BASE_SCRIPT, DIFF_BASE_SCRIPT):
+        for script in (BASE_SCRIPT, DIFF_BASE_SCRIPT, CLEAN_GIT_SCRIPT):
             (scripts / script.name).write_bytes(script.read_bytes())
             (scripts / script.name).chmod(0o755)
         self.gh_dir = root / "gh"

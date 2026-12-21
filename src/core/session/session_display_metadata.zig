@@ -8,13 +8,13 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 const sidecar_file = "display.json";
-pub const max_sidecar_bytes: usize = 16 * 1024;
+const max_sidecar_bytes: usize = 16 * 1024;
 const max_title_words: usize = 8;
 pub const max_title_bytes: usize = 240;
 const max_preview_lines: usize = 2;
 const max_preview_bytes: usize = 240;
 pub const fallback_title = "Untitled session";
-pub const image_title = "Image session";
+const image_title = "Image session";
 
 pub const DisplayMetadata = struct {
     present: bool = false,
@@ -30,7 +30,41 @@ pub const DisplayMetadata = struct {
     }
 };
 
-pub fn missingFallback(alloc: Allocator) !DisplayMetadata {
+pub const TitleError = error{
+    EmptyTitle,
+    TitleTooLong,
+    InvalidTitle,
+    MultilineTitle,
+};
+
+/// Checks a title the person typed, in the terminal or an ACP client.
+/// Returns it trimmed, without one pair of quotes wrapped around the whole
+/// title, borrowed from `raw`.
+pub fn validateTitle(raw: []const u8) TitleError![]const u8 {
+    const title = std.mem.trim(u8, withoutWrappingQuotes(std.mem.trim(u8, raw, " \t\r\n")), " \t");
+    if (title.len == 0) return error.EmptyTitle;
+    if (title.len > max_title_bytes) return error.TitleTooLong;
+    if (!std.unicode.utf8ValidateSlice(title)) return error.InvalidTitle;
+    if (std.mem.findAny(u8, title, "\r\n") != null) return error.MultilineTitle;
+    for (title) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return error.InvalidTitle;
+    }
+    return title;
+}
+
+/// `"deploy fix"` names the session `deploy fix`; a quote that only
+/// opens, or one inside the title, stays.
+fn withoutWrappingQuotes(text: []const u8) []const u8 {
+    if (text.len < 2) return text;
+    const quote = text[0];
+    if (quote != '"' and quote != '\'') return text;
+    if (text[text.len - 1] != quote) return text;
+    const inner = text[1 .. text.len - 1];
+    if (std.mem.findScalar(u8, inner, quote) != null) return text;
+    return inner;
+}
+
+fn missingFallback(alloc: Allocator) !DisplayMetadata {
     return .{
         .present = false,
         .title = try alloc.dupe(u8, fallback_title),
@@ -182,7 +216,7 @@ fn validUtf8PrefixLen(text: []const u8, max_bytes: usize) usize {
     return end;
 }
 
-pub fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
+fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
@@ -206,7 +240,7 @@ pub fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
     return try out.toOwnedSlice();
 }
 
-pub fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
+fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     if (bytes.len == 0 or bytes.len > max_sidecar_bytes) return error.InvalidDisplayMetadata;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -236,7 +270,7 @@ pub fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     };
 }
 
-pub fn decodeSidecarOrFallback(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
+fn decodeSidecarOrFallback(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     return decodeSidecar(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -257,7 +291,7 @@ pub fn readSidecarOrFallback(
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_sidecar_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_sidecar_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("session", "event=display_sidecar_unreadable err={s}", .{@errorName(err)});
@@ -428,6 +462,35 @@ test "display metadata sidecar round trips and invalid sidecar falls back" {
     try std.testing.expect(fallback.preview == null);
 }
 
+test "a display sidecar of exactly max_sidecar_bytes, the most fx writes, reads back" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var session_dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
+    const root = try alloc.alloc(u8, max_sidecar_bytes);
+    defer alloc.free(root);
+    @memset(root, 'r');
+    root[0] = '/';
+    var metadata: DisplayMetadata = .{ .present = true, .title = @constCast("Full"), .origin_workspace_root = root[0..1] };
+    const short = try encodeSidecar(alloc, metadata);
+    const root_len = 1 + max_sidecar_bytes - short.len;
+    alloc.free(short);
+    metadata.origin_workspace_root = root[0..root_len];
+    const full = try encodeSidecar(alloc, metadata);
+    defer alloc.free(full);
+    try std.testing.expectEqual(max_sidecar_bytes, full.len);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = sidecar_file, .data = full });
+
+    var read = try readSidecarOrFallback(alloc, &session_dir);
+    defer read.deinit(alloc);
+    try std.testing.expect(read.present);
+    try std.testing.expectEqualStrings("Full", read.title);
+    try std.testing.expectEqual(root_len, read.origin_workspace_root.?.len);
+
+    metadata.origin_workspace_root = root[0 .. root_len + 1];
+    try std.testing.expectError(error.DisplayMetadataTooLarge, encodeSidecar(alloc, metadata));
+}
+
 fn makeAssistantTurn(text: []const u8) session.HistoryTurn {
     return makeAssistantTurnWithImages(text, &.{});
 }
@@ -438,4 +501,72 @@ fn makeAssistantTurnWithImages(text: []const u8, images: []session.ImageAttachme
         .assistant = @constCast("reply"),
         .execution = .{},
     } };
+}
+
+test "validateTitle accepts printable text and rejects malformed input" {
+    const V = validateTitle;
+    try std.testing.expectEqualStrings("hello world", try V("  hello world \n"));
+    try std.testing.expectEqualStrings("héllo ✓", try V("héllo ✓"));
+    try std.testing.expectError(error.EmptyTitle, V("   "));
+    try std.testing.expectError(error.InvalidTitle, V("bad\ttitle"));
+    try std.testing.expectError(error.InvalidTitle, V("bad\x07title"));
+    try std.testing.expectError(error.MultilineTitle, V("line one\nline two"));
+    try std.testing.expectEqualStrings("quoted title", try V("\"quoted title\""));
+    try std.testing.expectEqualStrings("single", try V("'single'"));
+    try std.testing.expectEqualStrings("padded", try V("\" padded \""));
+    try std.testing.expectEqualStrings("\"unbalanced", try V("\"unbalanced"));
+    try std.testing.expectEqualStrings("\"a\" and \"b\"", try V("\"a\" and \"b\""));
+    try std.testing.expectError(error.EmptyTitle, V("\"\""));
+
+    const long = text_utils.repeat("x", max_title_bytes + 1);
+    try std.testing.expectError(error.TitleTooLong, V(long));
+}
+
+test "session titles keep their rules on fuzzed input" {
+    try std.testing.fuzz({}, fuzzSessionTitle, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "  hello world \n",
+            "\"quoted title\"",
+            "'single quoted'",
+            "\"\"",
+            "\"unbalanced",
+            "\"a\" and \"b\"",
+            "\" padded \"",
+            "line one\nline two",
+            "bad\ttitle",
+            "héllo ✓",
+            "\xff\xfe",
+        }) ++ @import("fuzz_corpus").session_title.*),
+    });
+}
+
+test "every saved input of the session_title fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_title, session_title_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzSessionTitle` reads. A saved input past it
+/// reads as empty.
+const session_title_buffer_bytes = 512;
+
+fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
+    var bytes: [session_title_buffer_bytes]u8 = undefined;
+    const raw = bytes[0..@intCast(smith.slice(&bytes))];
+    const title = validateTitle(raw) catch |err| switch (err) {
+        error.EmptyTitle, error.TitleTooLong, error.InvalidTitle, error.MultilineTitle => return,
+    };
+    // The title borrows from the input.
+    try std.testing.expect(@intFromPtr(title.ptr) >= @intFromPtr(raw.ptr));
+    try std.testing.expect(@intFromPtr(title.ptr) - @intFromPtr(raw.ptr) + title.len <= raw.len);
+    try std.testing.expect(title.len > 0 and title.len <= max_title_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(title));
+    try std.testing.expectEqual(title.len, std.mem.trim(u8, title, " \t\r\n").len);
+    for (title) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    // Either the trimmed input, or the trimmed text inside one pair of quotes.
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (!std.mem.eql(u8, trimmed, title)) {
+        try std.testing.expect(trimmed.len >= 2);
+        try std.testing.expect(trimmed[0] == '"' or trimmed[0] == '\'');
+        try std.testing.expectEqual(trimmed[0], trimmed[trimmed.len - 1]);
+        try std.testing.expectEqualStrings(std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t"), title);
+    }
 }

@@ -19,6 +19,7 @@ const trace = @import("trace.zig");
 const records = @import("records.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -60,6 +61,12 @@ pub const Turn = struct {
     tools: []const Tool = &.{},
 };
 
+/// The text a turn in progress keeps in a new payload, where its part
+/// records hold its text so far. An fx that knows only the text, such as one
+/// that forked the session, saves the turn with this in place of its earlier
+/// part, so the record says what it lacks and where the rest is.
+pub const open_turn_marker = "[This saved turn is partial: its earlier part is in part records that this fx could not read. The session log holds the whole turn, and each of its tool calls is saved as its own T record.]\n\n";
+
 /// The turn that was still running when it was compacted. Its first user
 /// message stays in the conversation right after the checkpoint.
 pub const OpenTurn = struct {
@@ -67,9 +74,14 @@ pub const OpenTurn = struct {
     users: []const []const u8 = &.{},
     /// What the assistant has done so far, summarized.
     work: []const u8 = "",
-    /// Its exact text so far, kept so the saved turn is complete once the
-    /// turn ends.
+    /// Its exact text so far, in payloads fx wrote before part records held
+    /// it. In new ones, `open_turn_marker` when `last_part` names a part, so
+    /// an fx that reads only this field saves a turn that says it is
+    /// partial, and empty when the session keeps no records.
     text: []const u8 = "",
+    /// The newest part record P<n> that holds its text so far, each part
+    /// naming the one before it; zero when `text` holds it.
+    last_part: usize = 0,
     first_tool: usize = 0,
     last_tool: usize = 0,
     tools: []const Tool = &.{},
@@ -286,10 +298,32 @@ pub fn replacesPriorContext(summary: []const u8) bool {
     return isPayload(summary) or std.mem.startsWith(u8, summary, legacy_handoff_open);
 }
 
+/// The index of the summary where the context of `history` starts: the
+/// newest one that stands in for everything before it, or, when none does,
+/// the oldest one, which a session saved before such checkpoints starts
+/// with. Null without a summary. A later summary that does not stand in for
+/// the turns before it, such as the note an open adds for the turns it left
+/// out of a cycle that failed to compact, is read beside this one and never
+/// takes its place.
+pub fn contextStart(history: []const types.HistoryTurn) ?usize {
+    var oldest: ?usize = null;
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = switch (history[index]) {
+            .compacted_summary => |entry| entry,
+            .assistant, .interrupted => continue,
+        };
+        if (replacesPriorContext(entry.summary)) return index;
+        oldest = index;
+    }
+    return oldest;
+}
+
 /// Checkpoints written by the previous compactor name a state file in the
 /// session's tool-results store that holds the user messages word for word
 /// and the summary, as `fx-compaction-state-v1 <handle> <bytes> <sha256>`.
-pub const LegacyStateRef = struct {
+const LegacyStateRef = struct {
     handle: []const u8,
     bytes: usize,
     sha256: [32]u8,

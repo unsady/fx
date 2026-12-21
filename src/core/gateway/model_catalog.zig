@@ -57,6 +57,8 @@ pub const Failure = struct {
     category: FailureCategory,
     http_status: ?std.http.Status = null,
     retryable: bool = false,
+    /// For /trace only. The category still decides fallback and the caller's error.
+    cause: ?anyerror = null,
 
     pub fn asError(self: Failure) error{
         AuthenticationRejected,
@@ -160,16 +162,24 @@ pub const ProviderResult = union(enum) {
     failure: Failure,
 };
 
-pub const FetchFn = *const fn (
+const FetchFn = *const fn (
     ?*anyopaque,
     Allocator,
     FetchInput,
 ) Allocator.Error!ProviderResult;
 
+/// Returns the owned name of the exact place a fetch for `endpoint` and
+/// `access` reads, or null to keep no copy of it.
+const CopyScopeFn = *const fn (Allocator, []const u8, credentials.CatalogAccess) Allocator.Error!?[]u8;
+
 pub const Provider = struct {
     /// When set, context must outlive every in-flight fetch and capability lookup.
     context: ?*anyopaque = null,
     fetch_fn: FetchFn,
+    /// Set when fx may keep a copy of this provider's catalog on disk, so the
+    /// next launch lists its models before its own fetch answers. The name it
+    /// returns keeps one place's copy from answering for another's.
+    copy_scope_fn: ?CopyScopeFn = null,
     /// Reads already-owned metadata without allocation, I/O, or waiting.
     lookup_capabilities_fn: ?*const fn (?*anyopaque, []const u8) model_capabilities.Capabilities = null,
     provider_id: model_provider.ProviderId = .gateway,
@@ -187,12 +197,42 @@ pub const Provider = struct {
         return self.fetch_fn(self.context, alloc, input);
     }
 
+    /// The owned name of the place a fetch for `endpoint` and `access` reads,
+    /// or null when fx keeps no copy of this catalog.
+    pub fn copyScope(self: Provider, alloc: Allocator, endpoint: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+        const scope_fn = self.copy_scope_fn orelse return null;
+        return scope_fn(alloc, endpoint, access);
+    }
+
     /// Null means lookup is unsupported, not that the model is unknown.
     pub fn lookupCapabilities(self: Provider, model: []const u8) ?model_capabilities.Capabilities {
         const lookup = self.lookup_capabilities_fn orelse return null;
         return lookup(self.context, model);
     }
 };
+
+/// Prefer an exact id when the provider lists both spellings.
+pub fn findEntry(entries: []const ModelCatalogEntry, model: []const u8) ?*const ModelCatalogEntry {
+    var alternate: ?*const ModelCatalogEntry = null;
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry.id, model)) return entry;
+        if (entry.alternate_id) |id| {
+            if (std.mem.eql(u8, id, model)) alternate = entry;
+        }
+    }
+    return alternate;
+}
+
+test "findEntry accepts an alternate id only for a listed model and prefers an exact match" {
+    const entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("canonical"), .model_type = @constCast("language"), .alternate_id = "alias" },
+        .{ .id = @constCast("alias"), .model_type = @constCast("language"), .alternate_id = "canonical" },
+    };
+    try std.testing.expectEqualStrings("canonical", findEntry(entries[0..1], "alias").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(entries[1..], "canonical").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(&entries, "alias").?.id);
+    try std.testing.expect(findEntry(&entries, "other") == null);
+}
 
 test "catalog capability lookup distinguishes unsupported and unknown without fetching" {
     const Fixture = struct {
@@ -378,11 +418,17 @@ fn traceCatalogLoadOutcome(
 
 pub const ModelCatalogEntry = struct {
     id: []u8,
+    /// Another accepted id from the adapter's static table. Never owned.
+    alternate_id: ?[]const u8 = null,
     /// The catalog's display name, trimmed; null when the catalog has none.
     name: ?[]u8 = null,
     model_type: []u8,
     released: i64 = 0,
     has_tool_use: bool = false,
+    /// Whether the catalog lists the request parameters the model accepts
+    /// and `tools` is not one of them, so a request that offers tools fails.
+    /// Only AI Gateway's catalog lists them.
+    refuses_tools: bool = false,
     has_reasoning: bool = false,
     reasoning_efforts: std.ArrayList(types.ReasoningEffort) = .empty,
     supports_fast_mode: bool = false,
@@ -459,10 +505,12 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
 
     var cloned = ModelCatalogEntry{
         .id = id,
+        .alternate_id = entry.alternate_id,
         .name = name,
         .model_type = model_type,
         .released = entry.released,
         .has_tool_use = entry.has_tool_use,
+        .refuses_tools = entry.refuses_tools,
         .has_reasoning = entry.has_reasoning,
         .reasoning_efforts = reasoning_efforts,
         .supports_fast_mode = entry.supports_fast_mode,

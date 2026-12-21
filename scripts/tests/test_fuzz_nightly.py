@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts import fuzz_nightly
+from scripts.tests.imported_helpers import covered, imported_helpers, pull_request_paths, scripts_run_by, workflows_called_by
 from scripts.fuzz_nightly import (
     COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
@@ -27,6 +28,7 @@ from scripts.fuzz_nightly import (
     issue_body,
     load_targets,
     main,
+    matrix_groups,
     matrix_names,
     recover_inputs,
     report,
@@ -80,6 +82,35 @@ FAILED_ROUND = (
 )
 
 
+# What Zig 0.17.1 printed with --verbose for a build that compiled its test
+# binary, with the long argument lists cut ("..."). The build prints each
+# command before it runs it; the compiler's commands end in --listen=- too.
+COMPILED = (
+    "info(verbose): /opt/zig/zig build-exe --cache-dir .zig-cache ... --name configurer ... -M@build=build.zig --listen=-\n"
+    "info(verbose): git rev-parse --short=12 HEAD\n"
+    "info(verbose): /opt/zig/zig test -fllvm -Osafe ... -Mroot=src/fuzz_targets.zig ... --name fuzz --zig-lib-dir /opt/zig/lib/ --listen=-\n"
+)
+# The line it printed next, as it started the test binary, which then hung
+# on a saved input until the build's limit stopped it.
+STARTED_TEST = COMPILED + (
+    "info(verbose): TMUX_TMPDIR=.zig-cache ./.zig-cache/o/c7d613a6385ea2bc8f00fed55d8e6529/fuzz "
+    "--cache-dir=./.zig-cache --seed=0x7418ce78 --listen=-\n"
+)
+# With --fuzz, the build then compiles the instrumented test binary, after the
+# plain one ran (Zig 0.17.1 `lib/compiler/Maker/Fuzz.zig`), and starts it.
+INSTRUMENTED_COMPILE = STARTED_TEST + (
+    "info(verbose): /opt/zig/zig test -fllvm -ffuzz -Osafe ... -Mroot=src/fuzz_targets.zig ... --name fuzz "
+    "--zig-lib-dir /opt/zig/lib/ --listen=-\n"
+)
+STARTED_INSTRUMENTED_TEST = INSTRUMENTED_COMPILE + (
+    "info(verbose): TMUX_TMPDIR=.zig-cache ./.zig-cache/o/94464e8154f6e2435815ab1de543d017/fuzz "
+    "--cache-dir=./.zig-cache --seed=0xb611626e --listen=-\n"
+)
+# What Zig 0.17.1 writes in front of each command under CLICOLOR_FORCE=1, even
+# into a pipe.
+COLORED_PREFIX = "\x1b[32m\x1b[1minfo\x1b[0m\x1b[2m\x1b[1m(verbose): \x1b[0m"
+
+
 def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> None:
     header = INPUT_HEADER.pack(0x153F9EE4D2A0F02A, 0, 0, len(payload))
     path.write_bytes(header + payload + b"\x00" * padding)
@@ -122,9 +153,15 @@ class FakeRunner:
             return self.rounds.pop(0)
         folder = cwd / "tests" / "fuzz" / "corpus" / TARGET.name
         saved = [path.read_bytes() for path in folder.iterdir()] if folder.is_dir() else []
+        saved += [pathlib.Path(path).read_bytes() for path in extra_inputs(command)]
         if self.bad_input is not None and self.bad_input in saved:
             return Outcome("error: replay failed\n", 1)
         return Outcome("", 0)
+
+
+def extra_inputs(command) -> list[str]:
+    """The files `command` replays as more saved inputs (`-Dfuzz-extra-input`)."""
+    return [arg.removeprefix("-Dfuzz-extra-input=") for arg in command if arg.startswith("-Dfuzz-extra-input=")]
 
 
 def add_runs(cache: pathlib.Path, runs: int) -> None:
@@ -164,6 +201,37 @@ class RegistryTests(unittest.TestCase):
     def test_unknown_target_is_an_error(self) -> None:
         with self.assertRaises(fuzz_nightly.FuzzNightlyError):
             matrix_names(load_targets(), "no_such_target")
+
+    def test_matrix_groups_are_the_fewest_of_at_most_256_names_in_order(self) -> None:
+        for count, sizes in ((1, [1]), (256, [256]), (257, [129, 128]), (260, [130, 130]), (513, [171, 171, 171])):
+            with self.subTest(count=count):
+                names = [f"t{index}" for index in range(count)]
+                groups = matrix_groups(names)
+                self.assertEqual(sizes, [len(group) for group in groups])
+                self.assertEqual(names, [name for group in groups for name in group])
+        self.assertEqual([], matrix_groups([]))
+
+    def matrix_groups_printed(self, *args: str) -> list[dict]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(0, main(["matrix", *args]))
+        # A GitHub output line: one `name=value` line.
+        self.assertEqual(1, len(out.getvalue().splitlines()))
+        name, _, value = out.getvalue().strip().partition("=")
+        self.assertEqual("matrix", name)
+        return json.loads(value)["include"]
+
+    def test_the_matrix_lists_every_target_in_groups_github_runs(self) -> None:
+        # GitHub refuses a matrix of more than 256 jobs and runs none of
+        # them, as each nightly run did once the registry passed 256 targets.
+        include = self.matrix_groups_printed("--only", "")
+        groups = [json.loads(entry["targets"]) for entry in include]
+        self.assertEqual(list(range(1, len(include) + 1)), [entry["group"] for entry in include])
+        self.assertEqual([], [len(group) for group in groups if len(group) > fuzz_nightly.MAX_MATRIX_JOBS])
+        self.assertEqual(matrix_names(load_targets()), [name for group in groups for name in group])
+
+    def test_the_matrix_for_one_target_is_one_group_of_it(self) -> None:
+        self.assertEqual([{"group": 1, "targets": '["sse_framing"]'}], self.matrix_groups_printed("--only", "sse_framing"))
 
     def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
         src = fuzz_nightly.REPO_ROOT / "src"
@@ -305,6 +373,32 @@ class ConfirmReproducerTests(unittest.TestCase):
 
             self.assertEqual([], list(existing.iterdir()))
 
+    def test_a_candidate_is_never_in_the_source_corpus_so_a_stopped_run_leaves_none(self) -> None:
+        # A candidate in tests/fuzz/corpus/<target>/ while its replay runs
+        # would stay there after a kill that runs no cleanup, for every later
+        # build and `zig build test` to replay.
+        # What is under the corpus while the replay runs is what a kill leaves.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            corpus = root / "tests" / "fuzz" / "corpus"
+            replays: list[tuple[list[pathlib.Path], list[bytes], bool]] = []
+
+            def stopped_in_the_replay(command, cwd, timeout):
+                extra = [pathlib.Path(path) for path in extra_inputs(command)]
+                left = [path for path in corpus.rglob("*") if path.is_file()] if corpus.exists() else []
+                replays.append((left, [path.read_bytes() for path in extra], any(path.is_relative_to(root) for path in extra)))
+                if extra or left:
+                    raise KeyboardInterrupt
+                return Outcome("", 0)
+
+            with self.assertRaises(KeyboardInterrupt):
+                confirm_reproducer(TARGET, root, [b"bad"], 60, stopped_in_the_replay)
+
+            # The replay without a candidate, then the candidate's: from a file
+            # outside the tree, with nothing under the corpus.
+            self.assertEqual([([], [], False), ([], [b"bad"], False)], replays)
+            self.assertFalse(corpus.exists())
+
     def test_no_candidate_is_blamed_when_the_replay_already_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             def always_fails(command, cwd, timeout):
@@ -317,7 +411,7 @@ class FuzzTargetTests(unittest.TestCase):
     def test_runs_rounds_until_the_budget_is_spent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            ticks = iter([0, 10, 20, 30])
+            ticks = iter([0, 0, 10, 20, 30])
             runner = CountingRunner([Outcome(CLEAN_ROUND, 0)] * 4, [1, 4113, 4113, 4113])
 
             result = fuzz_target(
@@ -327,6 +421,37 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual("ok", result["status"])
             self.assertEqual(3, result["rounds"])
             self.assertEqual("ok", json.loads((root / "out" / "result.json").read_text())["status"])
+
+    def test_each_round_prints_and_logs_its_seconds(self) -> None:
+        # A round's time is not only in the job's log times, so a round near
+        # the limit shows before it passes it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # The deadline, the end of the build, then the end of each round.
+            ticks = iter([0, 160, 172.5, 179.5, 779.5])
+            runner = CountingRunner(
+                [Outcome(CLEAN_ROUND, 0)] * 3 + [Outcome("", None)], [1, 4113, 4113, 4113]
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                result = fuzz_target(
+                    TARGET, root, root / "out", budget=900, runner=runner, clock=lambda: next(ticks)
+                )
+
+            self.assertEqual("hang", result["status"])
+            self.assertEqual(3, result["rounds"])
+            self.assertEqual(
+                [
+                    f"{TARGET.name}: build: ok",
+                    f"{TARGET.name}: round 1: ok (12.5 s)",
+                    f"{TARGET.name}: round 2: ok (7.0 s)",
+                    f"{TARGET.name}: round 3: hang (600.0 s)",
+                ],
+                stdout.getvalue().splitlines(),
+            )
+            log = (root / "out" / "fuzz.log").read_text()
+            self.assertIn("=== round 1: ok (12.5 s) ===", log)
+            self.assertIn("=== round 3: hang (600.0 s) ===", log)
 
     def test_builds_first_so_no_round_waits_for_the_compiler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,6 +466,10 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertIn("--fuzz=1", runner.calls[0])
             self.assertIn(f"--fuzz={TARGET.iterations}", runner.calls[1])
             self.assertEqual([900, 600], runner.timeouts)
+            # The build prints its commands, so a build that runs out of time
+            # says whether its test started; a round needs no such line.
+            self.assertEqual("--verbose", runner.calls[0][-1])
+            self.assertNotIn("--verbose", runner.calls[1])
 
     def test_a_build_that_ran_but_lost_its_report_goes_on_to_fuzz(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -378,6 +507,111 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual(0, result["rounds"])
             self.assertEqual(1, len(runner.calls))
 
+    def test_a_build_that_runs_out_of_time_while_it_compiles_is_a_build_error(self) -> None:
+        # The compiler's own commands end in --listen=- too, so they do not
+        # say that the test started.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([Outcome(COMPILED, None)])
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual(("build-error", 0), (result["status"], result["rounds"]))
+
+    def test_a_build_that_runs_out_of_time_in_the_instrumented_compile_is_a_build_error(self) -> None:
+        # The plain test binary's line comes first, so only the last command
+        # says what the build was doing when its limit stopped it.
+        for output, status in ((INSTRUMENTED_COMPILE, "build-error"), (STARTED_INSTRUMENTED_TEST, "hang")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                runner = FakeRunner([Outcome(output, None)])
+
+                result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+                self.assertEqual((status, 0), (result["status"], result["rounds"]))
+
+    def test_a_colored_test_line_still_says_the_test_started(self) -> None:
+        # Under CLICOLOR_FORCE, Zig colors `info` and `(verbose): ` even into
+        # a pipe, and a saved input that hung the replay read as build-error.
+        colored = STARTED_TEST.replace("info(verbose): ", COLORED_PREFIX)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([Outcome(colored, None)])
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual(("hang", 0), (result["status"], result["rounds"]))
+
+    def test_an_escape_that_is_not_sgr_hides_no_command_line(self) -> None:
+        # A CSI such as ESC [ 2 K or ESC [ ? 25 l, and an ECMA-35 escape such as
+        # ESC ( B or ESC 7, go whole too, so the last command still says what
+        # the build was doing.
+        escapes = "\x1b[2K\x1b[?25l\x1b(B\x1b7"
+        for output, status in ((STARTED_TEST, "hang"), (INSTRUMENTED_COMPILE, "build-error")):
+            last_start = output.rstrip("\n").rfind("\n") + 1
+            hidden = output[:last_start] + escapes + output[last_start:]
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                runner = FakeRunner([Outcome(hidden, None)])
+
+                result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+                self.assertEqual((status, 0), (result["status"], result["rounds"]))
+
+    def build_that_hangs(self, root: pathlib.Path) -> tuple[dict, list[list[str]], str]:
+        """`fuzz_target` with a build that starts its test, which then hangs
+        on an input it replays until the build's limit stops it. Returns the
+        result, the calls, and what it printed."""
+        calls: list[list[str]] = []
+
+        def runner(command, cwd, timeout):
+            calls.append(list(command))
+            return Outcome(STARTED_TEST, None)
+
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+        return result, calls, printed.getvalue()
+
+    def test_a_saved_input_that_hangs_at_replay_in_the_build_is_a_hang(self) -> None:
+        # The build's test replays the target's saved inputs first. One that
+        # hangs that replay is a hang, not a build-error, which says the
+        # target did not build.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            corpus = root / "tests" / "fuzz" / "corpus" / TARGET.name
+            corpus.mkdir(parents=True)
+            # A reproducer kept under the name the issue gives it.
+            (corpus / "sse_framing-0123456789ab").write_bytes(b"\xa7hangs")
+
+            result, calls, printed = self.build_that_hangs(root)
+
+            self.assertEqual(("hang", 0), (result["status"], result["rounds"]))
+            self.assertEqual(result, json.loads((root / "out" / "result.json").read_text()))
+            self.assertIn("sse_framing: build: hang\n", printed)
+            # Only the build prints its commands, so only its output can say
+            # that the test started.
+            self.assertIn("--verbose", calls[0])
+            # A replay to confirm a reproducer would hang the same way before
+            # it tried one, so none runs.
+            self.assertEqual(1, len(calls))
+            self.assertIsNone(result["reproducer"])
+
+    def test_a_build_hang_with_no_corpus_folder_is_a_hang(self) -> None:
+        # A target with no saved inputs has no corpus folder; its seeds can
+        # still hang the replay.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            result, calls, printed = self.build_that_hangs(root)
+
+            self.assertFalse((root / "tests" / "fuzz" / "corpus").exists())
+            self.assertEqual(("hang", 0, None), (result["status"], result["rounds"], result["reproducer"]))
+            self.assertEqual(1, len(calls))
+            self.assertIn("sse_framing: build: hang\n", printed)
+            body = issue_body(result, "u", "c")
+            self.assertIn("one of the files in `tests/fuzz/corpus/sse_framing/` or one of the test's own seeds", body)
+
     def test_failure_writes_the_confirmed_reproducer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -400,6 +634,45 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual("failure", result["status"])
             self.assertEqual(1, result["rounds"])
             self.assertEqual(bad, (root / "out" / result["reproducer"]).read_bytes())
+
+    def test_a_failure_in_the_builds_iteration_writes_the_confirmed_reproducer(self) -> None:
+        # The build's one iteration of fuzzing found the failure, so its input
+        # is recorded as a round's would be.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            inputs = root / ".zig-cache" / "f"
+            inputs.mkdir(parents=True)
+            bad = b"\x4d\x00\x00\x00bad"
+            replay = FakeRunner([], bad_input=bad)
+
+            def runner(command, cwd, timeout):
+                if "--fuzz=1" in command:
+                    add_runs(cwd / ".zig-cache", 1)
+                    write_input_file(inputs / "in0", bad)
+                    return Outcome(FAILED_ROUND, 0)
+                return replay(command, cwd, timeout)
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual(("failure", 0), (result["status"], result["rounds"]))
+            self.assertEqual(bad, (root / "out" / result["reproducer"]).read_bytes())
+
+    def test_a_failure_in_the_build_with_no_recorded_input_runs_no_replay(self) -> None:
+        # A saved input that fails the build's replay starts no fuzzing, so
+        # nothing is recorded and no replay runs to confirm one.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            calls: list[list[str]] = []
+
+            def runner(command, cwd, timeout):
+                calls.append(list(command))
+                add_runs(cwd / ".zig-cache", 1)
+                return Outcome(FAILED_ROUND, 0)
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual(("failure", 0, None), (result["status"], result["rounds"], result["reproducer"]))
+            self.assertEqual(1, len(calls))
 
     def test_stale_inputs_from_earlier_runs_are_removed_first(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -525,9 +798,19 @@ class DebugFuzzCheckTests(unittest.TestCase):
         self.assertEqual("ok", status)
         self.assertEqual(0, outcome.returncode)
         self.assertEqual(
-            [["zig", "build", "fuzz", f"-Dfuzz-target={TARGET.name}", "--fuzz=1000"]],
+            [["zig", "build", "fuzz", f"-Dfuzz-target={TARGET.name}", "--fuzz=1000", "--verbose"]],
             calls,
         )
+
+    def test_a_debug_check_that_runs_out_of_time_while_it_compiles_is_a_build_error(self) -> None:
+        # Only a run whose test started can hang on an input; one stopped in
+        # the Debug compile could not build the target.
+        for output, status in ((COMPILED, "build-error"), (STARTED_TEST, "hang")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                status_seen, _ = check_debug_fuzz(
+                    TARGET, pathlib.Path(tmp), iterations=1000, runner=lambda *_, output=output: Outcome(output, None)
+                )
+                self.assertEqual(status, status_seen)
 
     def test_reads_the_run_counts_from_the_zig_local_cache_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
@@ -625,6 +908,7 @@ class DebugFuzzCheckTests(unittest.TestCase):
                 "fuzz",
                 "-Dfuzz-target=url_policy",
                 f"--fuzz={DEFAULT_CHECK_ITERATIONS}",
+                "--verbose",
             ]],
             seen_commands,
         )
@@ -665,8 +949,7 @@ class DebugFuzzCheckTests(unittest.TestCase):
 
 class ToolStartTests(unittest.TestCase):
     """A tool that cannot start fails the run with FuzzNightlyError, which
-    main turns into exit 2, never an OSError traceback (the deep review of
-    #4536)."""
+    main turns into exit 2, never an OSError traceback."""
 
     def test_a_fuzzer_command_that_cannot_start_fails_with_the_reason(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -677,6 +960,17 @@ class ToolStartTests(unittest.TestCase):
                 fuzz_nightly.run_process([str(tool)], pathlib.Path(tmp), 5)
         self.assertIn(f"cannot run {tool}: ", str(raised.exception))
 
+    def test_a_fuzzer_command_runs_without_color_even_under_clicolor_force(self) -> None:
+        # Zig reads NO_COLOR before CLICOLOR_FORCE, so its commands print
+        # without the escapes that would hide them from `_test_started`.
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = pathlib.Path(tmp) / "tool"
+            tool.write_text('#!/bin/sh\nprintf "NO_COLOR=%s CLICOLOR_FORCE=%s" "$NO_COLOR" "$CLICOLOR_FORCE"\n')
+            tool.chmod(0o755)
+            with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}):
+                outcome = fuzz_nightly.run_process([str(tool)], pathlib.Path(tmp), 5)
+        self.assertEqual(("NO_COLOR=1 CLICOLOR_FORCE=1", 0), (outcome.output, outcome.returncode))
+
     def test_a_gh_that_cannot_start_fails_with_the_reason(self) -> None:
         with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
             with self.assertRaises(FuzzNightlyError) as raised:
@@ -686,7 +980,7 @@ class ToolStartTests(unittest.TestCase):
 
 class ReportWithoutResultTests(unittest.TestCase):
     """The Fuzz workflow's "Report failure" step runs after any failed run,
-    also one that stopped before it wrote result.json (the gate of #4545)."""
+    also one that stopped before it wrote result.json."""
 
     def test_a_run_that_wrote_no_result_is_reported_as_failed_before_fuzzing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -731,7 +1025,7 @@ def opened_issue(result: dict) -> tuple[str, list[list[str]]]:
 
 class SetupBodyTests(unittest.TestCase):
     def test_a_run_that_wrote_no_result_points_at_the_workflow_log(self) -> None:
-        # The review of #4567: such a run stopped before it wrote fuzz.log.
+        # Such a run stopped before it wrote fuzz.log.
         with tempfile.TemporaryDirectory() as tmp:
             result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
         body = issue_body(result, "https://example.invalid/run/1", "abc123")
@@ -741,8 +1035,7 @@ class SetupBodyTests(unittest.TestCase):
 
 class UnreadableResultTests(unittest.TestCase):
     """A result.json that `issue_body` cannot read is reported as a run that
-    did not start, as a missing one is, never a traceback that opens no issue
-    (the gate of #4567)."""
+    did not start, as a missing one is, never a traceback that opens no issue."""
 
     def test_an_unreadable_result_opens_an_issue_that_says_so(self) -> None:
         cases = {
@@ -759,7 +1052,7 @@ class UnreadableResultTests(unittest.TestCase):
             "reproducer as a number": json.dumps(
                 {"target": "sse_framing", "test": "t", "status": "failure", "rounds": 1, "reproducer": 5}
             ).encode(),
-            # The deep review of #4577: JSON's true and false load as bool,
+            # JSON's true and false load as bool,
             # which isinstance counts as int.
             "rounds as true": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": True}).encode(),
             "timeout as false": json.dumps(
@@ -779,8 +1072,8 @@ class UnreadableResultTests(unittest.TestCase):
                 self.assertEqual(["issue", "create"], calls[-1][:2])
 
     def test_a_result_that_cannot_be_read_from_disk_opens_an_issue_that_says_so(self) -> None:
-        # The deep review of #4577: an OSError from the read, such as a
-        # permission error, ended the report with a traceback.
+        # An OSError from the read, such as a permission error, does not end
+        # the report with a traceback.
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / "result.json").write_text("{}")
             denied = PermissionError(13, "Permission denied")
@@ -795,8 +1088,7 @@ class UnreadableResultTests(unittest.TestCase):
 
 
 class StatusBodyTests(unittest.TestCase):
-    """Each status `run` and `check` give has its own words in the issue (the
-    gate of #4567)."""
+    """Each status `run` and `check` give has its own words in the issue."""
 
     RESULT = {"target": "url_policy", "test": "url policy fuzz", "rounds": 0, "round_timeout_seconds": 600, "reproducer": None}
 
@@ -805,9 +1097,94 @@ class StatusBodyTests(unittest.TestCase):
         self.assertIn("Nightly fuzzing of `url_policy` ran `url policy fuzz` with no coverage, so the fuzzer had nothing to guide its search.", body)
         self.assertNotIn("failed before it started fuzzing", body)
 
+    def test_a_build_hang_points_at_the_saved_inputs(self) -> None:
+        body = issue_body({**self.RESULT, "status": "hang"}, "u", "c")
+        self.assertIn(
+            "Nightly fuzzing of `url_policy` found that a saved input hangs `url policy fuzz`: "
+            "the build's replay of the saved inputs ran past its time limit.",
+            body,
+        )
+        self.assertIn("one of the files in `tests/fuzz/corpus/url_policy/` or one of the test's own seeds", body)
+        self.assertIn("zig build fuzz -Dfuzz-target=url_policy", body)
+        self.assertIn("`fuzz.log` in the artifact has the output", body)
+        self.assertNotIn("a round ran past", body)
+        self.assertNotIn("none of the recovered inputs", body)
+
+    def test_a_hang_in_a_round_reads_as_a_round_hang(self) -> None:
+        body = issue_body({**self.RESULT, "status": "hang", "rounds": 3}, "u", "c")
+        self.assertIn("a round ran past 600 seconds", body)
+
     def test_a_run_that_passed_touches_no_issue(self) -> None:
         action, calls = opened_issue({**self.RESULT, "status": "ok"})
         self.assertEqual(("nothing to report: the run passed", []), (action, calls))
+
+
+class WorkflowPathTests(unittest.TestCase):
+    """A change to a script that fuzz_nightly.py imports, directly or through
+    another, starts both fuzz workflows on a pull request."""
+
+    def test_each_fuzz_workflow_starts_for_every_helper_fuzz_nightly_imports(self) -> None:
+        helpers = imported_helpers("scripts/fuzz_nightly.py")
+        self.assertIn("scripts/zig_verbose.py", helpers)
+        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
+            with self.subTest(workflow=workflow):
+                self.assertEqual([], sorted(helpers - set(pull_request_paths(workflow))))
+
+    def test_each_fuzz_workflow_starts_for_every_script_it_runs(self) -> None:
+        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
+            with self.subTest(workflow=workflow):
+                runs = scripts_run_by(workflow)
+                self.assertEqual({"scripts/__init__.py", "scripts/fuzz_nightly.py"}, runs)
+                self.assertEqual([], sorted(script for script in runs if not covered(script, pull_request_paths(workflow))))
+
+    def test_each_fuzz_workflow_starts_for_every_workflow_it_calls(self) -> None:
+        # fuzz.yml runs its fuzz jobs in fuzz-targets.yml, one call for each
+        # group of the matrix.
+        for workflow, calls in (("fuzz.yml", {"fuzz-targets.yml"}), ("fuzz-debug-search.yml", set())):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(calls, workflows_called_by(workflow))
+                paths = pull_request_paths(workflow)
+                self.assertEqual([], sorted(name for name in calls if not covered(f".github/workflows/{name}", paths)))
+
+    def test_a_workflow_runs_the_scripts_of_each_workflow_it_calls(self) -> None:
+        files = {
+            "caller.yml": "on:\n  pull_request:\njobs:\n  a:\n    uses: ./.github/workflows/middle.yml # one group\n",
+            "middle.yml": "on:\n  workflow_call:\njobs:\n  b:\n    uses: ./.github/workflows/called.yml\n",
+            "called.yml": "on:\n  workflow_call:\njobs:\n  c:\n    runs-on: x\n    steps:\n      - run: python3 scripts/fuzz_nightly.py\n",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in files.items():
+                pathlib.Path(folder, name).write_text(text, encoding="utf-8")
+            with mock.patch("scripts.tests.imported_helpers.WORKFLOWS", pathlib.Path(folder)):
+                self.assertEqual({"middle.yml", "called.yml"}, workflows_called_by("caller.yml"))
+                self.assertEqual({"scripts/fuzz_nightly.py"}, scripts_run_by("caller.yml"))
+                self.assertEqual(set(), workflows_called_by("called.yml"))
+
+    def read_written(self, reader, text: str):
+        with tempfile.TemporaryDirectory() as folder:
+            pathlib.Path(folder, "w.yml").write_text(text, encoding="utf-8")
+            with mock.patch("scripts.tests.imported_helpers.WORKFLOWS", pathlib.Path(folder)):
+                return reader("w.yml")
+
+    def test_the_workflow_readers_read_only_whole_header_lines(self) -> None:
+        # These read whole header lines, so a comment after `pull_request:`,
+        # `paths:`, or `jobs:`, or a comment line in the list, passes, as
+        # GitHub reads it. A header that
+        # YAML does not read as one, such as `pull_request:#pr`, still raises.
+        job = "  fuzz:\n    runs-on: x\n    steps:\n      - run: python3 scripts/fuzz_nightly.py\n"
+        commented = "on: # pr\n  pull_request: # pr\n    paths: # pr\n      - a # first\n      # - b\n      - \"c\"\n  workflow_dispatch:\n"
+        self.assertEqual(["a", "c"], self.read_written(pull_request_paths, f"{commented}jobs:\n{job}"))
+        for bad in ("on:\n  pull_request:#pr\n    paths:\n      - a\n", "on:\n  pull_request:\n    paths:\n      - a#pr more\n"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                self.read_written(pull_request_paths, f"{bad}jobs:\n{job}")
+        # A tab after the indent fails the read, so the list's entry never
+        # drops out unseen.
+        for line in ("    \t- b", "      \t- b"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+                self.read_written(pull_request_paths, f"on:\n  pull_request:\n    paths:\n      - a\n{line}\njobs:\n{job}")
+        self.assertEqual({"scripts/fuzz_nightly.py"}, self.read_written(scripts_run_by, f"on:\n  pull_request:\njobs: # every job\n{job}"))
+        with self.assertRaisesRegex(AssertionError, "no top-level 'jobs'"):
+            self.read_written(scripts_run_by, f"on:\n  pull_request:\njobs:#every job\n{job}")
 
 
 if __name__ == "__main__":

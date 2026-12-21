@@ -15,8 +15,8 @@
 //! the keys typed after it too; nothing lands inside a reply. The theme
 //! monitor holds a reply start through a stall of up to
 //! `packet_idle_timeout_ms`, then drops it with its rest (`holdsReplyStart`):
-//! a start that can only be a clipboard reply, and, while a request is open,
-//! any start of two bytes or more. A stall right after a reply's ESC, or after
+//! a start that no key shares, and, while a request is open, any start of two
+//! bytes or more. A stall right after a reply's ESC, or after
 //! `ESC [`, which start the Escape and arrow keys, is handled like any other
 //! partial terminal reply: after the monitor's short timeout those bytes reach
 //! fx as keys.
@@ -24,6 +24,7 @@
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const secret = @import("../../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,9 +39,9 @@ const packet_prefix = "\x1b]5522;";
 const mode_report_prefix = "\x1b[?5522;";
 
 /// Maximum decoded password bytes accepted on a paste-event listing.
-pub const max_paste_password_bytes: usize = 128;
+const max_paste_password_bytes: usize = 128;
 /// Maximum decoded MIME-list bytes accepted on a paste-event listing.
-pub const max_paste_mime_list_bytes: usize = 4096;
+const max_paste_mime_list_bytes: usize = 4096;
 
 /// The bytes fx writes to ask the terminal for the clipboard image.
 pub const image_read_request = mode_query ++ packet_prefix ++ "type=read;" ++ png_mime_base64 ++ "\x1b\\";
@@ -48,12 +49,12 @@ pub const image_read_request = mode_query ++ packet_prefix ++ "type=read;" ++ pn
 /// How long fx waits for the answer to its mode query: one round trip, which
 /// over SSH can take a while. A terminal that ignores DECRQM, such as tmux,
 /// is reported unsupported when it ends.
-pub const mode_report_timeout_ms: i64 = 2_000;
+const mode_report_timeout_ms: i64 = 2_000;
 /// How long fx waits for the reply once the terminal reports the protocol.
 /// The terminal may first ask the user to allow the read.
-pub const reply_timeout_ms: i64 = 60_000;
+const reply_timeout_ms: i64 = 60_000;
 /// The longest pause between two packets of one transfer.
-pub const transfer_idle_timeout_ms: i64 = 5_000;
+const transfer_idle_timeout_ms: i64 = 5_000;
 /// The longest pause inside one packet. The reader owns all input until the
 /// packet ends, so this bounds how long a broken reply can hold the keyboard.
 pub const packet_idle_timeout_ms: i64 = 1_000;
@@ -97,34 +98,41 @@ pub fn classifyReplyStart(candidate: []const u8) ReplyStart {
     } };
 }
 
-/// Whether a candidate that `classifyReplyStart` holds as pending can only be
-/// a clipboard reply: `ESC ] 55` or `ESC [ ? 55` and on. A shorter start may
-/// still be a key, such as Escape or Alt+], or another reply, such as OSC 52
-/// or the primary device attributes, so the theme monitor treats it like any
-/// other partial reply.
+/// Whether `candidate` can only be a clipboard reply. The theme monitor drops
+/// a certain start when the next byte breaks the match. It reads any other
+/// start as keys or as another reply.
+///
+/// A packet is certain from `ESC ] 55`. A mode report is certain only from
+/// its `$`, because a cursor position report can match it up to there:
+/// `ESC [ ? 55 ; 1 R` on row 55 shares its first five bytes, and
+/// `ESC [ ? 5522 ; 1 R` on row 5522 shares all of them.
 pub fn replyStartIsCertain(candidate: []const u8) bool {
     if (candidate.len >= 4 and std.mem.startsWith(u8, packet_prefix, candidate[0..4])) return true;
-    return candidate.len >= 5 and std.mem.startsWith(u8, mode_report_prefix, candidate[0..5]);
+    return candidate.len == mode_report_prefix.len + 2 and
+        std.mem.startsWith(u8, candidate, mode_report_prefix) and
+        candidate[candidate.len - 1] == '$';
 }
 
 /// Whether the theme monitor holds a partial clipboard reply through a stall
 /// of up to `packet_idle_timeout_ms`, then drops it, instead of typing it
-/// after its short timeout. A certain start is always held. While a request
-/// is open, `ESC ]`, `ESC [ ?`, and longer starts are held too, so Alt+]
-/// pressed then is lost. A lone ESC and `ESC [`, which start the Escape and
-/// arrow keys, are never held.
+/// after its short timeout. A certain start is always held. So is
+/// `ESC [ ? 55` and on: it may be a cursor position report, but no key
+/// starts with it. While a request is open, `ESC ]`, `ESC [ ?`, and longer
+/// starts are held too, so Alt+] pressed then is lost. A lone ESC and
+/// `ESC [`, which start the Escape and arrow keys, are never held.
 pub fn holdsReplyStart(candidate: []const u8, request_open: bool) bool {
     if (classifyReplyStart(candidate) != .pending) return false;
     if (replyStartIsCertain(candidate)) return true;
+    if (candidate.len >= 5 and std.mem.startsWith(u8, mode_report_prefix, candidate[0..5])) return true;
     return request_open and candidate.len >= 2 and !std.mem.eql(u8, candidate, "\x1b[");
 }
 
-pub const PasteLocation = enum {
+const PasteLocation = enum {
     clipboard,
     primary,
 };
 
-pub const PasteMime = enum {
+const PasteMime = enum {
     png,
     text_utf8,
     text,
@@ -243,7 +251,7 @@ pub const PasteEvent = struct {
     }
 };
 
-pub const PasteEventOutcome = union(enum) {
+const PasteEventOutcome = union(enum) {
     paste_event: PasteEvent,
     busy,
     timed_out,
@@ -258,7 +266,7 @@ pub const PasteEventOutcome = union(enum) {
     }
 };
 
-pub const TextOutcome = union(enum) {
+const TextOutcome = union(enum) {
     /// The decoded text bytes the terminal sent.
     text: std.ArrayList(u8),
     /// The clipboard holds no text for the requested MIME type.
@@ -364,7 +372,37 @@ const InputOwner = enum {
     /// (`tests/tla/clipboard_protocol/ClipboardRead.tla`, mutation
     /// `resync_timeout`).
     resync,
+    /// The start of a control sequence timed out, such as a mode report or
+    /// a cursor position report that the theme monitor held. Its parameter
+    /// and intermediate bytes are dropped up to and with its final byte, so
+    /// the keys typed after it get through
+    /// (`tests/tla/clipboard_protocol/ClipboardRead.tla` KeysKept).
+    sequence_resync,
 };
+
+/// How the rest of a reply start that the theme monitor dropped ends.
+pub const DroppedStart = enum {
+    /// `ESC ]`: a packet, whose rest ends at its terminator.
+    packet,
+    /// `ESC [`: a control sequence, whose rest ends at its final byte.
+    control_sequence,
+};
+
+pub fn droppedStartKind(candidate: []const u8) DroppedStart {
+    if (candidate.len >= 2 and candidate[1] == '[') return .control_sequence;
+    return .packet;
+}
+
+/// A control sequence's intermediate (0x20 to 0x2F) and parameter (0x30 to
+/// 0x3F) bytes, then its final byte (ECMA-48 5.4).
+const sequence_inner_first: u8 = 0x20;
+const sequence_inner_last: u8 = 0x3f;
+const sequence_final_first: u8 = 0x40;
+const sequence_final_last: u8 = 0x7e;
+
+/// A terminal reply's control sequence is far shorter, so a longer run of
+/// parameter bytes is keys.
+const max_sequence_resync_bytes: usize = 64;
 
 const Packet = struct {
     kind: []const u8,
@@ -496,7 +534,7 @@ pub const Reader = struct {
     }
 
     /// Whether the reader takes input bytes before anything else: a packet has
-    /// started and not ended, or the late rest of a timed-out packet may still
+    /// started and not ended, or the late rest of a timed-out reply may still
     /// come. No byte of a reply after its first few reaches the composer
     /// (`tests/tla/clipboard_protocol/ClipboardRead.tla` NoReplyInComposer).
     pub fn ownsInput(self: *const Reader) bool {
@@ -504,13 +542,15 @@ pub const Reader = struct {
     }
 
     /// The theme monitor dropped the start of a reply that stalled for
-    /// `packet_idle_timeout_ms` (`replyStartIsCertain`). Its rest may still
-    /// come, so it is dropped like the rest of a stalled packet, and the open
-    /// request ends (`tests/tla/clipboard_protocol/ClipboardRead.tla`
-    /// StartTimeout).
-    pub fn dropReplyStart(self: *Reader, alloc: Allocator, now_ms: i64) void {
+    /// `packet_idle_timeout_ms` (`holdsReplyStart`). Its rest may still
+    /// come, so it is dropped by the grammar of `start`, and the open request
+    /// ends (`tests/tla/clipboard_protocol/ClipboardRead.tla` StartTimeout).
+    pub fn dropReplyStart(self: *Reader, alloc: Allocator, now_ms: i64, start: DroppedStart) void {
         if (self.owner != .none) return;
-        self.owner = .resync;
+        self.owner = switch (start) {
+            .packet => .resync,
+            .control_sequence => .sequence_resync,
+        };
         self.resync_dropped_bytes = 0;
         self.failCurrent(alloc, .timed_out, now_ms);
     }
@@ -540,6 +580,7 @@ pub const Reader = struct {
                 return true;
             },
             .resync => return self.feedResyncByte(byte),
+            .sequence_resync => return self.feedSequenceResyncByte(byte),
         }
     }
 
@@ -547,7 +588,7 @@ pub const Reader = struct {
     /// deadline counts.
     pub fn due(self: *const Reader, now_ms: i64) bool {
         switch (self.owner) {
-            .none, .resync => {},
+            .none, .resync, .sequence_resync => {},
             .packet => return now_ms >= self.owner_deadline_ms,
         }
         const busy_due = switch (self.busy_listing) {
@@ -582,7 +623,7 @@ pub const Reader = struct {
                 self.failCurrent(alloc, .timed_out, now_ms);
                 return;
             },
-            .resync => {},
+            .resync, .sequence_resync => {},
         }
         switch (self.busy_listing) {
             .none => {},
@@ -696,8 +737,29 @@ pub const Reader = struct {
         return true;
     }
 
+    /// Drops a byte of a timed-out control sequence's late rest, by its
+    /// grammar. Any other byte ends the resync and stays ordinary input.
+    fn feedSequenceResyncByte(self: *Reader, byte: u8) bool {
+        switch (byte) {
+            sequence_inner_first...sequence_inner_last => {
+                self.resync_dropped_bytes += 1;
+                if (self.resync_dropped_bytes == max_sequence_resync_bytes) self.endResync("sequence_size");
+                return true;
+            },
+            sequence_final_first...sequence_final_last => {
+                self.resync_dropped_bytes += 1;
+                self.endResync("final_byte");
+                return true;
+            },
+            else => {
+                self.endResync("other_byte");
+                return false;
+            },
+        }
+    }
+
     fn endResync(self: *Reader, reason: []const u8) void {
-        std.debug.assert(self.owner == .resync);
+        std.debug.assert(self.owner == .resync or self.owner == .sequence_resync);
         debug_trace.logf(
             "clipboard",
             "clipboard resync ended dropped_bytes={d} reason={s}",
@@ -1000,7 +1062,14 @@ pub const Reader = struct {
         const decoder = @import("../../core/shared/base64_decode.zig").standard;
         const size = decoder.calcSizeForSlice(payload) catch return self.failRequest(alloc, .malformed, now_ms);
         if (size > self.max_payload_bytes - self.payload.items.len) return self.failRequest(alloc, .too_large, now_ms);
-        self.payload.ensureUnusedCapacity(alloc, size) catch {
+        // Copied text may be a key (`RULES.md` R4.8), so its buffer grows
+        // through `secret.Wiping`: each block the growth gives back is wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        const grow_alloc = switch (self.request_kind) {
+            .text => wiping.allocator(),
+            .image => alloc,
+        };
+        self.payload.ensureUnusedCapacity(grow_alloc, size) catch {
             debug_trace.logf(
                 "clipboard",
                 "clipboard payload buffer unavailable bytes={d} kind={s} reason=out_of_memory",
@@ -1354,12 +1423,24 @@ test "classifyReplyStart leaves other terminal input alone" {
 }
 
 test "only a reply start that no key or other reply shares is certain" {
-    for ([_][]const u8{ "\x1b]55", "\x1b]5522", "\x1b[?55", "\x1b[?5522;2$" }) |start| {
+    for ([_][]const u8{ "\x1b]55", "\x1b]5522", "\x1b[?5522;2$" }) |start| {
         try testing.expect(replyStartIsCertain(start));
     }
     for ([_][]const u8{ "\x1b", "\x1b]", "\x1b]5", "\x1b[", "\x1b[?", "\x1b[?5" }) |start| {
         try testing.expect(!replyStartIsCertain(start));
     }
+    // A cursor position report for row 55, 552, or 5522 starts with these.
+    for ([_][]const u8{ "\x1b[?55", "\x1b[?552", "\x1b[?5522", "\x1b[?5522;", "\x1b[?5522;2" }) |start| {
+        try testing.expect(!replyStartIsCertain(start));
+    }
+}
+
+test "a reply start that a cursor position report shares is still held through a stall" {
+    for ([_][]const u8{ "\x1b[?55", "\x1b[?552", "\x1b[?5522", "\x1b[?5522;", "\x1b[?5522;2" }) |start| {
+        try testing.expect(holdsReplyStart(start, false));
+        try testing.expect(holdsReplyStart(start, true));
+    }
+    try testing.expect(!holdsReplyStart("\x1b[?5", false));
 }
 
 test "a clipboard reply start is held while a request is open, unless a key starts it" {
@@ -1593,7 +1674,7 @@ test "a dropped reply start ends the request and drops the rest of its packet" {
     defer reader.deinit(testing.allocator);
     try reader.begin(0, 1024);
     reader.noteModeReport(testing.allocator, .supported, 1);
-    reader.dropReplyStart(testing.allocator, 1 + packet_idle_timeout_ms);
+    reader.dropReplyStart(testing.allocator, 1 + packet_idle_timeout_ms, .packet);
     try expectOutcome(&reader, .timed_out);
 
     const now = 2 + packet_idle_timeout_ms;
@@ -1612,10 +1693,39 @@ test "a dropped mode report start drops the rest of the report" {
     var reader: Reader = .{};
     defer reader.deinit(testing.allocator);
     try reader.begin(0, 1024);
-    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms);
+    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, .control_sequence);
     try expectOutcome(&reader, .timed_out);
     for ("22;2$y") |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, packet_idle_timeout_ms + 1));
-    try testing.expect(!reader.feedOwnedByte(testing.allocator, '\r', packet_idle_timeout_ms + 2));
+    try testing.expect(!reader.ownsInput());
+}
+
+test "a dropped cursor report start drops the report's rest and gives the next keys back" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    for ([_][]const u8{ ";1R", "2;1;1R", ";2R" }) |rest| {
+        reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, droppedStartKind("\x1b[?55"));
+        for (rest) |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, packet_idle_timeout_ms + 1));
+        try testing.expect(!reader.ownsInput());
+    }
+
+    // With no rest at all, a key that cannot be part of one is read as typed.
+    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, .control_sequence);
+    try testing.expect(!reader.feedOwnedByte(testing.allocator, '\r', packet_idle_timeout_ms + 1));
+    try testing.expect(!reader.ownsInput());
+}
+
+test "a dropped reply start's rest is read by the grammar its first bytes start" {
+    try testing.expectEqual(DroppedStart.packet, droppedStartKind("\x1b]"));
+    try testing.expectEqual(DroppedStart.packet, droppedStartKind("\x1b]55"));
+    try testing.expectEqual(DroppedStart.control_sequence, droppedStartKind("\x1b[?"));
+    try testing.expectEqual(DroppedStart.control_sequence, droppedStartKind("\x1b[?5522;2$"));
+}
+
+test "a dropped control sequence start stops at its size limit" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    reader.dropReplyStart(testing.allocator, 0, .control_sequence);
+    for (0..max_sequence_resync_bytes) |_| try testing.expect(reader.feedOwnedByte(testing.allocator, '1', 1));
     try testing.expect(!reader.ownsInput());
 }
 
@@ -1731,16 +1841,16 @@ fn fuzzReaderOnTerminalInput(_: void, smith: *std.testing.Smith) !void {
         }
         try drive.settle();
     }
-    // A long silence ends every request. A packet that timed out leaves a
-    // resync, which the next key that cannot be packet text ends.
+    // A long silence ends every request. A reply that timed out leaves a
+    // resync, which the next key that cannot be reply text ends.
     for (0..3) |_| {
         drive.pause();
         drive.now_ms += reply_timeout_ms + 1;
         try drive.settle();
     }
     if (drive.reader.ownsInput()) {
-        try testing.expectEqual(InputOwner.resync, drive.reader.owner);
-        try testing.expect(!drive.reader.feedOwnedByte(testing.allocator, ' ', drive.now_ms));
+        try testing.expect(drive.reader.owner == .resync or drive.reader.owner == .sequence_resync);
+        try testing.expect(!drive.reader.feedOwnedByte(testing.allocator, '\r', drive.now_ms));
     }
     try testing.expect(!drive.reader.ownsInput());
     try testing.expect(!drive.reader.pending());
@@ -1811,7 +1921,8 @@ const FuzzDrive = struct {
     /// start, and the reader then drops its rest; it types any other start.
     fn pause(self: *FuzzDrive) void {
         if (self.candidate_len > 0 and self.candidate_held) {
-            self.reader.dropReplyStart(testing.allocator, self.now_ms + packet_idle_timeout_ms);
+            const start = droppedStartKind(self.candidate[0..self.candidate_len]);
+            self.reader.dropReplyStart(testing.allocator, self.now_ms + packet_idle_timeout_ms, start);
         }
         self.candidate_len = 0;
     }
@@ -2157,6 +2268,37 @@ test "reader reports busy paste event without disturbing an open Ctrl+V request"
         try testing.expectEqualStrings(test_png, outcome.image.items);
         try testing.expect(!reader.pending());
     }
+}
+
+test "a chunked text reply gives back no block that still holds the copied key" {
+    const key = "sk-OSC5522-CHUNKED-4697";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = key };
+    const alloc = scan.allocator();
+    var reader: Reader = .{};
+    defer reader.deinit(alloc);
+    try reader.beginText(0, 64 * 1024, .text);
+    reader.beginPacket(alloc, 0);
+    for ("type=read:status=OK\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, 0);
+
+    const filler: [3 * 1024]u8 = @splat('x');
+    const chunks = [_][]const u8{ key, &filler, &filler, &filler };
+    for (chunks, 1..) |chunk, now_ms| {
+        const payload = try encodeBase64Alloc(testing.allocator, chunk);
+        defer testing.allocator.free(payload);
+        const body = try testing.allocator.print("type=read:status=DATA:mime={s};{s}", .{ text_mime_base64, payload });
+        defer testing.allocator.free(body);
+        reader.beginPacket(alloc, @intCast(now_ms));
+        for (body) |byte| _ = reader.feedOwnedByte(alloc, byte, @intCast(now_ms));
+        for ("\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, @intCast(now_ms));
+    }
+    reader.beginPacket(alloc, 10);
+    for ("type=read:status=DONE\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, 10);
+
+    var outcome = reader.takeTextOutcome().?;
+    try testing.expect(std.mem.startsWith(u8, outcome.text.items, key));
+    try testing.expectEqual(key.len + 3 * filler.len, outcome.text.items.len);
+    outcome.deinit(alloc);
+    try scan.expectWiped();
 }
 
 test "reader assembles chunked text replies, skips non-matching mimes, enforces cap, and handles EPERM" {

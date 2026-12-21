@@ -52,7 +52,10 @@
 #
 # The SteerQueue configs:
 #
-# steer-queue.cfg and steer-queue-deep.cfg are the design and must pass.
+# steer-queue.cfg, steer-queue-deep.cfg and steer-queue-rules.cfg are the
+# design and must pass. The deep one asks nothing of the report rule, so it
+# checks the queue with three subagents; steer-queue-rules.cfg checks every
+# report rule.
 # steer-queue-today.cfg is fx before it: one list for every subagent, with
 # settled entries counted and kept until the same subagent starts again, and
 # steer-queue-today-close.cfg its second defect, a closed subagent's entries
@@ -66,6 +69,21 @@
 #   no-limit         no limit at all                                WaitingBounded
 #   no-start-prune   a new work keeps the last work's entries      EntriesFromThisWork
 #   no-close-forget  a closed subagent keeps its entries            ClosedHoldsNothing
+#   accept-keeps-rule  an accepted message leaves the report rule as it was
+#                                                                   AcceptedSetsRule
+#   restart-default  a restart gives every subagent the default report rule
+#                                                                   IdleRuleLogged
+#   queue-sets-idle-rule  a message that waits while no work runs sets the
+#                    report rule, which no line writes              IdleRuleLogged
+#   replay-sets-rule  a replayed call of a waiting message sets its rule again
+#                                                                   ReplayChangesNothing
+#   settle-drops-queued-rule  the work waiting messages start runs under the
+#                    old rule                                       AcceptedSetsRule
+#
+# steer-queue-today-rule-refusal.cfg and -today-rule-restart.cfg are fx before
+# the report rule fixes: a refused message set the rule, and only
+# a spawn line wrote it, so a restart lost a rule a message changed while the
+# subagent worked.
 #
 # SteerQueueTrace.tla checks runs of the built fx binary against the model;
 # tests/tla/drivers/subagent/driver.ts runs it.
@@ -123,6 +141,20 @@
 #   stuck-gate           a commit leaves the gate's count as it was          GateNeverStuck
 #   drop-unacknowledged  a finish the loop drops unsaved (a cancel, a            GateNeverStuck
 #                        session switch) leaves the count as it was
+#   compact-first        a compaction is saved before an earlier finish's commit  CommitBeforeCompaction
+#
+# main-mail-cooperative.cfg is the browser terminal, whose turn saves its
+# compaction on its own stack: it holds the save until no finish waits, and
+# must pass. publish-at-once, the browser terminal before that hold, saves at
+# once and must break CommitBeforeCompaction. main-mail-cooperative-pacer.cfg
+# adds paced text that holds a finish's commit while the save waits, with the
+# host's steps fair: the pulse reveals it, so the liveness rule PacerAdvances
+# must hold. pulse-no-tick, a pulse that reveals no paced text, must break it.
+# The browser terminal also runs the commit gate, and saves each piece of a
+# running turn on its stack behind every waiting finish, as its compaction:
+#
+#   cooperative-no-gate  the next turn starts without the gate             CommitBeforeNextTurn
+#   piece-at-once        a turn's piece is saved with a finish waiting     PieceAfterCommit
 #
 # tests/tla/drivers/subagent/main-mail.test.ts checks runs of the built fx
 # against it (MainMailTrace.tla) where turns commit as they finish, as in
@@ -157,22 +189,36 @@
 #
 # The TurnStop configs:
 #
-# TurnStop models a parent's stop of a subagent's work on the child's own
-# agent, whose one worker runs that work's turn among the person's turns and
-# its own child's reports (stopHostedTurn, hostedPromptNamed and
-# hostedTurnBegins in managed_owner.zig, stopTurnWorkLocked in tool_host.zig,
-# and stopTurnById in src/core/agent/worker_runtime.zig), and the "Cancelled"
-# the child's screen says for a cancel (finishCancelNotice in
-# src/core/app/app_worker_runtime.zig, Session.watchCancelSynced).
-# turn-stop.cfg is the design and must pass. Each turn-stop-mutation-*.cfg
-# plants one defect, and the rule it names must catch it:
+# TurnStop models every cancel of a subagent's turns on the child's own
+# agent, whose one worker runs the parent's works' turns among the person's
+# turns and its own child's reports: the work's start (hostedTurnBegins and
+# hostedPromptNamed in managed_owner.zig), the parent's stop and close
+# (stopHostedTurn, stopTurnWorkLocked in tool_host.zig), the slot's wait for
+# the run (waitForCompletion in app_agents_runtime.zig), the person's Esc, the
+# worker's take and end (cancelRunningTurn and stopTurn in
+# src/core/agent/worker_runtime.zig), the loop's commit, the session's cancel
+# marker and log turn (Session.turnBegins and TurnMarks), the screen's "Cancelled"
+# (finishCancelNotice in app_worker_runtime.zig), and a crash.
+# turn-stop.cfg is the design and must pass, and turn-stop-simulate.cfg walks
+# it at random. Each turn-stop-current-*.cfg is fx before a fix,
+# and each turn-stop-mutation-*.cfg plants one defect; the rule each
+# names must catch it:
 #
-#   counted          fx in #4922: a stop latches "the next turn" by a count
-#                    of turns begun, which a failed start leaves armed      StopOnlyItsTurn
-#   counted-skips    the same: a turn queued ahead moves the count, so the
-#                    stop cancels it and the work's own turn runs           StopReachesItsTurn
-#   unlabeled-mark   fx in #4922: one synced flag, so a later turn's mark
-#                    settles an earlier turn whose end failed to save        ShownCancelKept
+#   current-untargeted-poll  the slot's wait cancels whatever turn runs while
+#                            the work's stop flag is set                    StopOnlyItsTurn
+#   current-split-stop       the stop reads that its turn runs, lets go of
+#                            the lock, then cancels the turn that runs then  StopOnlyItsTurn
+#   current-stale-label      the next turn continues a log turn a failed
+#                            commit left open, so its mark names the turn
+#                            before                                          SyncedMarkNamesItsTurn
+#   mutation-counted         earlier fx: a stop latches "the next turn" by a
+#                            count of turns begun, which a failed start
+#                            leaves armed                                    StopOnlyItsTurn
+#   mutation-counted-skips   the same: a turn queued ahead moves the count,
+#                            so the stop cancels it and the work's own runs  StopReachesItsTurn
+#   mutation-unlabeled-mark  earlier fx: one synced flag, so a later turn's
+#                            mark settles an earlier turn whose end failed
+#                            to save                                         ShownCancelKept
 #
 # No trace driver runs fx along it: the tests that name it in
 # managed_owner.zig, tool_host.zig, worker_runtime.zig and
@@ -250,6 +296,7 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 tlc_verdicts "$@" <<'VERDICTS'
 SteerQueue steer-queue -
 SteerQueue steer-queue-deep -
+SteerQueue steer-queue-rules -
 SteerQueue steer-queue-today RefusedOnlyWhenFull
 SteerQueue steer-queue-today-close ClosedHoldsNothing
 SteerQueue steer-queue-mutation-global-waiting RefusedOnlyWhenFull
@@ -258,6 +305,13 @@ SteerQueue steer-queue-mutation-off-by-one RefusedOnlyWhenFull
 SteerQueue steer-queue-mutation-no-limit WaitingBounded
 SteerQueue steer-queue-mutation-no-start-prune EntriesFromThisWork
 SteerQueue steer-queue-mutation-no-close-forget ClosedHoldsNothing
+SteerQueue steer-queue-today-rule-refusal RefusalChangesNothing
+SteerQueue steer-queue-today-rule-restart IdleRuleLogged
+SteerQueue steer-queue-mutation-accept-keeps-rule AcceptedSetsRule
+SteerQueue steer-queue-mutation-restart-default IdleRuleLogged
+SteerQueue steer-queue-mutation-queue-sets-idle-rule IdleRuleLogged
+SteerQueue steer-queue-mutation-replay-sets-rule ReplayChangesNothing
+SteerQueue steer-queue-mutation-settle-drops-queued-rule AcceptedSetsRule
 StopMessage stop-message -
 StopMessage stop-message-deep -
 StopMessage stop-message-today RefusedOnlyWhenClosing
@@ -296,6 +350,13 @@ MainMail main-mail-commit -
 MainMail main-mail-mutation-no-gate CommitBeforeNextTurn
 MainMail main-mail-mutation-stuck-gate GateNeverStuck
 MainMail main-mail-mutation-drop-unacknowledged GateNeverStuck
+MainMail main-mail-mutation-compact-first CommitBeforeCompaction
+MainMail main-mail-cooperative -
+MainMail main-mail-mutation-publish-at-once CommitBeforeCompaction
+MainMail main-mail-cooperative-pacer -
+MainMail main-mail-mutation-pulse-no-tick temporal
+MainMail main-mail-mutation-cooperative-no-gate CommitBeforeNextTurn
+MainMail main-mail-mutation-piece-at-once PieceAfterCommit
 MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded
@@ -310,6 +371,10 @@ QuietRelay quiet-relay-mutation-silent-drop EveryCrossingAccounted
 QuietRelay quiet-relay-mutation-no-cap MailboxBounded
 QuietRelay quiet-relay-mutation-check-first NoSleepOnMail
 TurnStop turn-stop -
+TurnStop turn-stop-simulate simulate -simulate num=20000 -depth 20 -seed 1
+TurnStop turn-stop-current-untargeted-poll StopOnlyItsTurn
+TurnStop turn-stop-current-split-stop StopOnlyItsTurn
+TurnStop turn-stop-current-stale-label SyncedMarkNamesItsTurn
 TurnStop turn-stop-mutation-counted StopOnlyItsTurn
 TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
 TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
@@ -395,6 +460,8 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                   ShownOnlyWhileWaiting
 #     lend-under-picker a view lends the card under the picker it opened
 #                                                    CardYieldsToPicker
+#     lend-under-own    a view lends the card under its own prompt, such as
+#                       the sign-in a card's Sign in opens  OneAtATime
 #     lend-under-hook   a view lends the card while a hook checks its pick
 #                                                    CardYieldsToHeldPick
 #     lend-beside-hook  a view lends another card beside a held pick
@@ -429,6 +496,7 @@ ViewWaits view-waits-mutant-main-answers MainOnlyTellsOrStops
 ViewWaits view-waits-mutant-view-only OwnScreenActable
 ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
+ViewWaits view-waits-mutant-lend-under-own OneAtATime
 ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
 ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick
 ViewWaits view-waits-mutant-check-outlives-close HeldOnlyWhileOpen

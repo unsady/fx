@@ -15,6 +15,13 @@
 //! `fx mcp call list SERVER`, `search QUERY`, and `help TOOL` print plain
 //! text about the tools that agent may use, so a command can find a tool and
 //! learn its arguments the same way.
+//!
+//! `fx session info` asks the same bridge, with the same token, what the
+//! command runs in: the chat and agent it acts for, its folder, this fx's
+//! version, and the operations and limits of its token (`runSessionInfo`).
+//! `fx session status TEXT` sets the command's status line, which the
+//! session shows on the command's row (`runSessionStatus`). Both exit by the
+//! same table (`exit`).
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -27,6 +34,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const capability_mod = @import("../tool_bridge/tool_bridge.zig").capability;
 const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
 const wire = @import("../tool_bridge/tool_bridge.zig").wire;
+const experiments = @import("../config/experiments.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -139,11 +147,18 @@ fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAd
 /// Whether the fx that made the socket at `socket_path` still runs: its bridge
 /// holds the exclusive lock on the live file beside the socket until fx ends
 /// (`wire.live_file`). When that cannot be told, fx counts as running, so the
-/// client waits as for a full queue.
+/// client waits as for a full queue, which ends.
 fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = wire.livePath(&buffer, socket_path) orelse return true;
-    const live = std.Io.Dir.cwd().openFile(io, live_path, .{}) catch |err| return err != error.FileNotFound;
+    // Only a bridge's own live file can tell: a regular file with one name,
+    // opened through no link and without waiting (`wire.openLiveFile`, which
+    // the socket sweep uses too). The open of a FIFO or a device that another
+    // user put beside the socket could wait forever, and the kind and the
+    // links are read from the open file, so no swap of the name after a check
+    // gets past them. Anything else there cannot tell, so fx counts as
+    // running. Only a missing file means the fx that made the socket stopped.
+    const live = wire.openLiveFile(io, std.Io.Dir.cwd(), live_path) catch |err| return err != error.FileNotFound;
     defer live.close(io);
     // A shared lock is free only when no fx holds the exclusive one. Closing the file lets it go.
     return !(live.tryLock(io, .shared) catch return true);
@@ -201,7 +216,7 @@ fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
     return readStdinArguments(arena, reader_end);
 }
 
-test "FXC-2539: readArguments returns OutOfMemory when the JSON object check runs out of memory" {
+test "readArguments returns OutOfMemory when the JSON object check runs out of memory" {
     const alloc = testing_allocator.no_resize;
     const arguments = "{\"team\":\"ENG\",\"labels\":[\"a\",\"b\"]}";
 
@@ -249,7 +264,7 @@ test "fx mcp call stdin on a revoked terminal is a hang-up, not a read error" {
     try std.testing.expectError(error.TerminalHungUp, readStdinArguments(arena_state.allocator(), slave));
 }
 
-test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0" {
+test "readStdinArguments reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -259,7 +274,7 @@ test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0"
     try std.testing.expect(std.mem.startsWith(u8, text, "Name:"));
 }
 
-test "FXC-2444: readStdinArguments reads a piped object and keeps the exact request limit" {
+test "readStdinArguments reads a piped object and keeps the exact request limit" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -305,8 +320,9 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         .search => |query| .{ .search = query },
         .help => |tool| .{ .help = tool },
     };
-    const socket_path = io_mod.getenv(wire.socket_env) orelse return unavailable(err);
-    const token = wire.parseToken(io_mod.getenv(wire.token_env) orelse "") orelse return unavailable(err);
+    const access = wire.commandAccess(clientTell()) orelse return unavailable(err);
+    const socket_path = access.socket_path;
+    const token = wire.parseToken(access.token_text) orelse return noToken(err, null, access.token_name);
 
     const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
         error.OutOfMemory => return e,
@@ -327,6 +343,126 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         else => return commandEndedOrExited(err, e),
     };
     return printReply(arena, io, out, err, operation, reply);
+}
+
+/// Runs `fx session info`, `--json` when `json`, and returns the exit code.
+/// The bridge answers it at once, without a check or a wait for room
+/// (`src/core/tool_bridge/bridge.zig` `answerContext`).
+pub fn runSessionInfo(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, json: bool) !u8 {
+    switch (try askSession(arena, io, err, .info)) {
+        .exit => |code| return code,
+        .answer => |bytes| {
+            if (json) try writeLine(out, bytes) else try writeInfoText(arena, out, bytes);
+            return exit.ok;
+        },
+    }
+}
+
+/// Runs `fx session status TEXT` and returns the exit code: the bridge shows
+/// `text`, cleaned, as the command's status line, and empty clears it. It
+/// prints nothing on success.
+pub fn runSessionStatus(arena: Allocator, io: std.Io, err: *Writer, text: []const u8) !u8 {
+    return switch (try askSession(arena, io, err, .{ .status = text })) {
+        .exit => |code| code,
+        .answer => exit.ok,
+    };
+}
+
+/// What a question to the live session came to: the bytes of an `ok`
+/// answer, or the exit code after `err` said why.
+const SessionAnswer = union(enum) { answer: []const u8, exit: u8 };
+
+/// Sends `operation`, a context request, as the command's token, for `fx
+/// session <op>`. Allocates in `arena`.
+fn askSession(arena: Allocator, io: std.Io, err: *Writer, operation: wire.Operation) !SessionAnswer {
+    const verb = @tagName(operation);
+    const access = wire.commandAccess(clientTell()) orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const socket_path = access.socket_path;
+    const token = wire.parseToken(access.token_text) orelse return .{ .exit = try noToken(err, verb, access.token_name) };
+    const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.UnsupportedReply => return .{ .exit = try olderSession(err, verb) },
+        error.FxBusy => {
+            try err.print("fx session {s}: fx did not answer within ", .{verb});
+            try capability_mod.formatWait(capability_mod.roomWaitMs(), err);
+            try err.writeAll(": its queue of connections was full, or it stopped answering.\n");
+            return .{ .exit = exit.busy };
+        },
+        error.ConnectionLost, error.MalformedReply => {
+            try err.print("fx session {s}: the connection to fx was lost ({s}).\n", .{ verb, @errorName(e) });
+            return .{ .exit = exit.failed };
+        },
+        else => {
+            try err.print("fx session {s}: cannot reach fx ({s}). The command that asked has ended, or fx has exited.\n", .{ verb, @errorName(e) });
+            return .{ .exit = exit.unavailable };
+        },
+    };
+    switch (reply.header.status) {
+        .ok => return .{ .answer = reply.bytes },
+        .refused => {
+            // A session that does not know the op refuses it as malformed.
+            if (reply.header.reason == .malformed) return .{ .exit = try olderSession(err, verb) };
+            try err.print("fx session {s}: ", .{verb});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return .{ .exit = if (reply.header.reason == .busy) exit.busy else exit.unavailable };
+        },
+        .failed, .denied, .tool_error => {
+            try err.print("fx session {s}: ", .{verb});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return .{ .exit = exit.failed };
+        },
+    }
+}
+
+fn sessionUnavailable(err: *Writer, verb: []const u8) !u8 {
+    try err.print("fx session {s}: no live fx session to ask. It works only in a command that fx's shell tool runs, until that command ends.\n", .{verb});
+    return exit.unavailable;
+}
+
+fn olderSession(err: *Writer, verb: []const u8) !u8 {
+    try err.print("fx session {s}: the running fx session is older and cannot answer {s}. Run the fx that started the session, or restart the session with this one.\n", .{ verb, verb });
+    return exit.unavailable;
+}
+
+/// `info`'s answer as one `key: value` line per field, in the bridge's order:
+/// a list joined by commas, an object as `key=value` pairs, and null as
+/// `none`. Text that is not a JSON object shows as it is, made safe.
+fn writeInfoText(arena: Allocator, out: *Writer, bytes: []const u8) !void {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return writeTerminalSafeLine(arena, out, bytes);
+    if (value != .object) return writeTerminalSafeLine(arena, out, bytes);
+    var it = value.object.iterator();
+    while (it.next()) |entry| {
+        try out.print("{f}: ", .{text_utils.terminalSafe(entry.key_ptr.*)});
+        switch (entry.value_ptr.*) {
+            .array => |items| for (items.items, 0..) |item, index| {
+                if (index > 0) try out.writeAll(", ");
+                try writeInfoScalar(out, item);
+            },
+            .object => |fields| {
+                var fields_it = fields.iterator();
+                var first = true;
+                while (fields_it.next()) |field| : (first = false) {
+                    if (!first) try out.writeAll(", ");
+                    try out.print("{f}=", .{text_utils.terminalSafe(field.key_ptr.*)});
+                    try writeInfoScalar(out, field.value_ptr.*);
+                }
+            },
+            else => |scalar| try writeInfoScalar(out, scalar),
+        }
+        try out.writeByte('\n');
+    }
+}
+
+fn writeInfoScalar(out: *Writer, value: std.json.Value) !void {
+    switch (value) {
+        .null => try out.writeAll("none"),
+        .string => |text| try out.print("{f}", .{text_utils.terminalSafe(text)}),
+        .integer => |n| try out.print("{d}", .{n}),
+        .bool => |b| try out.writeAll(if (b) "true" else "false"),
+        .float => |f| try out.print("{d}", .{f}),
+        .number_string => |text| try out.print("{f}", .{text_utils.terminalSafe(text)}),
+        .array, .object => try out.writeAll("..."),
+    }
 }
 
 /// Shows the bridge's reply: the data on `out`, anything else on `err`.
@@ -383,7 +519,7 @@ const max_hint_value_bytes = 32;
 /// One line saying how big a result is and how it is shaped: types, keys,
 /// and counts. The only values it shows are those of short text fields that
 /// repeat across a list's items, such as a status. Allocates in `arena`.
-pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     if (bytes.len == 0) return "wrote 0 bytes";
     // Checked before the parse: a result this deep would cost a parse of every level, and its shape is not shown past the walk's cap anyway.
     if (json_depth.exceedsDepth(bytes, server_json_depth.max_server_json_depth)) {
@@ -483,6 +619,22 @@ fn repeatedValues(items: []const std.json.Value, key: []const u8, out: *[max_hin
     return out[0..distinct];
 }
 
+/// The names a client reads its command's access from: `FX_SOCKET` and
+/// `FX_TOKEN` too only while the `child_cooperation` experiment is on, as
+/// fx gives them (`child_env.givenBridgeNames`).
+fn clientTell() @import("../child_env/child_env.zig").Tell {
+    return .{ .identity = experiments.on(.child_cooperation) };
+}
+
+/// The command's socket is set, but its token, `token_name`, is missing or
+/// is no token fx gave: for `fx session <verb>`, or `fx mcp call` when `verb`
+/// is null.
+fn noToken(err: *Writer, verb: ?[]const u8, token_name: []const u8) !u8 {
+    if (verb) |name| try err.print("fx session {s}: ", .{name}) else try err.writeAll("fx mcp call: ");
+    try err.print("{s} is missing or is not a token fx gave this command. It works only in a command that fx's shell tool runs, until that command ends.\n", .{token_name});
+    return exit.unavailable;
+}
+
 fn unavailable(err: *Writer) !u8 {
     try err.writeAll("fx mcp call: no running fx shell command to reach. It works only in a command that fx's shell tool runs, until that command ends.\n");
     return exit.unavailable;
@@ -523,7 +675,7 @@ test "fx mcp call outside a shell command reports it is unavailable" {
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
     var err: std.Io.Writer.Allocating = .init(arena_state.allocator());
-    if (io_mod.getenv(wire.socket_env) != null) return error.SkipZigTest;
+    if (wire.commandAccess(.{ .identity = true }) != null) return error.SkipZigTest;
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = null } }));
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
     try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell command") != null);
@@ -883,6 +1035,49 @@ test "a socket that a killed fx left behind fails at once as unavailable, not bu
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expectError(error.ConnectionRefused, connect(io, paths.socket, 5_000));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+}
+
+test "the live file counts only as a regular file read through no link, so a link or a FIFO in its place counts as running, at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    // No live file: the fx that made the socket stopped cleanly.
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // A live file no one locks: that fx was killed.
+    (try cwd.createFile(io, paths.live, .{})).close(io);
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // Locked: that fx runs.
+    {
+        const held = try cwd.openFile(io, paths.live, .{ .lock = .exclusive });
+        defer held.close(io);
+        try std.testing.expect(bridgeRuns(io, paths.socket));
+    }
+    try cwd.deleteFile(io, paths.live);
+
+    // No fx makes a link there, so it cannot tell, though the file it names has no lock.
+    const target = try std.testing.allocator.print("{s}/target", .{paths.dir});
+    defer std.testing.allocator.free(target);
+    (try cwd.createFile(io, target, .{})).close(io);
+    try cwd.symLink(io, target, paths.live, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // A bridge's own live file has one name, so a second name of a file that
+    // no fx locks cannot tell either, as the socket sweep counts it.
+    try cwd.hardLink(target, cwd, paths.live, io, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // No process writes the FIFO, so an open that reads it would never return.
+    const fifo = try std.testing.allocator.dupeSentinel(u8, paths.live, 0);
+    defer std.testing.allocator.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo, 0o600));
+    try std.testing.expect(bridgeRuns(io, paths.socket));
 }
 
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {

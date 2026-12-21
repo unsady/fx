@@ -36,6 +36,30 @@ const unheld_approval_feedback = "fx could not hold this request for your parent
 /// `src/core/app/app_render_runtime.zig`).
 pub const unshown_approval_feedback = "fx could not show this request, so it was refused.";
 
+/// The permission mode child `child_id`'s tool calls are decided in now, as
+/// `resolveLiveToolActionFor` resolves it, so its hooks report the mode its
+/// actions run under. Keeps nothing in `alloc`.
+pub fn livePermissionModeFor(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    alloc: Allocator,
+) !types.PermissionMode {
+    return resolver.liveMode(alloc, child_id, user_mode);
+}
+
+fn liveSnapshot(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    alloc: Allocator,
+) !authority_mod.Snapshot {
+    return if (user_mode) |mode|
+        try resolver.resolveForUser(alloc, child_id, mode)
+    else
+        try resolver.resolve(alloc, child_id);
+}
+
 /// Decides one tool call against a subagent's live authority, resolved fresh
 /// from `resolver` for `child_id`. The child engine and child agents both use
 /// it, so a subagent is held to its admission's tools and integrations
@@ -52,10 +76,7 @@ pub fn resolveLiveToolActionFor(
     target: []const u8,
     target_kind: tool_dispatch.PermissionTargetKind,
 ) !runtime_deps.ResolvedLiveToolAuthority {
-    const snapshot = if (user_mode) |mode|
-        try resolver.resolveForUser(alloc, child_id, mode)
-    else
-        try resolver.resolve(alloc, child_id);
+    const snapshot = try liveSnapshot(resolver, child_id, user_mode, alloc);
     const decision = try authority_mod.decideToolAuthority(
         alloc,
         snapshot.view(),
@@ -214,7 +235,7 @@ pub const Services = struct {
     }
 };
 
-pub const CommitError = error{
+const CommitError = error{
     OutOfMemory,
     InvalidWorkId,
     TurnAlreadyCommitted,
@@ -349,13 +370,18 @@ pub const TurnContext = struct {
     /// hears that the child waits on it. Null when nothing listens.
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
+    /// A person answers the prompts at the tree's root (`Owner.person_at_root`).
+    person_at_root: bool = false,
     live_metrics: ?*live_metrics.LiveMetrics = null,
-    /// The flag that a stop, a cancel, or a close of this turn's work sets,
-    /// never a shutdown. No turn's start clears it, as each clears the
-    /// worker's own. The child's log keeps the cancel by it (D108). Borrowed
-    /// from the work's slot, which outlives the turn and the child's session;
-    /// null where no slot owns the turn.
-    durable_cancel: ?*const std.atomic.Value(bool) = null,
+    /// The record in which a stop, a cancel, or a close of this turn's work
+    /// asks for the mark of turn `host_turn`, never a shutdown. The child's
+    /// log keeps the cancel by it (D108). Borrowed from the work's slot,
+    /// which outlives the turn and the child's session; null where no slot
+    /// owns the turn.
+    turn_marks: ?*session_adapter.TurnMarks = null,
+    /// This work's turn id in `turn_marks`: each work of the slot takes the
+    /// next (`Owner.markNext`).
+    host_turn: u64 = 0,
     /// This child's event queue, which only the main loop drains.
     /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
@@ -507,10 +533,6 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    pub fn managedExecutionRuntime(self: *TurnContext) *managed_execution.Runtime {
-        return &self.managed_executions;
-    }
-
     pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
 
     pub fn appendLiveEvent(
@@ -533,7 +555,13 @@ pub const TurnContext = struct {
     pub fn liveToolAuthorityProvider(
         self: *TurnContext,
     ) runtime_deps.LiveToolAuthorityProvider {
-        return .{ .context = self, .resolve_fn = resolveLiveToolAction };
+        return .{ .context = self, .resolve_fn = resolveLiveToolAction, .permission_mode_fn = livePermissionMode };
+    }
+
+    fn livePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
+        const self: *TurnContext = @ptrCast(@alignCast(raw));
+        const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
+        return livePermissionModeFor(resolver, self.child_id orelse return error.ChildNotAttached, null, alloc);
     }
 
     pub fn toolActivityRecorder(self: *TurnContext) runtime_deps.ToolActivityRecorder {
@@ -543,7 +571,7 @@ pub const TurnContext = struct {
     /// The parent answers, and its approval only runs the exact call through
     /// its own permission check (`tests/tla/subagent/ParentApproval.tla`).
     pub fn permissionPrompter(self: *TurnContext) permission_prompter.Prompter {
-        return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true };
+        return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true, .person_at_root = self.person_at_root };
     }
 
     fn requestChildPermission(
@@ -794,8 +822,9 @@ fn commitFailed(child: *session_adapter.Session, work_id: []const u8, stage: []c
 pub fn failureDiagnosticValue(code: []const u8, detail: []const u8) types.ModelFailureDiagnostic {
     const max_bytes = types.ModelFailureDiagnostic.max_bytes;
     const prefix = text_utils.utf8PrefixByBytes(code, max_bytes);
+    var detail_buffer: [max_bytes]u8 = undefined;
     const safe_detail = if (text_utils.isTerminalSafe(detail))
-        text_utils.utf8PrefixByBytes(detail, max_bytes -| prefix.len -| 2)
+        text_utils.cutOutsideLinks(detail_buffer[0..max_bytes -| prefix.len -| 2], detail)
     else
         "";
     if (safe_detail.len == 0) return types.ModelFailureDiagnostic.init(prefix);
@@ -820,6 +849,13 @@ test "subagent failure capture is bounded and keeps the first cause without allo
     try std.testing.expect(std.unicode.utf8ValidateSlice(long.view()));
     const unsafe = failureDiagnosticValue("provider_http_error", "unsafe\x1b[31m");
     try std.testing.expectEqualStrings("provider_http_error", unsafe.view());
+}
+
+test "a subagent failure diagnostic leaves out a link that its cut would split" {
+    const filler = text_utils.repeat("x", 200);
+    const detail = filler ++ " https://platform.openai.com/settings/organization/status-and-access then retry.";
+    const diagnostic = failureDiagnosticValue("provider_http_error", detail);
+    try std.testing.expectEqualStrings("provider_http_error: " ++ filler ++ "...", diagnostic.view());
 }
 
 test "a subagent's tool calls are decided against its admission, whichever engine runs its turn" {
@@ -889,7 +925,7 @@ test "a subagent's tool calls are decided against its admission, whichever engin
     );
 }
 
-test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+test "resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
     const alloc = std.testing.allocator;
     const Host = struct {
         var current_rules: []types.PermissionRule = &.{};
@@ -1467,4 +1503,43 @@ test "a subagent's approval offer records the shell epoch it was made under" {
     const grant = offeredChildGrant("run_command", "npm test");
     try std.testing.expectEqual(@as(u64, 1), grant.shell_epoch);
     try std.testing.expectEqualStrings("npm test", grant.target_path);
+}
+
+test "a child's live permission mode is read without a leak and follows its parent, its screen, and a typed turn" {
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(alloc, &.{ "read_file", "write_file" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+        fn parentMode(context: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const mode: *const ?types.PermissionMode = @ptrCast(@alignCast(context.?));
+            return mode.*;
+        }
+    };
+    // std.testing.allocator, so a snapshot the lookup left behind fails the test.
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "look"), .permission_mode = .ask, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "child", work);
+    try parent.stateStore().save(alloc, registry);
+
+    var parent_mode: ?types.PermissionMode = .auto;
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .context = &parent_mode, .resolve_fn = Host.resolve, .parent_permission_mode_fn = Host.parentMode },
+    };
+
+    try std.testing.expectEqual(types.PermissionMode.auto, try livePermissionModeFor(&resolver, "child", null, alloc));
+    // Where the host can't say the parent's mode, a typed turn keeps the user's
+    // and the work keeps the mode it was sent under.
+    parent_mode = null;
+    try std.testing.expectEqual(types.PermissionMode.yolo, try livePermissionModeFor(&resolver, "child", .yolo, alloc));
+    try std.testing.expectEqual(types.PermissionMode.ask, try livePermissionModeFor(&resolver, "child", null, alloc));
+    try std.testing.expectError(error.ChildNotAttached, livePermissionModeFor(&resolver, "missing", null, alloc));
 }

@@ -117,7 +117,7 @@
         "invariant": "NoRewriteOfMisspelled"
       }
     ],
-    "repair": []
+    "repair": ["ConfigEdit.reload.cfg"]
   },
   {
     "module": "McpRules",
@@ -163,6 +163,16 @@
     "smoke": "HostSwap.cfg",
     "stress": "HostSwap.stress.cfg",
     "findings": [],
+    "repair": []
+  },
+  {
+    "module": "MenuSelection",
+    "smoke": "MenuSelection.cfg",
+    "stress": "MenuSelection.stress.cfg",
+    "findings": [
+      { "config": "MenuSelection.findings-current.cfg", "invariant": "SearchNeverPicksChoice" },
+      { "config": "MenuSelection.findings-index.cfg", "invariant": "SearchNeverPicksChoice" }
+    ],
     "repair": []
   }
 ]

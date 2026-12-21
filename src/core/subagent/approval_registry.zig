@@ -20,7 +20,7 @@ pub const Error = error{
     WrongChild,
 };
 
-pub const ResolveResult = enum { accepted, rejected };
+const ResolveResult = enum { accepted, rejected };
 
 pub const WorkerRoute = struct {
     context: *anyopaque,
@@ -88,7 +88,7 @@ const Binding = struct {
     }
 };
 
-pub const PendingRequest = struct {
+const PendingRequest = struct {
     request_id: []u8,
     child_id: []u8,
     request: permission_request.OwnedPermissionRequest,
@@ -342,6 +342,20 @@ pub const Registry = struct {
         child_id: []const u8,
         decision: types.ToolPermissionDecision,
         feedback: ?[]const u8,
+        now_ms: i64,
+    ) Error!ResolveResult {
+        return self.resolveWithReason(request_id, child_id, decision, feedback, null, now_ms);
+    }
+
+    /// Resolves `request_id` for `child_id` with an optional explicit
+    /// `denial_reason` when `decision == .deny` (for example `.parent_denied`).
+    pub fn resolveWithReason(
+        self: *Registry,
+        request_id: []const u8,
+        child_id: []const u8,
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]const u8,
+        denial_reason: ?types.ToolPermissionDenialReason,
         _: i64,
     ) Error!ResolveResult {
         const owned_feedback = if (feedback) |value|
@@ -365,7 +379,7 @@ pub const Registry = struct {
             self.mutex.unlock(io_mod.getIo());
             return error.WrongChild;
         }
-        return self.resolveIndexLocked(index, decision, owned_feedback, &feedback_owned);
+        return self.resolveIndexLocked(index, decision, owned_feedback, &feedback_owned, denial_reason);
     }
 
     /// Removes binding `index` and submits `decision` to its worker. The
@@ -377,6 +391,7 @@ pub const Registry = struct {
         decision: types.ToolPermissionDecision,
         owned_feedback: ?[]u8,
         feedback_owned: *bool,
+        denial_reason: ?types.ToolPermissionDenialReason,
     ) Error!ResolveResult {
         const binding = &self.bindings.items[index];
         if (!binding.worker.pin()) {
@@ -398,10 +413,11 @@ pub const Registry = struct {
 
         const submission = removed.worker.submit(
             removed.worker_request_id,
-            permission_request.OwnedPermissionResponse.init(
+            permission_request.OwnedPermissionResponse.initWithReason(
                 self.alloc,
                 decision,
                 owned_feedback,
+                denial_reason,
             ),
             .{ .context = self, .commit_fn = commitNoop },
         ) catch |err| {
@@ -442,6 +458,18 @@ pub const Registry = struct {
         self.notePendingChangeLocked();
         self.mutex.unlock(io_mod.getIo());
         removed.deinit(self.alloc);
+    }
+
+    /// Whether `child_id`'s worker request `worker_request_id` still waits
+    /// here with its note posted: its parent was told and has not answered.
+    pub fn waitsNoted(self: *Registry, child_id: []const u8, worker_request_id: u64) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.bindings.items) |binding| {
+            if (binding.worker_request_id != worker_request_id or !std.mem.eql(u8, binding.child_id, child_id)) continue;
+            return binding.noted;
+        }
+        return false;
     }
 
     /// Whether this root has at least one request waiting and every one of
@@ -487,7 +515,7 @@ pub const Registry = struct {
                 break;
             };
             var feedback_owned = true;
-            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_unanswered) catch |err| {
                 // R3.8: the refusal stopped after `counts`; name the rest.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
                 break;
@@ -538,7 +566,7 @@ pub const Registry = struct {
                 break;
             };
             var feedback_owned = true;
-            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_denied) catch |err| {
                 debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
                 break;
             };
@@ -702,6 +730,22 @@ test "approval identity is deterministic" {
         stableApprovalId("child", "work", prepared),
         stableApprovalId("child", "work", prepared),
     );
+}
+
+test "a command approval's identity and grant target keep the bytes an earlier fx gave them" {
+    const command_environment = @import("../execution/command_environment.zig");
+    const alloc = std.testing.allocator;
+    // The approval command as fx wrote it before its display read in words.
+    const earlier = "# shell.run profile=user shell=/bin/bash\ntouch x";
+    const now = try command_environment.formatApprovalCommand(alloc, .{ .user = "/bin/bash" }, "touch x");
+    defer alloc.free(now);
+    // A child's grant targets the request's command, so the same bytes match it.
+    try std.testing.expectEqualStrings(earlier, now);
+    const label = "Running touch x";
+    const before = preparedRequestFingerprint(.{ .label = label, .command = earlier });
+    const after = preparedRequestFingerprint(.{ .label = label, .command = now });
+    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqual(stableApprovalId("child", "work", before), stableApprovalId("child", "work", after));
 }
 
 test "firstPendingForChild finds only that child's waiting request" {

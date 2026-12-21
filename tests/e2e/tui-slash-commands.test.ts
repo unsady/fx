@@ -141,7 +141,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       expect(["ask", "auto"]).toContain(panel.fields.Mode);
       expect(panel.labels.indexOf("Change mode")).toBeGreaterThan(panel.labels.indexOf("Mode"));
       expect(panel.fields["Change mode"]).toBe("/permissions ask, auto, full-access, or reset");
-      expect(await session.captureFullScrollback()).not.toContain("* permissions:");
+      expect(await session.captureFullScrollback()).not.toContain("» permissions:");
 
       await session.sendLiteral("composer-still-usable");
       const pane = await session.waitForText("composer-still-usable", 5_000);
@@ -288,7 +288,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       const { stderrPath } = await launchShortTerminal("answer");
 
       await session!.sendText("slow question");
-      await session!.waitForText("Thinking", 10_000);
+      await session!.waitForText("Working", 10_000);
       await session!.sendText("/status");
       await waitForStatusPanel(session!, 5_000, (shown) => shown.labels[0] === "Session");
       held.release("FIRST_ANSWER_LINE\n\nSECOND_ANSWER_LINE\n\nTHIRD_ANSWER_LINE");

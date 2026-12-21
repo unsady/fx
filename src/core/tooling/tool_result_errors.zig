@@ -3,12 +3,14 @@ const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const error_words = @import("../shared/error_words.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const DetailValue = union(enum) {
+const DetailValue = union(enum) {
     string: []const u8,
     /// A URL as `url_reader.writeDisplay` already shows it. It is written as
     /// it is: a `maskSecrets` pass would cut its tail after a credential key
@@ -24,7 +26,7 @@ pub const Detail = struct {
     value: DetailValue,
 };
 
-pub const ExecutionFailure = struct {
+const ExecutionFailure = struct {
     tool_name: []const u8,
     message: []const u8,
     details: []const Detail = &.{},
@@ -41,7 +43,7 @@ pub const TerminalActionFieldCorrection = struct {
     conflicts: []const TerminalActionFieldConflict,
 };
 
-pub const TerminalActionFieldCorrectionView = struct {
+const TerminalActionFieldCorrectionView = struct {
     invalid_field_count: usize,
 };
 
@@ -153,7 +155,7 @@ pub fn inspectTerminalActionFieldCorrection(
     };
 }
 
-pub const ToolOutputClassification = enum {
+const ToolOutputClassification = enum {
     structured_tool_execution_failed,
     active_legacy_tool_failure,
     adapter_semantic_failure,
@@ -170,7 +172,7 @@ const adapter_semantic_failure_prefixes = [_][]const u8{
 
 pub fn toolPermissionDeniedJson(alloc: Allocator, tool_name: []const u8, reason: types.ToolPermissionDenialReason) Allocator.Error![]u8 {
     switch (reason) {
-        .user_denied, .auto_denied, .policy_denied, .permission_required => {},
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => {},
         .review_caution, .review_evidence_incomplete, .review_unavailable => unreachable,
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -196,7 +198,7 @@ pub fn toolReviewHeldJson(
 ) Allocator.Error![]u8 {
     switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => {},
-        .user_denied, .auto_denied, .policy_denied, .permission_required => unreachable,
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => unreachable,
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -242,7 +244,7 @@ pub fn permissionDenialText(
 ) Allocator.Error![]const u8 {
     const held = switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => true,
-        .user_denied, .auto_denied, .policy_denied, .permission_required => false,
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => false,
     };
     const message = if (held) heldMessage(tool_name, reason, review_cause) else permissionDeniedMessage(tool_name, reason);
     const suggestion = if (held) heldSuggestion(reason, review_cause) else permissionDeniedSuggestion(reason);
@@ -250,12 +252,8 @@ pub fn permissionDenialText(
         try alloc.print("{s}: {s} {s}", .{ message, advice.?, suggestion })
     else
         try alloc.print("{s}. {s}", .{ message, suggestion });
-    const masked = text_utils.maskSecrets(alloc, text) catch {
-        alloc.free(text);
-        return error.OutOfMemory;
-    };
-    if (masked.ptr != text.ptr) alloc.free(text);
-    return masked;
+    defer alloc.free(text);
+    return url_reader.maskForDisplayOwned(alloc, text);
 }
 
 /// Whether a held review failed because the reviewer's reply was malformed.
@@ -303,6 +301,8 @@ fn heldSuggestion(
 fn permissionDeniedMessage(tool_name: []const u8, reason: types.ToolPermissionDenialReason) []const u8 {
     return switch (reason) {
         .user_denied => "Permission denied by user",
+        .parent_denied => "Permission denied by parent agent",
+        .parent_unanswered => "Permission denied because the parent agent did not answer",
         .auto_denied => "Blocked by automatic safety policy",
         .review_caution => "Action held after safety review",
         .review_evidence_incomplete => "Safety review evidence incomplete; action held",
@@ -327,6 +327,8 @@ fn permissionDeniedSuggestion(
 ) []const u8 {
     return switch (reason) {
         .user_denied => "The tool did not run. Do not retry unchanged; explain the denial or use a safer allowed alternative.",
+        .parent_denied => "The tool did not run. Do not retry unchanged; follow the parent's denial reason or use a different allowed action.",
+        .parent_unanswered => "The tool did not run because the parent agent did not answer the approval request. Explain the blocker or continue without this action.",
         .auto_denied => "The tool did not run. This is a legacy automatic denial; choose a materially different safe action or explain the blocker.",
         .review_caution => "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.",
         .review_evidence_incomplete => "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.",
@@ -376,7 +378,7 @@ pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenia
     ) orelse return null;
     const review_reason = switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => true,
-        .user_denied, .auto_denied, .policy_denied, .permission_required => false,
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => false,
     };
     if (review_held != review_reason) return null;
     return reason;
@@ -423,6 +425,41 @@ pub fn formatToolExecutionErrorJson(
         .details = &details,
         .suggestion = executionErrorSuggestion(err),
     });
+}
+
+/// Why a tool call failed, as a sentence a person reads, for a failure whose
+/// model text names the error: never the error's own name
+/// (`error_words`). The caller owns the result.
+fn personText(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
+    const text = try alloc.print("{f}.", .{error_words.of(err)});
+    if (!std.mem.startsWith(u8, text, "fx ")) text[0] = std.ascii.toUpper(text[0]);
+    return text;
+}
+
+/// A failure that gives the model `model_text`, which names `err`, and a
+/// person `personText(err)`. Takes ownership of `model_text`.
+pub fn failureForError(ctx: tool_dispatch.DispatchContext, model_text: []u8, err: anyerror) Allocator.Error!tool_dispatch.ToolResult {
+    const person = personText(ctx.allocator, err) catch |text_err| {
+        ctx.allocator.free(model_text);
+        return text_err;
+    };
+    tool_dispatch.recordFailureDisplayOutput(ctx, person);
+    return .{ .failure = model_text };
+}
+
+test "a failure a person reads says why in words, and the model's text keeps the error's name" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.ResultHandleNotFound, error.SomethingNoOneNamed }) |err| {
+        const text = try personText(alloc, err);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, @errorName(err)) == null);
+    }
+    var display: ?[]u8 = null;
+    defer if (display) |text| alloc.free(text);
+    const result = try failureForError(.{ .allocator = alloc, .display_output_sink = &display }, try alloc.dupe(u8, "skill failed: FileNotFound"), error.FileNotFound);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("skill failed: FileNotFound", result.failure);
+    try std.testing.expectEqualStrings("The file was not found.", display.?);
 }
 
 pub fn executionErrorMessage(err: anyerror) ?[]const u8 {
@@ -552,7 +589,7 @@ pub fn isToolOutputError(output: []const u8) bool {
     };
 }
 
-pub fn classifyToolOutput(output: []const u8) ToolOutputClassification {
+fn classifyToolOutput(output: []const u8) ToolOutputClassification {
     if (isToolErrorOutputType(output, "tool_execution_failed")) {
         return .structured_tool_execution_failed;
     }
@@ -599,8 +636,8 @@ fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue
 }
 
 fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []const u8) !void {
-    const masked = try text_utils.maskSecrets(alloc, value);
-    defer if (masked.ptr != value.ptr) alloc.free(masked);
+    const masked = try url_reader.maskForDisplayOwned(alloc, value);
+    defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }
 
@@ -633,6 +670,30 @@ test "tool permission denied JSON carries stable fields only" {
     try std.testing.expect(error_obj.get("denied").?.bool);
     try std.testing.expectEqualStrings("The tool did not run. Do not retry unchanged; explain the denial or use a safer allowed alternative.", error_obj.get("suggestion").?.string);
     try std.testing.expect(isToolPermissionDeniedOutput(payload));
+}
+
+test "parent_denied and parent_unanswered tool permission denied JSON report real cause" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        reason: types.ToolPermissionDenialReason,
+        tag: []const u8,
+        message: []const u8,
+    }{
+        .{ .reason = .parent_denied, .tag = "parent_denied", .message = "Permission denied by parent agent" },
+        .{ .reason = .parent_unanswered, .tag = "parent_unanswered", .message = "Permission denied because the parent agent did not answer" },
+    };
+    for (cases) |case| {
+        const payload = try toolPermissionDeniedJson(alloc, "write_file", case.reason);
+        defer alloc.free(payload);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("tool_permission_denied", err_obj.get("type").?.string);
+        try std.testing.expectEqualStrings(case.tag, err_obj.get("reason").?.string);
+        try std.testing.expectEqualStrings(case.message, err_obj.get("message").?.string);
+        try std.testing.expect(isToolPermissionDeniedOutput(payload));
+        try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, case.reason), toolPermissionDenialReason(payload));
+    }
 }
 
 test "review response errors distinguish invalid decisions from unavailable transport" {
@@ -775,6 +836,19 @@ test "denial text says why a tool did not run and what to change" {
         defer alloc.free(text);
         try std.testing.expectEqualStrings(case.expected, text);
     }
+}
+
+test "a denial's advice and a failure's details hide a key that a cut marker ends" {
+    const alloc = std.testing.allocator;
+    const text = try permissionDenialText(alloc, "run_command", .review_caution, "It sends ghp_SplitValue123456... out.", null);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "SplitValue") == null);
+    try std.testing.expect(std.mem.find(u8, text, "[redacted]...") != null);
+
+    const details = [_]Detail{.{ .name = "field", .value = .{ .string = "\x1b(0sk-proj-abc..." } }};
+    const body = try toolExecutionFailureJson(alloc, .{ .tool_name = "glob_files", .message = "glob_files failed", .details = &details });
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "sk-proj") == null);
 }
 
 test "tool permission denied JSON explains policy and headless blockers" {

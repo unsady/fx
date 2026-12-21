@@ -5,6 +5,9 @@ const auto_compact_percent = @import("auto_compact_percent.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const child_env = @import("../child_env/child_env.zig");
+const error_words = @import("../shared/error_words.zig");
+const experiment_build = @import("experiment_build.zig");
 const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -28,6 +31,7 @@ const model_preferences = @import("model_preferences.zig");
 const configured_provider = @import("configured_provider.zig");
 const update_target = @import("../upgrade/update_target.zig");
 pub const context_limits = @import("context_limits.zig");
+const fast_talker = @import("fast_talker.zig");
 pub const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
@@ -64,8 +68,9 @@ pub const Settings = struct {
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
-    /// Share of usable input, 10 to 80 percent, at which automatic
-    /// compaction starts. Profile-only.
+    /// Share of the usable input that the instructions and tools leave, 10
+    /// to 80 percent, that the conversation fills when automatic compaction
+    /// starts. Profile-only.
     auto_compact_percent: ?u8 = null,
     context_limits: context_limits.Overrides = .{},
     /// Where built-in tools are offered, by tool. Profile-only.
@@ -73,6 +78,9 @@ pub const Settings = struct {
     /// Personal key shortcuts, heap-owned and freed in deinit. Profile-only;
     /// null when the profile sets none, so an unset profile costs one pointer.
     shortcuts: ?*shortcut_rules.Map = null,
+    /// The Fast Talker's model and effort for each provider, for live steering
+    /// v2. Profile top level only.
+    fast_talker: fast_talker.Settings = .{},
     /// The `shortcuts` entry that failed to parse, such as `shortcuts.ctrl+2.model`,
     /// owned. The rest of the profile still loads; the detailed loader reports it.
     shortcut_problem: ?[]u8 = null,
@@ -123,11 +131,23 @@ pub const Settings = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, profile-only: offer the monitor tool.
     experimental_monitor: ?bool = null,
+    /// `experimental.intercom`, read only from the profile's top level, so
+    /// neither `.fx.json` nor a workspace entry changes it.
+    experimental_intercom: ?bool = null,
+    /// `experimental.intercom` held a value that isn't true or false. fx
+    /// ignores it alone and loads the rest; the detailed loader reports it.
+    intercom_ignored: ?IgnoredValue = null,
+    /// `experimental.respond_style_short`, profile-only: add "simple" to each request.
+    experimental_respond_style_short: ?bool = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
     /// Owned absolute directories whose contents symlinked skills may resolve
     /// into. Profile-only; a later layer replaces the whole list. Freed in deinit.
     skill_symlink_authorities: ?[][]u8 = null,
+    /// Owned variable names that the agent's commands keep while the
+    /// `remove_env_secrets` experiment removes the others. Profile and
+    /// workspace only; a later layer replaces the whole list. Freed in deinit.
+    env_allow: ?[][]u8 = null,
 
     /// Hands a parse problem to the caller, who then owns its key.
     fn takeShortcutProblem(self: *Settings) ?[]u8 {
@@ -139,7 +159,9 @@ pub const Settings = struct {
     pub fn deinit(self: *Settings, alloc: Allocator) void {
         if (self.shortcuts) |map| alloc.destroy(map);
         if (self.shortcut_problem) |key| alloc.free(key);
+        self.fast_talker.deinit(alloc);
         if (self.skill_symlink_authorities) |paths| freeStringSlice(alloc, paths);
+        if (self.env_allow) |names| freeStringSlice(alloc, names);
         self.models.deinit(alloc);
         if (self.providers) |*providers| providers.deinit(alloc);
         self.permission_rules.deinit(alloc);
@@ -152,7 +174,7 @@ pub const Settings = struct {
     }
 };
 
-pub const ProjectMcpChoiceLoad = struct {
+const ProjectMcpChoiceLoad = struct {
     choices: project_config.ProjectMcpChoices = .{},
     diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
 
@@ -214,7 +236,57 @@ pub const ConfigSources = struct {
     theme: ConfigSource = .compiled_default,
 };
 
-pub const ProviderModelSources = struct {
+/// How the loader used one settings layer in a run, as it decided while
+/// merging (`mergeDetailedSettingsLayer`).
+const LayerUse = enum {
+    /// Not merged: absent, unreadable, or refused with nothing salvaged.
+    none,
+    /// Merged whole.
+    merged,
+    /// Refused, but its provider routing was salvaged (`salvageProviderRouting`):
+    /// only the keys in `salvaged_routing_keys` came from it.
+    routing_only,
+};
+
+/// The loader's decision for each settings layer of a run.
+pub const LayerUses = struct {
+    user_global: LayerUse = .none,
+    user_workspace: LayerUse = .none,
+    project: LayerUse = .none,
+
+    pub const all_merged: LayerUses = .{ .user_global = .merged, .user_workspace = .merged, .project = .merged };
+
+    fn record(self: *LayerUses, source: ConfigSource, use: LayerUse) void {
+        switch (source) {
+            .user_global => self.user_global = use,
+            .user_workspace => self.user_workspace = use,
+            .project => self.project = use,
+            .compiled_default, .process_override => {},
+        }
+    }
+
+    /// Whether the run took `key` from layer `source`'s file text, as the
+    /// loader merged it: a layer merged whole gives each key it reads, and a
+    /// salvaged one only its provider routing.
+    pub fn sets(self: LayerUses, source: ConfigSource, key: []const u8) bool {
+        const use = switch (source) {
+            .user_global => self.user_global,
+            .user_workspace => self.user_workspace,
+            .project => self.project,
+            .compiled_default, .process_override => return true,
+        };
+        if (source == .user_workspace and !workspaceEntrySets(key)) return false;
+        return switch (use) {
+            .none => false,
+            .merged => true,
+            .routing_only => for (salvaged_routing_keys) |salvaged| {
+                if (std.mem.eql(u8, key, salvaged)) break true;
+            } else false,
+        };
+    }
+};
+
+const ProviderModelSources = struct {
     const Entry = struct { provider: model_provider.NameKey, source: ConfigSource };
     entries: [model_preferences.max_preferences]?Entry = @splat(null),
 
@@ -225,7 +297,7 @@ pub const ProviderModelSources = struct {
         return .compiled_default;
     }
 
-    pub fn set(self: *ProviderModelSources, provider: model_provider.NameKey, source: ConfigSource) !void {
+    fn set(self: *ProviderModelSources, provider: model_provider.NameKey, source: ConfigSource) !void {
         for (&self.entries) |*entry| {
             if (entry.*) |*value| {
                 if (!value.provider.eqlName(provider.label())) continue;
@@ -272,9 +344,15 @@ pub const ConfigDiagnosticCause = enum {
     retired_skill_match_fuzzy,
     invalid_context_limits,
     invalid_tool_placement,
+    /// The profile keeps a `tool_placement` value in an older word, such as
+    /// `toolbox`. fx reads it as the new word forever; `message` is the note.
+    older_tool_placement_words,
     invalid_shortcuts,
+    /// `experimental.intercom` isn't true or false; fx ignores it alone.
+    invalid_intercom,
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
+    invalid_env_allow,
     /// An `FX_*` variable holds a value startup refuses, one cause for each
     /// `types.RefusedEnvOverride`, named after it (`refusedCause`).
     invalid_ultrafast_mode_override,
@@ -299,6 +377,43 @@ pub const ConfigDiagnostic = struct {
 
     pub fn reportAtStartup(self: ConfigDiagnostic) bool {
         return self.cause != .legacy_workspace_preferences and self.note() == null;
+    }
+
+    /// Whether startup ignores the whole settings file for this cause.
+    pub fn ignoresFile(self: ConfigDiagnostic) bool {
+        return switch (self.cause) {
+            .malformed_settings,
+            .settings_too_large,
+            .durable_path_unsafe,
+            .private_state_permissions_unsupported,
+            .invalid_model_id,
+            .retired_skill_match_fuzzy,
+            .invalid_context_limits,
+            .invalid_tool_placement,
+            .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
+            => true,
+            .invalid_additional_directories,
+            .invalid_shortcuts,
+            .invalid_intercom,
+            .older_tool_placement_words,
+            .ignored_project_user_only_setting,
+            .legacy_workspace_preferences,
+            .manual_backup_available,
+            .private_state_permissions_tightened,
+            .reserved_provider_id,
+            .mod_provider_problem,
+            .unsupported_proxy,
+            .refused_gateway_base_url,
+            .invalid_ultrafast_mode_override,
+            .invalid_provider_order_override,
+            .invalid_provider_strict_override,
+            .invalid_review_model_override,
+            .invalid_permission_mode_override,
+            .invalid_max_agent_steps_override,
+            .invalid_auto_compact_percent_override,
+            => false,
+        };
     }
 
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
@@ -342,49 +457,101 @@ fn refusedCause(override: types.RefusedEnvOverride) ConfigDiagnosticCause {
     };
 }
 
-pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
-    if (diagnostic.cause == .reserved_provider_id) {
-        if (diagnostic.setting_key) |warning| try writer.print("; {s}", .{warning});
-        return;
+/// The settings file a diagnostic of `layer` is about, as a person writes it.
+pub fn diagnosticFile(layer: ConfigLayer) []const u8 {
+    return switch (layer) {
+        .user => profile_paths.displayText("~/.fx/settings.json"),
+        .project => ".fx.json",
+    };
+}
+
+/// One line that says in words what is wrong, and with which file or
+/// variable, as every surface shows a configuration problem.
+pub fn writeDiagnosticLine(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
+    if (diagnostic.refusedEnvOverride()) |override| {
+        return writer.print("{s} has a value fx can't use; it accepts {s}", .{ override.variable(), override.accepts() });
     }
-    if (diagnostic.setting_key) |key| try writer.print("; key={s}", .{key});
-    if (diagnostic.recovery_path) |path| try writer.print("; recovery={s}", .{path});
-    if (diagnostic.message) |msg| try writer.print("; {s}", .{msg});
-    if (diagnostic.cause == .retired_skill_match_fuzzy) {
-        try writer.writeAll("; remove skill_match_fuzzy; skills now load only through explicit invocation or toolbox open");
-    }
-    if (diagnostic.cause == .invalid_context_limits) {
-        try writer.writeAll("; context_limits keys must be documented limit names with a non-negative integer or \"off\" value");
-    }
-    if (diagnostic.cause == .invalid_tool_placement) {
-        try writer.writeAll("; tool_placement keys must be built-in tools that can move (" ++ tool_placement.movable_list ++ ") with the value \"toolbox\" or \"direct\"");
-    }
-    if (diagnostic.cause == .invalid_shortcuts) {
-        try writer.print("; the shortcuts map is ignored; other settings still load; bind each key to a command or a model preset (see fx config schema); at most {d} shortcuts", .{shortcut_rules.max_entries});
-    }
-    if (diagnostic.cause == .invalid_additional_directories) {
-        try writer.print(
-            "; additional_directories must be an array of at most {d} unique absolute directory paths for the current primary workspace",
+    const file = diagnosticFile(diagnostic.layer);
+    try writer.print("{s}{s}: ", .{ file, if (diagnostic.ignoresFile()) " is ignored" else "" });
+    try writeDiagnosticProblem(writer, diagnostic);
+}
+
+fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
+    const key = text_utils.terminalSafe(diagnostic.setting_key orelse "");
+    switch (diagnostic.cause) {
+        .malformed_settings => try writer.writeAll("fx can't read it as settings"),
+        .settings_too_large => try writer.writeAll("it is too large to read"),
+        .durable_path_unsafe => try writer.writeAll("it is not a regular file"),
+        .private_state_permissions_unsupported => try writer.writeAll("fx can't keep it private to you on this file system"),
+        .private_state_permissions_tightened => try writer.writeAll(profile_paths.displayText("other users could write to ~/.fx, so fx took that access away")),
+        .invalid_model_id => try writer.writeAll("its model is not a model id fx can use"),
+        .ignored_project_user_only_setting => try writer.print("{f} is ignored, since only {s} can set it", .{ key, diagnosticFile(.user) }),
+        .legacy_workspace_preferences => try writer.writeAll("some preferences are under workspaces, where fx no longer reads them"),
+        .manual_backup_available => try writer.print("a backup you can restore is at {f}", .{text_utils.terminalSafe(diagnostic.recovery_path orelse "")}),
+        .retired_skill_match_fuzzy => try writer.writeAll("it sets skill_match_fuzzy, which fx no longer reads; remove it, since fx now loads a skill only when it is asked for by name"),
+        .invalid_context_limits => try writer.writeAll("each context_limits key must be one of " ++ context_limits.name_list ++ ", with a whole number of bytes or \"off\""),
+        .invalid_tool_placement => try writer.writeAll("each tool_placement key must be a built-in tool that can move (" ++ tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\""),
+        // Its message is the startup note, which says the same with the file's name.
+        .older_tool_placement_words => return writeOlderToolPlacementProblem(writer, key),
+        .invalid_shortcuts => {
+            try writer.writeAll("the shortcuts map is ignored, and other settings still load; ");
+            // The key names the problem, unless it names only the map.
+            if (diagnostic.setting_key) |problem| if (!std.mem.eql(u8, problem, "shortcuts")) try writer.print("{f}; ", .{key});
+            try writer.print("bind each key to a command or a model preset (see fx config schema), at most {d} shortcuts", .{shortcut_rules.max_entries});
+        },
+        .invalid_intercom => if (comptime experiment_build.included)
+            try writer.print("experimental.intercom is ignored, since {f} isn't true or false, so Intercom stays off; other settings still load", .{key}),
+        .invalid_additional_directories => try writer.print(
+            "additional_directories is ignored: it must be a list of at most {d} different absolute folder paths for this workspace",
             .{workspace_access.max_additional_directories},
-        );
-    }
-    if (diagnostic.cause == .invalid_skill_symlink_authorities) {
-        try writer.print(
-            "; skill_symlink_authorities must be an array of at most {d} absolute directory paths without .. components",
+        ),
+        .invalid_skill_symlink_authorities => try writer.print(
+            "skill_symlink_authorities must be a list of at most {d} absolute folder paths with no .. parts",
             .{max_skill_symlink_authorities},
-        );
+        ),
+        .invalid_env_allow => try writer.print(
+            "env_allow must be a list of at most {d} variable names (letters, digits, and _, not starting with a digit)",
+            .{max_env_allow},
+        ),
+        .reserved_provider_id => try writer.print("{f}", .{key}),
+        // Their message is the whole problem.
+        .mod_provider_problem, .unsupported_proxy, .refused_gateway_base_url => return writer.writeAll(diagnostic.message orelse ""),
+        .invalid_ultrafast_mode_override,
+        .invalid_provider_order_override,
+        .invalid_provider_strict_override,
+        .invalid_review_model_override,
+        .invalid_permission_mode_override,
+        .invalid_max_agent_steps_override,
+        .invalid_auto_compact_percent_override,
+        => try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()),
     }
-    if (diagnostic.refusedEnvOverride()) |override| try writer.print("; {s}", .{override.rule()});
+    if (diagnostic.message) |message| try writer.print("; {s}", .{message});
 }
 
 /// Upper bound on profile `skill_symlink_authorities` entries.
 const max_skill_symlink_authorities: usize = 32;
+
+/// Upper bound on `env_allow` entries.
+const max_env_allow: usize = 64;
+
+/// Profile safeguards that stable builds cannot enforce.
+const UnsupportedIsolation = struct {
+    hooks: bool = false,
+    sandbox_execution: bool = false,
+    remove_env_secrets: bool = false,
+
+    pub fn any(self: UnsupportedIsolation) bool {
+        return self.hooks or self.sandbox_execution or self.remove_env_secrets;
+    }
+};
 
 pub const DetailedSettings = struct {
     settings: Settings,
     diagnostics: []ConfigDiagnostic = &.{},
     model_source: ?ModelSource = null,
     sources: ConfigSources = .{},
+    /// How the loader used each settings layer.
+    layer_uses: LayerUses = .{},
     /// The provider the settings files name, bound to its connection, before
     /// `FX_PROVIDER`; null when they name none or one that does not bind.
     profile_provider: ?model_provider.ProviderId = null,
@@ -394,6 +561,7 @@ pub const DetailedSettings = struct {
     prompt_history_store_allowed: bool = true,
     additional_directories: ?[][]u8 = null,
     additional_directory_sources: ?[][]u8 = null,
+    unsupported_isolation: UnsupportedIsolation = .{},
 
     pub fn deinit(self: *DetailedSettings, alloc: Allocator) void {
         self.settings.deinit(alloc);
@@ -491,7 +659,7 @@ test "a run's model for a provider is its settings entry, else fx's default for 
 
 /// Why a run on `provider` has no model when nothing names one, or null when
 /// fx has a model of its own for it (`model_provider.hasDefaultModel`).
-pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
+fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
     if (model_provider.hasDefaultModel(provider)) return null;
     return switch (provider) {
         .codex => error.CodexModelNotSelected,
@@ -503,8 +671,9 @@ pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectio
 /// What fx says about a provider name that isn't built in and isn't defined
 /// under "providers". `fx provider` and `fx ask --provider` both print it.
 pub fn unknownProviderMessage(alloc: Allocator, name: []const u8) ![]u8 {
+    const suffix = if (experiment_build.included) " or an installed mod" else "";
     return alloc.print(
-        "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s} or an installed mod",
+        "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s}" ++ suffix,
         .{ name, profile_paths.displayText("~/.fx/settings.json") },
     );
 }
@@ -529,7 +698,18 @@ pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-fn resolve_provider_selection(settings: *Settings) !void {
+/// Whether a settings load picks the default provider, FX_PROVIDER over the
+/// settings' `provider`, or leaves it to a caller that chose the provider
+/// another way, such as `--provider`, or reads only the rest, such as
+/// `models`. A default that fails to bind refuses only a load that picks it,
+/// so a stale one never fails a run that does not use it.
+pub const DefaultProvider = enum { resolve, chosen_by_caller };
+
+fn resolve_provider_selection(settings: *Settings, default_provider: DefaultProvider) !void {
+    if (default_provider == .chosen_by_caller) {
+        settings.provider = null;
+        return;
+    }
     if (providerEnvOverride()) |raw| {
         settings.provider = model_provider.parse(raw) orelse return error.InvalidProviderValue;
     }
@@ -537,6 +717,14 @@ fn resolve_provider_selection(settings: *Settings) !void {
 }
 
 /// Reads profile-global and enabled-mod connection definitions. Caller owns the registry.
+/// The profile `settings.json` as it is on disk, or null when there is none.
+/// The caller owns the bytes.
+pub fn readProfileSettings(alloc: Allocator) !?[]u8 {
+    var paths = try discoverPaths(alloc, ".");
+    defer paths.deinit(alloc);
+    return readOptionalUserSettingsFile(alloc, paths);
+}
+
 pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
     var paths = try discoverPaths(alloc, ".");
     defer paths.deinit(alloc);
@@ -579,7 +767,7 @@ fn mergeProfileAndModProviders(
     mods_root_path: ?[]const u8,
     diagnostics: ?*std.ArrayList(ConfigDiagnostic),
 ) !?configured_provider.Registry {
-    if (comptime build_options.libfx) return settings_providers;
+    if (comptime build_options.libfx or !experiment_build.included) return settings_providers;
     var settings_reg = settings_providers;
     errdefer if (settings_reg) |*reg| reg.deinit(alloc);
 
@@ -613,7 +801,7 @@ fn mergeProfileAndModProviders(
                 fresh_arena = null;
             }
             if (diagnostics) |diag_list| {
-                try appendModDiagnostic(alloc, diag_list, try alloc.print("mods folder could not be read: {s}.", .{@errorName(err)}));
+                try appendModDiagnostic(alloc, diag_list, try alloc.print("mods folder could not be read: {f}.", .{error_words.of(err)}));
             }
             return settings_reg;
         },
@@ -788,11 +976,41 @@ pub fn configuredProviderMessage(alloc: Allocator, err: anyerror) Allocator.Erro
     if (err == error.ConfiguredCommandAuthLimit) {
         return try alloc.dupe(u8, "fx hit its custom-connection limit; restart fx to clear older connections");
     }
+    if (!experiment_build.included and err == error.UnsupportedIsolationSetting) {
+        return try alloc.print("Stable fx cannot apply hooks, sandbox_execution, or remove_env_secrets in {s}. Use the dev build to keep these settings active.", .{profile_paths.displayText("~/.fx/settings.json")});
+    }
     if (err == error.ConfiguredCommandAuthFailed) {
         if (comptime build_options.libfx) return null;
         return commandAuthFailureMessage(alloc);
     }
     return null;
+}
+
+fn detectUnsupportedIsolation(
+    user_root: ?std.json.Value,
+    workspace_root: []const u8,
+    comptime include_experiments: bool,
+) UnsupportedIsolation {
+    if (comptime include_experiments) return .{};
+    const root = user_root orelse return .{};
+    if (root != .object) return .{};
+
+    const workspaces: std.json.Value = root.object.get("workspaces") orelse .null;
+    const local = if (workspaces == .object) workspaces.object.get(workspace_root) else null;
+    return .{
+        .hooks = isolationSwitch(local, "hooks") orelse isolationSwitch(root, "hooks") orelse false,
+        .sandbox_execution = isolationSwitch(local, "sandbox_execution") orelse isolationSwitch(root, "sandbox_execution") orelse false,
+        .remove_env_secrets = isolationSwitch(root, "remove_env_secrets") orelse false,
+    };
+}
+
+fn isolationSwitch(layer: ?std.json.Value, name: []const u8) ?bool {
+    const root = layer orelse return null;
+    if (root != .object) return null;
+    const group = root.object.get("experimental") orelse return null;
+    if (group != .object) return null;
+    const value = group.object.get(name) orelse return null;
+    return if (value == .bool) value.bool else null;
 }
 
 const ProviderRefusal = struct { err: anyerror };
@@ -1008,10 +1226,12 @@ pub fn loadProjectMcpChoicesFromHome(
     return result;
 }
 
-pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
-    var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
+/// The settings for `workspace_root`, with `home_dir`'s profile when given,
+/// and the default provider as `default_provider` says. Caller owns them.
+pub fn loadMergedSettingsFor(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8, default_provider: DefaultProvider) !Settings {
+    var paths = try discoverPathsWithOptionalHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
-    return loadMergedSettingsFromPaths(alloc, paths);
+    return loadMergedSettingsFromPathsFor(alloc, paths, default_provider);
 }
 
 pub fn loadMergedSettingsDetailedFromHome(
@@ -1019,17 +1239,20 @@ pub fn loadMergedSettingsDetailedFromHome(
     home_dir: []const u8,
     workspace_root: []const u8,
 ) !DetailedSettings {
-    return loadMergedSettingsDetailedWithOptionalHome(alloc, home_dir, workspace_root);
+    return loadMergedSettingsDetailedFor(alloc, home_dir, workspace_root, .resolve);
 }
 
 pub fn loadMergedSettingsDetailed(alloc: Allocator, workspace_root: []const u8) !DetailedSettings {
-    return loadMergedSettingsDetailedWithOptionalHome(alloc, io_mod.homeDir(), workspace_root);
+    return loadMergedSettingsDetailedFor(alloc, io_mod.homeDir(), workspace_root, .resolve);
 }
 
-fn loadMergedSettingsDetailedWithOptionalHome(
+/// `loadMergedSettingsDetailed` with `home_dir`'s profile when given, and the
+/// default provider as `default_provider` says. Caller owns them.
+pub fn loadMergedSettingsDetailedFor(
     alloc: Allocator,
     home_dir: ?[]const u8,
     workspace_root: []const u8,
+    default_provider: DefaultProvider,
 ) !DetailedSettings {
     var settings = Settings{};
     errdefer settings.deinit(alloc);
@@ -1046,9 +1269,11 @@ fn loadMergedSettingsDetailedWithOptionalHome(
     errdefer if (additional_directories) |paths| freeStringSlice(alloc, paths);
     var additional_directory_sources: ?[][]u8 = null;
     errdefer if (additional_directory_sources) |paths| freeStringSlice(alloc, paths);
+    var layer_uses: LayerUses = .{};
     const detailed_merge_state: DetailedSettingsMergeState = .{
         .settings = &settings,
         .sources = &sources,
+        .layer_uses = &layer_uses,
         .permission_sources = &permission_sources,
         .diagnostics = &diagnostics,
         .prompt_history_store_allowed = &prompt_history_store_allowed,
@@ -1223,15 +1448,17 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         }
     }
 
-    if (comptime !build_options.libfx) {
+    if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &diagnostics, parsed.value, workspace_root);
+
+    if (comptime !build_options.libfx and experiment_build.included) {
         const mods_root = if (home_dir) |home| try profile_paths.modsDir(alloc, home) else null;
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, &diagnostics);
     }
 
     const profile_provider = if (settings.provider) |named| named.bind(settings.providers orelse .{}) catch null else null;
-    try resolve_provider_selection(&settings);
-    if (providerEnvOverride() != null) sources.provider = .process_override;
+    try resolve_provider_selection(&settings, default_provider);
+    if (default_provider == .resolve and providerEnvOverride() != null) sources.provider = .process_override;
     if (modelEnvOverride() != null) {
         const override_provider = model_provider.NameKey.fromProvider(settings.provider orelse .gateway);
         sources.models.set(override_provider, .process_override) catch |err| switch (err) {
@@ -1286,12 +1513,18 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         .diagnostics = try diagnostics.toOwnedSlice(alloc),
         .model_source = sources.models.get(model_provider.NameKey.fromProvider(settings.provider orelse .gateway)),
         .sources = sources,
+        .layer_uses = layer_uses,
         .profile_provider = profile_provider,
         .ultrafast_mode_env_override = ultrafast_mode_env_override,
         .permission_sources = permission_sources,
         .prompt_history_store_allowed = prompt_history_store_allowed,
         .additional_directories = additional_directories,
         .additional_directory_sources = additional_directory_sources,
+        .unsupported_isolation = detectUnsupportedIsolation(
+            if (user_root) |parsed| parsed.value else null,
+            workspace_root,
+            experiment_build.included,
+        ),
     };
 }
 
@@ -1310,7 +1543,7 @@ const ParsedAdditionalDirectories = struct {
 };
 
 /// A boolean `FX_*` override.
-pub const EnvBool = union(enum) {
+const EnvBool = union(enum) {
     /// Absent or blank.
     unset,
     value: bool,
@@ -1371,7 +1604,7 @@ pub fn resolveAutoCompactPercent(configured: ?u8) u8 {
     };
 }
 
-pub const ReviewModelEnv = union(enum) {
+const ReviewModelEnv = union(enum) {
     /// Absent or blank.
     unset,
     /// Borrows process environment storage.
@@ -1489,10 +1722,13 @@ fn appendIgnoredProjectProfileSettingDiagnostics(
 /// workspace override provider definitions stay ignored here too. Returns
 /// true when the layer declared routing that is now installed; errors when
 /// the routing fields themselves are broken.
+/// The keys `salvageProviderRouting` takes from a layer the loader refused.
+const salvaged_routing_keys = [_][]const u8{ "provider", "providers", "models" };
+
 fn salvageProviderRouting(alloc: Allocator, settings: *Settings, sources: *ConfigSources, value: std.json.Value, layer: SettingsLayer, source: ConfigSource) error{ OutOfMemory, InvalidProviderRouting }!bool {
     var routing_only: std.json.ObjectMap = .empty;
     defer routing_only.deinit(alloc);
-    for ([_][]const u8{ "provider", "providers", "models" }) |key| {
+    for (salvaged_routing_keys) |key| {
         const field = value.object.get(key) orelse continue;
         routing_only.put(alloc, key, field) catch return error.OutOfMemory;
     }
@@ -1538,7 +1774,9 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.rex_session_rename != null) sources.rex_session_rename = source;
     if (settings.message_background != null) sources.message_background = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
-    if (settings.experimental_hooks != null) sources.experimental_hooks = source;
+    if (comptime experiment_build.included) {
+        if (settings.experimental_hooks != null) sources.experimental_hooks = source;
+    }
     if (settings.statusline_context != null) sources.statusline_context = source;
     if (settings.statusline_session != null) sources.statusline_session = source;
     if (settings.notification_turn_end != null) sources.notification_turn_end = source;
@@ -1556,6 +1794,7 @@ const DetailedPermissionSource = enum {
 const DetailedSettingsMergeState = struct {
     settings: *Settings,
     sources: *ConfigSources,
+    layer_uses: *LayerUses,
     permission_sources: *PermissionSourceViews,
     diagnostics: *std.ArrayList(ConfigDiagnostic),
     prompt_history_store_allowed: *bool,
@@ -1583,9 +1822,7 @@ fn mergeDetailedSettingsLayer(
             .user_workspace => .user_workspace,
             else => .compiled_default,
         });
-        if (source == .user_workspace) {
-            incoming.update_channel = null;
-        }
+        if (source == .user_workspace) dropWorkspaceEntryUnread(&incoming);
         updateConfigSources(state.sources, incoming, source);
         if (incoming.has_permission_rules) {
             switch (permission_source) {
@@ -1612,7 +1849,15 @@ fn mergeDetailedSettingsLayer(
                 .setting_key = key,
             });
         }
+        if (comptime experiment_build.included) {
+            if (incoming.intercom_ignored) |ignored| {
+                const shown = try alloc.dupe(u8, ignored.text());
+                errdefer alloc.free(shown);
+                try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = .invalid_intercom, .setting_key = shown });
+            }
+        }
         try mergeSettings(state.settings, &incoming, alloc);
+        state.layer_uses.record(source, .merged);
     } else |err| {
         if (err == error.OutOfMemory) return err;
         if (diagnostic_layer == .user and value == .object) {
@@ -1620,6 +1865,7 @@ fn mergeDetailedSettingsLayer(
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidProviderRouting => return err,
             };
+            if (salvaged) state.layer_uses.record(source, .routing_only);
             if (salvaged) if (state.settings.providers) |providers| {
                 try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
             };
@@ -1630,6 +1876,48 @@ fn mergeDetailedSettingsLayer(
             .cause = diagnosticCauseForParseError(err),
         });
     }
+}
+
+/// One note for the profile's `tool_placement` values in an older word, at
+/// its top level and in this folder's entry, unless startup ignores the file
+/// and says why.
+fn appendOlderToolPlacementNote(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    root: std.json.Value,
+    workspace_root: []const u8,
+) Allocator.Error!void {
+    for (diagnostics.items) |diagnostic| {
+        if (diagnostic.layer == .user and diagnostic.ignoresFile()) return;
+    }
+    var entries: tool_placement.OlderEntries = .{};
+    if (root.object.get("tool_placement")) |value| entries.collect(value, .top_level);
+    if (root.object.get("workspaces")) |workspaces| if (workspaces == .object) {
+        if (workspaces.object.get(workspace_root)) |folder| if (folder == .object) {
+            if (folder.object.get("tool_placement")) |value| entries.collect(value, .folder_entry);
+        };
+    };
+    if (entries.len == 0) return;
+    const listed = try alloc.print("{f}", .{&entries});
+    errdefer alloc.free(listed);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    errdefer note.deinit();
+    note.writer.print("In {s}, ", .{diagnosticFile(.user)}) catch return error.OutOfMemory;
+    writeOlderToolPlacementProblem(&note.writer, text_utils.terminalSafe(listed)) catch return error.OutOfMemory;
+    const message = try note.toOwnedSlice();
+    errdefer alloc.free(message);
+    try diagnostics.append(alloc, .{
+        .layer = .user,
+        .cause = .older_tool_placement_words,
+        .setting_key = listed,
+        .message = message,
+    });
+}
+
+/// "tool_placement uses older words: web_search is toolbox, now called
+/// on_demand. ...", as startup's note and `fx doctor` say it.
+fn writeOlderToolPlacementProblem(writer: *std.Io.Writer, entries: anytype) std.Io.Writer.Error!void {
+    try writer.print("tool_placement uses older words: {f}. They work the same, and keep working", .{entries});
 }
 
 fn appendProviderWarnings(
@@ -1662,6 +1950,7 @@ fn diagnosticCauseForParseError(err: anyerror) ConfigDiagnosticCause {
         error.InvalidToolPlacementValue,
         => .invalid_tool_placement,
         error.InvalidSkillSymlinkAuthorities => .invalid_skill_symlink_authorities,
+        error.InvalidEnvAllow => .invalid_env_allow,
         else => .malformed_settings,
     };
 }
@@ -1674,22 +1963,67 @@ fn diagnosticCauseForUserStoreError(err: anyerror) ConfigDiagnosticCause {
     };
 }
 
-pub fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
-    var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
-    defer paths.deinit(alloc);
-    return loadStartupStatusSettingsFromPaths(alloc, paths);
+/// A `first_call_tool_choice` text as the settings reader takes it: trimmed,
+/// in any case. Null for text it ignores.
+fn readFirstCallToolChoice(text: []const u8) ?types.ToolChoice {
+    return types.ToolChoice.parse(trimSettingText(text));
 }
 
-pub fn ensureStateLayout(paths: Paths) !void {
-    if (paths.home_fx_dir) |dir| try ensureAbsoluteDir(dir);
-    if (paths.sessions_dir) |dir| try ensureAbsoluteDir(dir);
+/// A `review_model` text as the settings reader keeps it: trimmed.
+fn readReviewModel(text: []const u8) []const u8 {
+    return trimSettingText(text);
+}
+
+fn trimSettingText(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
+/// The value that a settings layer's `raw` value gives `key`, written as
+/// `fx config get` shows the value in use. It reads `raw` the way the
+/// readers in this file do, so another case, spaces around a word, an older
+/// word, or a null that means the default give the value they stand for.
+/// `raw` itself for a key whose value is read as written; null for a value
+/// the reader refuses or ignores. Strings borrow from `raw`.
+pub fn valueAsRead(key: []const u8, raw: std.json.Value) ?std.json.Value {
+    const eql = std.mem.eql;
+    if (eql(u8, key, "effort") and raw == .null) return .{ .string = auto_effort.label() };
+    if (raw != .string) return raw;
+    const text = raw.string;
+    if (eql(u8, key, "effort")) {
+        // A named effort keeps its text; only the words for auto change.
+        const effort = types.ReasoningEffort.parse(text) orelse return null;
+        return .{ .string = if (effort == .auto) auto_effort.label() else text };
+    }
+    if (eql(u8, key, "first_call_tool_choice")) return .{ .string = (readFirstCallToolChoice(text) orelse return null).label() };
+    if (eql(u8, key, "permission_mode")) return .{ .string = (parsePermissionMode(text) orelse return null).label() };
+    if (eql(u8, key, "provider")) {
+        const provider = model_provider.parse(text) orelse return null;
+        // A configured provider is named as written.
+        return .{ .string = if (provider == .configured) text else builtinProviderLabel(provider) };
+    }
+    if (eql(u8, key, "review_model")) {
+        const model = readReviewModel(text);
+        return if (model.len == 0) null else .{ .string = model };
+    }
+    if (eql(u8, key, "update_channel")) return .{ .string = (update_target.Channel.parse(text) orelse return null).label() };
+    if (tool_placement.toolOfKey(key) != null) return .{ .string = @tagName(tool_placement.Placement.parse(text) orelse return null) };
+    return raw;
+}
+
+const auto_effort: types.ReasoningEffort = .auto;
+
+fn builtinProviderLabel(provider: model_provider.ProviderId) []const u8 {
+    return switch (provider) {
+        .configured => unreachable,
+        else => provider.label(),
+    };
 }
 
 pub fn parsePermissionMode(raw: []const u8) ?types.PermissionMode {
     return types.PermissionMode.parse(raw);
 }
 
-pub const PermissionModeEnv = union(enum) {
+const PermissionModeEnv = union(enum) {
     /// Absent or blank.
     unset,
     mode: types.PermissionMode,
@@ -1717,7 +2051,7 @@ pub fn resolvePermissionMode(configured: ?types.PermissionMode) types.Permission
     };
 }
 
-pub fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
+fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
     if (std.ascii.eqlIgnoreCase(raw, "allow")) return .allow;
     if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
     if (std.ascii.eqlIgnoreCase(raw, "deny")) return .deny;
@@ -1734,25 +2068,8 @@ pub fn makeAbsolutePath(path_abs: []const u8) !void {
     try root.createDirPath(zio, relative_to_root);
 }
 
-fn ensureAbsoluteDir(path_abs: []const u8) !void {
-    const zio = io_mod.getIo();
-    var dir = std.Io.Dir.openDirAbsolute(zio, path_abs, .{}) catch |err| switch (err) {
-        error.FileNotFound => {
-            try makeAbsolutePath(path_abs);
-            return;
-        },
-        else => return err,
-    };
-    dir.close(zio);
-}
-
-pub fn userSettingsPath(alloc: Allocator) !?[]u8 {
-    const home = io_mod.homeDir() orelse return null;
-    return try profile_paths.settingsPath(alloc, home);
-}
-
 pub const AllowlistResetScope = settings_store.AllowlistResetScope;
-pub const PermissionMutation = settings_store.PermissionMutation;
+const PermissionMutation = settings_store.PermissionMutation;
 pub const PermissionScope = settings_store.PermissionScope;
 pub const StatuslineItem = settings_store.StatuslineItem;
 pub const UserSettingsPatch = settings_store.UserSettingsPatch;
@@ -1763,6 +2080,8 @@ pub const LegacyCleanup = settings_store.LegacyCleanup;
 pub const CommitFailure = struct {
     err: anyerror,
     cleanup: LegacyCleanup = .{},
+    /// The path that failed, when the save got as far as fx's folder.
+    path: ?settings_store.SavePath = null,
 
     pub fn deinit(self: *CommitFailure, alloc: Allocator) void {
         self.cleanup.deinit(alloc);
@@ -1798,13 +2117,14 @@ pub fn attemptUserPreferencesInHome(
     patch: UserSettingsPatch,
 ) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
+        return .{ .failure = .{ .err = err, .path = .folder } };
     };
     defer store.deinit(alloc);
     const outcome = store.applyUserPatch(alloc, patch) catch |err| {
         return .{ .failure = .{
             .err = err,
             .cleanup = store.takeFailureCleanup(),
+            .path = store.failedPath(),
         } };
     };
     return .{ .outcome = outcome };
@@ -1827,7 +2147,7 @@ fn attemptProjectMcpMutationInHome(
     action: project_config.ProjectMcpAction,
 ) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
+        return .{ .failure = .{ .err = err, .path = .folder } };
     };
     defer store.deinit(alloc);
     const outcome = store.applyProjectMcpMutation(alloc, .{
@@ -1836,6 +2156,7 @@ fn attemptProjectMcpMutationInHome(
     }) catch |err| return .{ .failure = .{
         .err = err,
         .cleanup = store.takeFailureCleanup(),
+        .path = store.failedPath(),
     } };
     return .{ .outcome = outcome };
 }
@@ -1860,7 +2181,7 @@ pub fn mutateWorkspaceDirectory(
     return store.applyWorkspaceDirectoryPatch(alloc, mutation);
 }
 
-pub fn mutatePermission(
+fn mutatePermission(
     alloc: Allocator,
     mutation: PermissionMutation,
 ) !CommitOutcome {
@@ -1949,7 +2270,11 @@ fn discoverPathsWithOptionalHome(alloc: Allocator, home_dir: ?[]const u8, worksp
     return paths;
 }
 
-pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
+fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
+    return loadMergedSettingsFromPathsFor(alloc, paths, .resolve);
+}
+
+fn loadMergedSettingsFromPathsFor(alloc: Allocator, paths: Paths, default_provider: DefaultProvider) !Settings {
     var settings = Settings{};
     errdefer settings.deinit(alloc);
 
@@ -1967,12 +2292,12 @@ pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
         try mergeSettingsFile(&settings, alloc, paths.workspace_settings);
     }
 
-    if (comptime !build_options.libfx) {
+    if (comptime !build_options.libfx and experiment_build.included) {
         const mods_root = try modsDirFromPaths(alloc, paths);
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, null);
     }
-    try resolve_provider_selection(&settings);
+    try resolve_provider_selection(&settings, default_provider);
     return settings;
 }
 
@@ -2086,6 +2411,35 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
     if (incoming.max_agent_steps) |value| target.max_agent_steps = value;
 }
 
+/// The settings a profile's workspace entry may hold but never sets: the
+/// update channel is fx's own, for every folder, the status line's
+/// workspace switch says whether to show the folder at all, and Intercom
+/// links sessions across folders, so one folder's entry cannot turn it on or
+/// off. The merge drops them (`dropWorkspaceEntryUnread`, and the workspace
+/// parse leaves out `status_line.workspace`), so `fx config` names no
+/// workspace entry as their origin.
+const workspace_entry_unread_keys = if (experiment_build.included)
+    [_][]const u8{ "update_channel", "status_line.workspace", "experimental.intercom" }
+else
+    [_][]const u8{ "update_channel", "status_line.workspace" };
+
+/// Whether a profile's workspace entry sets `key`, as the merge reads it.
+fn workspaceEntrySets(key: []const u8) bool {
+    for (workspace_entry_unread_keys) |unread| {
+        if (std.mem.eql(u8, key, unread)) return false;
+    }
+    return true;
+}
+
+fn dropWorkspaceEntryUnread(settings: *Settings) void {
+    settings.update_channel = null;
+    settings.statusline_workspace = null;
+    if (comptime experiment_build.included) {
+        settings.experimental_intercom = null;
+        settings.intercom_ignored = null;
+    }
+}
+
 fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_value: std.json.Value, workspace_root: []const u8) !void {
     if (root_value != .object) return error.InvalidSettingsShape;
 
@@ -2097,7 +2451,7 @@ fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_va
 
     var override_settings = try parseSettingsValueForLayer(alloc, override_val, .profile_workspace, false);
     defer override_settings.deinit(alloc);
-    override_settings.update_channel = null;
+    dropWorkspaceEntryUnread(&override_settings);
     override_settings.context_limits.retag(.user_workspace);
     try mergeSettings(target, &override_settings, alloc);
 }
@@ -2406,6 +2760,11 @@ fn parseSettingsValueForLayer(
     if (layer == .profile) {
         if (root.object.get("providers")) |value| settings.providers = try configured_provider.Registry.parse(alloc, value);
         if (root.object.get("shortcuts")) |value| try parseShortcutsSetting(alloc, &settings, value);
+        // libfx has no profile and never turns on live steering
+        // (`experiments.on`), so it leaves the Fast Talker settings out.
+        if (comptime experiment_build.native) {
+            if (root.object.get(fast_talker.key)) |value| settings.fast_talker = try fast_talker.parse(alloc, value);
+        }
     }
     if (layer != .project) try parseProfileOnlyFields(
         &settings,
@@ -2512,18 +2871,17 @@ fn parseProfileOnlyFields(
     if (root.object.get("first_call_tool_choice")) |first_call_tool_choice_value| {
         const value = first_call_tool_choice_value;
         if (value != .string) return error.InvalidFirstCallToolChoiceType;
-        const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
-        if (types.ToolChoice.parse(trimmed)) |choice| {
+        if (readFirstCallToolChoice(value.string)) |choice| {
             settings.first_call_tool_choice = choice;
-        } else if (trimmed.len > 0) {
-            debug_trace.logf("core", "ignoring invalid first_call_tool_choice value={s}", .{trimmed});
+        } else if (trimSettingText(value.string).len > 0) {
+            debug_trace.logf("core", "ignoring invalid first_call_tool_choice value={s}", .{trimSettingText(value.string)});
         }
     }
 
     if (root.object.get("review_model")) |review_model_value| {
         const value = review_model_value;
         if (value != .string) return error.InvalidReviewModelType;
-        const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
+        const trimmed = readReviewModel(value.string);
         if (trimmed.len > 0) {
             settings_store.validateModel(trimmed) catch {
                 debug_trace.logf("core", "ignoring invalid review_model value", .{});
@@ -2533,16 +2891,18 @@ fn parseProfileOnlyFields(
         }
     }
 
-    if (root.object.get("sandbox_team")) |value| {
-        if (value != .string) return error.InvalidSandboxTeamType;
-        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxTeamValue;
-        settings.sandbox_team = try alloc.dupe(u8, value.string);
-    }
+    if (comptime experiment_build.included) {
+        if (root.object.get("sandbox_team")) |value| {
+            if (value != .string) return error.InvalidSandboxTeamType;
+            if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxTeamValue;
+            settings.sandbox_team = try alloc.dupe(u8, value.string);
+        }
 
-    if (root.object.get("sandbox_project")) |value| {
-        if (value != .string) return error.InvalidSandboxProjectType;
-        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxProjectValue;
-        settings.sandbox_project = try alloc.dupe(u8, value.string);
+        if (root.object.get("sandbox_project")) |value| {
+            if (value != .string) return error.InvalidSandboxProjectType;
+            if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxProjectValue;
+            settings.sandbox_project = try alloc.dupe(u8, value.string);
+        }
     }
 
     if (root.object.get("fast_mode")) |fast_mode_value| {
@@ -2625,6 +2985,14 @@ fn parseProfileOnlyFields(
         settings.skill_symlink_authorities = paths;
     }
 
+    if (comptime experiment_build.included) {
+        if (root.object.get("env_allow")) |value| {
+            const names = try parseEnvAllow(alloc, value);
+            if (settings.env_allow) |old| freeStringSlice(alloc, old);
+            settings.env_allow = names;
+        }
+    }
+
     if (root.object.get("prompt_history")) |prompt_history_value| {
         if (prompt_history_value != .object) return error.InvalidPromptHistoryType;
         if (prompt_history_value.object.get("enabled")) |enabled| {
@@ -2633,11 +3001,13 @@ fn parseProfileOnlyFields(
         }
     }
 
-    if (root.object.get("experimental")) |experimental_value| {
-        if (experimental_value != .object) return error.InvalidExperimentalType;
-        if (experimental_value.object.get("hooks")) |hooks_value| {
-            if (hooks_value != .bool) return error.InvalidExperimentalHooksType;
-            settings.experimental_hooks = hooks_value.bool;
+    if (comptime experiment_build.included) {
+        if (root.object.get("experimental")) |experimental_value| {
+            if (experimental_value != .object) return error.InvalidExperimentalType;
+            if (experimental_value.object.get("hooks")) |hooks_value| {
+                if (hooks_value != .bool) return error.InvalidExperimentalHooksType;
+                settings.experimental_hooks = hooks_value.bool;
+            }
         }
     }
 
@@ -2718,23 +3088,35 @@ fn parseProfileOnlyFields(
         }
     }
 
-    if (root.object.get("experimental")) |experimental_value| {
-        if (experimental_value != .object) {
-            debug_trace.logf("config", "ignoring experimental: not an object", .{});
-        } else {
-            if (experimental_value.object.get("workspace_capture")) |value| {
-                if (value != .bool) return error.InvalidExperimentalWorkspaceCaptureType;
-                settings.experimental_workspace_capture = value.bool;
-            }
-            if (experimental_value.object.get("sandbox_execution")) |value| {
-                if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
-                settings.experimental_sandbox_execution = value.bool;
-            }
-            // The browser build has no monitor tool, so it reads no such setting.
-            if (comptime !host_target.is_wasm) {
-                if (experimental_value.object.get("monitor")) |value| {
-                    if (value != .bool) return error.InvalidExperimentalMonitorType;
-                    settings.experimental_monitor = value.bool;
+    if (comptime experiment_build.included) {
+        if (root.object.get("experimental")) |experimental_value| {
+            if (experimental_value != .object) {
+                debug_trace.logf("config", "ignoring experimental: not an object", .{});
+            } else {
+                if (experimental_value.object.get("workspace_capture")) |value| {
+                    if (value != .bool) return error.InvalidExperimentalWorkspaceCaptureType;
+                    settings.experimental_workspace_capture = value.bool;
+                }
+                if (experimental_value.object.get("sandbox_execution")) |value| {
+                    if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
+                    settings.experimental_sandbox_execution = value.bool;
+                }
+                if (experimental_value.object.get("intercom")) |value| switch (value) {
+                    .bool => |enabled| settings.experimental_intercom = enabled,
+                    // Ignored alone, so fx still starts, with Intercom off
+                    // (`tests/tla/intercom/IntercomSwitch.tla` InvalidValueStillStarts).
+                    else => settings.intercom_ignored = .of(value),
+                };
+                if (experimental_value.object.get("respond_style_short")) |value| {
+                    if (value != .bool) return error.InvalidExperimentalRespondStyleShortType;
+                    settings.experimental_respond_style_short = value.bool;
+                }
+                // The browser build has no monitor tool, so it reads no such setting.
+                if (comptime !host_target.is_wasm) {
+                    if (experimental_value.object.get("monitor")) |value| {
+                        if (value != .bool) return error.InvalidExperimentalMonitorType;
+                        settings.experimental_monitor = value.bool;
+                    }
                 }
             }
         }
@@ -2776,6 +3158,28 @@ fn parseSkillSymlinkAuthorities(alloc: Allocator, value: std.json.Value) ![][]u8
     return paths;
 }
 
+/// Parses `env_allow` into caller-owned name copies. A bad entry refuses the
+/// whole list, so a typo cannot silently keep or drop a secret.
+fn parseEnvAllow(alloc: Allocator, value: std.json.Value) ![][]u8 {
+    if (value != .array) return error.InvalidEnvAllow;
+    const items = value.array.items;
+    if (items.len > max_env_allow) return error.InvalidEnvAllow;
+    for (items) |item| {
+        if (item != .string or !child_env.isKeepableName(item.string)) return error.InvalidEnvAllow;
+    }
+    const names = try alloc.alloc([]u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (names[0..filled]) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (items) |item| {
+        names[filled] = try alloc.dupe(u8, item.string);
+        filled += 1;
+    }
+    return names;
+}
+
 fn pathHasDotDotComponent(path: []const u8) bool {
     var it = std.Io.Dir.path.componentIterator(path);
     while (it.next()) |component| {
@@ -2785,6 +3189,37 @@ fn pathHasDotDotComponent(path: []const u8) bool {
 }
 
 const max_shortcut_problem_bytes = 48;
+
+const max_ignored_value_bytes = 48;
+
+/// A settings value fx ignored, as JSON text cut to
+/// `max_ignored_value_bytes` and made printable, so a notice can name it
+/// without writing control bytes. Held inline: parsing it allocates nothing.
+const IgnoredValue = struct {
+    bytes: [max_ignored_value_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn of(value: std.json.Value) IgnoredValue {
+        var ignored: IgnoredValue = .{};
+        var writer: std.Io.Writer = .fixed(&ignored.bytes);
+        const cut = if (text_utils.writeJsonCompact(value, &writer)) |_| false else |_| true;
+        ignored.len = writer.end;
+        if (cut) {
+            const tail = "...";
+            ignored.len = max_ignored_value_bytes - tail.len;
+            @memcpy(ignored.bytes[ignored.len..][0..tail.len], tail);
+            ignored.len += tail.len;
+        }
+        for (ignored.bytes[0..ignored.len]) |*byte| {
+            if (!std.ascii.isPrint(byte.*)) byte.* = '?';
+        }
+        return ignored;
+    }
+
+    fn text(self: *const IgnoredValue) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
 
 /// Parses the profile's `shortcuts`. A bad entry leaves the map unset and
 /// records the field that failed; the rest of the profile still loads.
@@ -2811,7 +3246,7 @@ fn shortcutProblemKey(alloc: Allocator, problem: shortcut_rules.Problem) ![]u8 {
     if (chord.len == 0) return alloc.dupe(u8, "shortcuts");
     var reason_buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
     if (shortcut_rules.problemReason(problem, &reason_buffer)) |reason| {
-        return alloc.print("shortcuts.{s}; {s}", .{ chord, reason });
+        return alloc.print("shortcuts.{s}: {s}", .{ chord, reason });
     }
     if (field.len == 0) return alloc.print("shortcuts.{s}", .{chord});
     return alloc.print("shortcuts.{s}.{s}", .{ chord, field });
@@ -2887,6 +3322,13 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         target.shortcuts = value;
         incoming.shortcuts = null;
     }
+    // Only the profile's top level parses the map, so a layer without one
+    // leaves it alone.
+    if (experiment_build.native and (incoming.fast_talker.entries.items.len > 0 or incoming.fast_talker.problems.items.len > 0)) {
+        target.fast_talker.deinit(alloc);
+        target.fast_talker = incoming.fast_talker;
+        incoming.fast_talker = .{};
+    }
     if (incoming.first_call_tool_choice) |value| target.first_call_tool_choice = value;
     if (incoming.context) |value| target.context = value;
     if (incoming.fast_mode) |value| target.fast_mode = value;
@@ -2917,23 +3359,34 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         target.skill_symlink_authorities = value;
         incoming.skill_symlink_authorities = null;
     }
+    if (comptime experiment_build.included) {
+        if (incoming.env_allow) |value| {
+            if (target.env_allow) |old| freeStringSlice(alloc, old);
+            target.env_allow = value;
+            incoming.env_allow = null;
+        }
+    }
     if (incoming.prompt_history_enabled) |value| target.prompt_history_enabled = value;
-    if (incoming.experimental_hooks) |value| target.experimental_hooks = value;
+    if (comptime experiment_build.included) {
+        if (incoming.experimental_hooks) |value| target.experimental_hooks = value;
+    }
     if (incoming.effort) |value| target.effort = value;
     if (incoming.review_model) |value| {
         if (target.review_model) |old| alloc.free(old);
         target.review_model = value;
         incoming.review_model = null;
     }
-    if (incoming.sandbox_team) |value| {
-        if (target.sandbox_team) |old| alloc.free(old);
-        target.sandbox_team = value;
-        incoming.sandbox_team = null;
-    }
-    if (incoming.sandbox_project) |value| {
-        if (target.sandbox_project) |old| alloc.free(old);
-        target.sandbox_project = value;
-        incoming.sandbox_project = null;
+    if (comptime experiment_build.included) {
+        if (incoming.sandbox_team) |value| {
+            if (target.sandbox_team) |old| alloc.free(old);
+            target.sandbox_team = value;
+            incoming.sandbox_team = null;
+        }
+        if (incoming.sandbox_project) |value| {
+            if (target.sandbox_project) |old| alloc.free(old);
+            target.sandbox_project = value;
+            incoming.sandbox_project = null;
+        }
     }
 
     if (incoming.statusline_context) |value| target.statusline_context = value;
@@ -2942,9 +3395,13 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.notification_turn_end) |value| target.notification_turn_end = value;
     if (incoming.notification_attention_required) |value| target.notification_attention_required = value;
     if (incoming.notification_max) |value| target.notification_max = value;
-    if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
-    if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
-    if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
+    if (comptime experiment_build.included) {
+        if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
+        if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
+        if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
+        if (incoming.experimental_intercom) |value| target.experimental_intercom = value;
+        if (incoming.experimental_respond_style_short) |value| target.experimental_respond_style_short = value;
+    }
 
     if (incoming.has_permission_rules) {
         target.permission_rules.deinit(alloc);
@@ -3011,45 +3468,6 @@ fn parsePermissionRuleFromParts(alloc: Allocator, permission: []const u8, patter
         .pattern = try alloc.dupe(u8, pattern),
         .action = action,
     };
-}
-
-fn serializeJsonObject(alloc: Allocator, root: std.json.Value) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeJsonValue(&out.writer, root);
-    return try out.toOwnedSlice();
-}
-
-fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
-    switch (value) {
-        .null => try writer.writeAll("null"),
-        .bool => |b| try writer.writeAll(if (b) "true" else "false"),
-        .integer => |i| try writer.print("{d}", .{i}),
-        .float => |f| try writer.print("{d}", .{f}),
-        .string => |s| try text_utils.writeJsonCompact(s, writer),
-        .array => |arr| {
-            try writer.writeByte('[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try writer.writeByte(',');
-                try writeJsonValue(writer, item);
-            }
-            try writer.writeByte(']');
-        },
-        .object => |obj| {
-            try writer.writeByte('{');
-            var first = true;
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                if (!first) try writer.writeByte(',');
-                first = false;
-                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
-                try writer.writeByte(':');
-                try writeJsonValue(writer, entry.value_ptr.*);
-            }
-            try writer.writeByte('}');
-        },
-        .number_string => |s| try writer.writeAll(s),
-    }
 }
 
 fn normalizeWorkspaceRoot(workspace_root: []const u8) []const u8 {
@@ -3191,7 +3609,7 @@ test "merged settings rejects symlinked durable root reload path" {
 
     try std.testing.expectError(
         error.DurablePathUnsafe,
-        loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root),
+        loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve),
     );
 }
 
@@ -3221,7 +3639,7 @@ test "merged settings rejects writable user policy files" {
 
     try std.testing.expectError(
         error.PrivateStatePermissionsUnsupported,
-        loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root),
+        loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve),
     );
 }
 
@@ -3251,33 +3669,6 @@ test "discoverPaths with absent HOME returns owned workspace paths only" {
     try std.testing.expectEqualStrings("/tmp/workspace/.fx.json", paths.workspace_settings);
 }
 
-test "ensureStateLayout creates only home-backed state directories" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    var paths = try discoverPathsFromHome(std.testing.allocator, home_root, workspace_root);
-    defer paths.deinit(std.testing.allocator);
-
-    try ensureStateLayout(paths);
-
-    const home_fx_real = try io_mod.realpathAlloc(std.testing.allocator, paths.home_fx_dir.?);
-    defer std.testing.allocator.free(home_fx_real);
-    const sessions_real = try io_mod.realpathAlloc(std.testing.allocator, paths.sessions_dir.?);
-    defer std.testing.allocator.free(sessions_real);
-    try std.testing.expectEqualStrings(paths.home_fx_dir.?, home_fx_real);
-    try std.testing.expectEqualStrings(paths.sessions_dir.?, sessions_real);
-
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io_mod.getIo(), paths.workspace_settings, .{}));
-}
-
 test "loadMergedSettings merges project defaults before profile layers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3299,7 +3690,7 @@ test "loadMergedSettings merges project defaults before profile layers" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"model\":\"workspace-model\",\"max_agent_steps\":16}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("override-model", settings.models.get(.gateway).?);
@@ -3332,7 +3723,7 @@ test "provider routing settings merge across layers with project defaults" {
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"]}");
     try writeFixtureFile(tmp.dir, "project-only/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     const order = settings.provider_order.?;
@@ -3342,7 +3733,7 @@ test "provider routing settings merge across layers with project defaults" {
 
     // Project defaults fill in only when neither the profile nor the workspace
     // sets routing, so this case needs its own home without profile values.
-    var project_settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, project_only_root);
+    var project_settings = try loadMergedSettingsFor(std.testing.allocator, home_root, project_only_root, .resolve);
     defer project_settings.deinit(std.testing.allocator);
 
     const inherited_order = project_settings.provider_order.?;
@@ -3366,7 +3757,7 @@ test "provider routing project defaults apply when profile is silent" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     const order = settings.provider_order.?;
@@ -3396,7 +3787,7 @@ test "provider routing empty list clears an inherited order" {
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     const order = settings.provider_order orelse return error.TestExpectedEqual;
@@ -3421,7 +3812,7 @@ test "context limits resolve command line over workspace and global profile valu
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
     const cli = [_]context_limits.Override{try context_limits.parseOverride("skill_chunk_bytes=333")};
     const resolved = resolveContextLimits(&settings, &cli);
@@ -3468,7 +3859,9 @@ test "loadStartupStatusSettings merges project defaults before profile layers" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"model\":\"workspace-model\",\"sandbox\":\"none\",\"max_agent_steps\":16}");
 
-    var settings = try loadStartupStatusSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var paths = try discoverPathsFromHome(std.testing.allocator, home_root, workspace_root);
+    defer paths.deinit(std.testing.allocator);
+    var settings = try loadStartupStatusSettingsFromPaths(std.testing.allocator, paths);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("override-model", settings.model.?);
@@ -3500,7 +3893,7 @@ test "loadMergedSettings matches a workspace override when the workspace root ha
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"fast_mode\":true}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_with_slash);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_with_slash, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(false, settings.fast_mode.?);
@@ -3544,20 +3937,7 @@ test "provider settings keep independent provider models" {
     try std.testing.expectEqualStrings("current-grok", current.models.get(.grok).?);
 }
 
-test "max_agent_steps explicit zero survives serialization round trip" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"max_agent_steps\":0}", .{});
-    defer parsed.deinit();
-
-    const json = try serializeJsonObject(std.testing.allocator, parsed.value);
-    defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"max_agent_steps\":0") != null);
-
-    var settings = try parseSettingsJson(std.testing.allocator, json);
-    defer settings.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), settings.max_agent_steps.?);
-}
-
-test "max_tool_result_bytes parses resolves merges and serializes" {
+test "max_tool_result_bytes parses resolves and merges" {
     var absent = try parseSettingsJson(std.testing.allocator, "{}");
     defer absent.deinit(std.testing.allocator);
     try std.testing.expect(absent.max_tool_result_bytes == null);
@@ -3574,12 +3954,6 @@ test "max_tool_result_bytes parses resolves merges and serializes" {
     defer second.deinit(std.testing.allocator);
     try mergeSettings(&first, &second, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 131072), first.max_tool_result_bytes.?);
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"max_tool_result_bytes\":131072}", .{});
-    defer parsed.deinit();
-    const json = try serializeJsonObject(std.testing.allocator, parsed.value);
-    defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"max_tool_result_bytes\":131072") != null);
 }
 
 test "max_tool_result_bytes rejects non-positive caps" {
@@ -3659,18 +4033,87 @@ test "skill_symlink_authorities is profile-only and workspace overrides replace 
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"skill_symlink_authorities\":[\"/opt/project-skills\"]}");
     try writeFixtureFile(tmp.dir, "project-only/.fx.json", "{\"skill_symlink_authorities\":[\"/opt/project-skills\"]}");
 
-    var workspace = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var workspace = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer workspace.deinit(alloc);
     const workspace_paths = workspace.skill_symlink_authorities.?;
     try std.testing.expectEqual(@as(usize, 1), workspace_paths.len);
     try std.testing.expectEqualStrings("/opt/workspace-skills", workspace_paths[0]);
 
     // A committed project file must never grant filesystem authority.
-    var project_only = try loadMergedSettingsFromHome(alloc, home_root, project_only_root);
+    var project_only = try loadMergedSettingsFor(alloc, home_root, project_only_root, .resolve);
     defer project_only.deinit(alloc);
     const project_only_paths = project_only.skill_symlink_authorities.?;
     try std.testing.expectEqual(@as(usize, 1), project_only_paths.len);
     try std.testing.expectEqualStrings("/opt/global-skills", project_only_paths[0]);
+}
+
+test "env_allow parses, replaces on merge, and refuses anything but a short list of variable names" {
+    const alloc = std.testing.allocator;
+
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expect(absent.env_allow == null);
+
+    var first = try parseSettingsJson(alloc, "{\"env_allow\":[\"GH_TOKEN\",\"AI_GATEWAY_TEST_API_KEY\"]}");
+    defer first.deinit(alloc);
+    const names = first.env_allow.?;
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    try std.testing.expectEqualStrings("GH_TOKEN", names[0]);
+    try std.testing.expectEqualStrings("AI_GATEWAY_TEST_API_KEY", names[1]);
+
+    var second = try parseSettingsJson(alloc, "{\"env_allow\":[]}");
+    defer second.deinit(alloc);
+    try mergeSettings(&first, &second, alloc);
+    try std.testing.expectEqual(@as(usize, 0), first.env_allow.?.len);
+
+    const too_many = "{\"env_allow\":[" ++ text_utils.repeat("\"A\",", max_env_allow) ++ "\"A\"]}";
+    inline for (&.{
+        "{\"env_allow\":\"GH_TOKEN\"}",
+        "{\"env_allow\":[7]}",
+        "{\"env_allow\":[\"GH TOKEN\"]}",
+        "{\"env_allow\":[\"AWS_*\"]}",
+        "{\"env_allow\":[\"\"]}",
+        too_many,
+    }) |json| {
+        try std.testing.expectError(error.InvalidEnvAllow, parseSettingsJson(alloc, json));
+    }
+}
+
+test "env_allow comes from the profile and its workspace entry, never from a project's .fx.json" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "project-only");
+
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const project_only_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "project-only");
+    defer alloc.free(project_only_root);
+
+    const user_settings = try alloc.print(
+        "{{\"env_allow\":[\"GH_TOKEN\"],\"workspaces\":{{\"{s}\":{{\"env_allow\":[\"STRIPE_SECRET_KEY\"]}}}}}}",
+        .{workspace_root},
+    );
+    defer alloc.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"env_allow\":[\"PROJECT_TOKEN\"]}");
+    try writeFixtureFile(tmp.dir, "project-only/.fx.json", "{\"env_allow\":[\"PROJECT_TOKEN\"]}");
+
+    var workspace = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
+    defer workspace.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), workspace.env_allow.?.len);
+    try std.testing.expectEqualStrings("STRIPE_SECRET_KEY", workspace.env_allow.?[0]);
+
+    // A repository must never keep a secret in the agent's commands.
+    var project_only = try loadMergedSettingsFor(alloc, home_root, project_only_root, .resolve);
+    defer project_only.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), project_only.env_allow.?.len);
+    try std.testing.expectEqualStrings("GH_TOKEN", project_only.env_allow.?[0]);
 }
 
 test "invalid skill_symlink_authorities reports a specific diagnostic" {
@@ -3696,8 +4139,37 @@ test "invalid skill_symlink_authorities reports a specific diagnostic" {
         found = true;
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try writeDiagnosticMetadata(&writer, diagnostic);
-        try std.testing.expect(std.mem.find(u8, writer.buffered(), "skill_symlink_authorities must be an array") != null);
+        try writeDiagnosticLine(&writer, diagnostic);
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), "skill_symlink_authorities must be a list of at most 32 absolute folder paths") != null);
+    }
+    try std.testing.expect(found);
+}
+
+test "invalid env_allow reports a specific diagnostic" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"env_allow\":[\"NPM_*\"]}");
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    try std.testing.expect(detailed.settings.env_allow == null);
+    var found = false;
+    for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        if (diagnostic.cause != .invalid_env_allow) continue;
+        found = true;
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try writeDiagnosticLine(&writer, diagnostic);
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), "env_allow must be a list of at most 64 variable names (letters, digits, and _, not starting with a digit)") != null);
     }
     try std.testing.expect(found);
 }
@@ -3734,7 +4206,7 @@ test "late reserved custom connection keeps loading sibling connections with a w
         found = true;
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try writeDiagnosticMetadata(&writer, diagnostic);
+        try writeDiagnosticLine(&writer, diagnostic);
         try std.testing.expect(std.mem.find(
             u8,
             writer.buffered(),
@@ -3803,7 +4275,7 @@ test "slash menu categories parses merges and rejects invalid types" {
     );
 }
 
-test "first_call_tool_choice parses merges and round trips" {
+test "first_call_tool_choice parses and merges" {
     var absent = try parseSettingsJson(std.testing.allocator, "{}");
     defer absent.deinit(std.testing.allocator);
     try std.testing.expect(absent.first_call_tool_choice == null);
@@ -3816,12 +4288,6 @@ test "first_call_tool_choice parses merges and round trips" {
     defer second.deinit(std.testing.allocator);
     try mergeSettings(&first, &second, std.testing.allocator);
     try std.testing.expectEqual(types.ToolChoice.auto, first.first_call_tool_choice.?);
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"first_call_tool_choice\":\"none\"}", .{});
-    defer parsed.deinit();
-    const json = try serializeJsonObject(std.testing.allocator, parsed.value);
-    defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"first_call_tool_choice\":\"none\"") != null);
 }
 
 test "first_call_tool_choice ignores unknown strings and rejects invalid types" {
@@ -3867,6 +4333,90 @@ test "review_model parses, merges, and yields to FX_REVIEW_MODEL" {
     var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("process/review", result.settings.review_model.?);
+}
+
+test "a profile with older tool_placement words loads them as the new words, with one note that names each entry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+    const home = try TestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    const text = try std.testing.allocator.print(
+        "{{\"tool_placement\":{{\"web_search\":\"toolbox\",\"monitor\":\"always\"}},\"workspaces\":{{\"{s}\":{{\"tool_placement\":{{\"shell\":\"direct\"}}}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(text);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+    var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tool_placement.Placement.on_demand, result.settings.tool_placement.get(.web_search).?);
+    try std.testing.expectEqual(tool_placement.Placement.always, result.settings.tool_placement.get(.shell).?);
+    try std.testing.expectEqual(@as(usize, 1), result.diagnostics.len);
+    const note = result.diagnostics[0];
+    try std.testing.expectEqual(ConfigDiagnosticCause.older_tool_placement_words, note.cause);
+    try std.testing.expect(!note.ignoresFile() and !note.reportAtStartup());
+    try std.testing.expectEqualStrings(
+        "In ~/.fx/settings.json, tool_placement uses older words: web_search is toolbox, now called on_demand; " ++
+            "shell in this folder's entry is direct, now called always. They work the same, and keep working",
+        note.note().?,
+    );
+    var line: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer line.deinit();
+    try writeDiagnosticLine(&line.writer, note);
+    try std.testing.expectEqualStrings(
+        "~/.fx/settings.json: tool_placement uses older words: web_search is toolbox, now called on_demand; " ++
+            "shell in this folder's entry is direct, now called always. They work the same, and keep working",
+        line.written(),
+    );
+
+    // The new words say nothing, and a file fx ignores says only why.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"tool_placement\":{\"web_search\":\"on_demand\",\"shell\":\"always\"}}\n");
+    var current = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), current.diagnostics.len);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"tool_placement\":{\"web_search\":\"toolbox\",\"shell\":\"hidden\"}}\n");
+    var refused = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer refused.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), refused.diagnostics.len);
+    try std.testing.expectEqual(ConfigDiagnosticCause.invalid_tool_placement, refused.diagnostics[0].cause);
+    line.clearRetainingCapacity();
+    try writeDiagnosticLine(&line.writer, refused.diagnostics[0]);
+    try std.testing.expect(std.mem.endsWith(u8, line.written(), "with the value \"always\" or \"on_demand\""));
+}
+
+test "valueAsRead gives the value each reader takes from a layer's text, or null for text it refuses" {
+    const Case = struct { key: []const u8, raw: std.json.Value, read: ?[]const u8 };
+    for ([_]Case{
+        .{ .key = "effort", .raw = .{ .string = "HIGH" }, .read = "HIGH" },
+        .{ .key = "effort", .raw = .{ .string = "Adaptive" }, .read = "auto" },
+        .{ .key = "effort", .raw = .null, .read = "auto" },
+        .{ .key = "first_call_tool_choice", .raw = .{ .string = " None\n" }, .read = "none" },
+        .{ .key = "first_call_tool_choice", .raw = .{ .string = "sometimes" }, .read = null },
+        .{ .key = "permission_mode", .raw = .{ .string = "yolo" }, .read = "full-access" },
+        .{ .key = "provider", .raw = .{ .string = "GATEWAY" }, .read = "gateway" },
+        .{ .key = "provider", .raw = .{ .string = "bad provider!" }, .read = null },
+        .{ .key = "review_model", .raw = .{ .string = "\topenai/gpt-5 " }, .read = "openai/gpt-5" },
+        .{ .key = "review_model", .raw = .{ .string = "  " }, .read = null },
+        .{ .key = "update_channel", .raw = .{ .string = "Dev" }, .read = "dev" },
+        .{ .key = "tool_placement.shell", .raw = .{ .string = "Direct" }, .read = "always" },
+        // Read as written.
+        .{ .key = "theme", .raw = .{ .string = "Light" }, .read = "Light" },
+        .{ .key = settings_keys.sandbox_team_key, .raw = .{ .string = "acme" }, .read = "acme" },
+    }) |case| {
+        const read = valueAsRead(case.key, case.raw);
+        if (case.read) |expected| {
+            try std.testing.expectEqualStrings(expected, read.?.string);
+        } else {
+            try std.testing.expect(read == null);
+        }
+    }
+    try std.testing.expectEqual(@as(i64, 8), valueAsRead("max_agent_steps", .{ .integer = 8 }).?.integer);
 }
 
 test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Vercel name" {
@@ -4063,7 +4613,7 @@ test "a workspace override reads a renamed group under its older name" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expect(ordinary.notification_turn_end.?);
     try std.testing.expect(ordinary.notification_attention_required.?);
@@ -4114,6 +4664,24 @@ test "setting overrides sit above the files, nest dotted keys, and keep the last
     try std.testing.expect(settings.fast_mode.?);
 }
 
+test "--config experimental.respond_style_short overrides the file for one run and keeps the last value" {
+    const alloc = std.testing.allocator;
+    var settings = try parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":false}}");
+    defer settings.deinit(alloc);
+
+    try applySettingOverrides(alloc, &settings, &.{.{ .key = "experimental.respond_style_short", .value = .{ .bool = true } }});
+    try std.testing.expect(settings.experimental_respond_style_short.?);
+
+    try applySettingOverrides(alloc, &settings, &.{
+        .{ .key = "experimental.respond_style_short", .value = .{ .bool = false } },
+        .{ .key = "experimental.respond_style_short", .value = .{ .bool = true } },
+    });
+    try std.testing.expect(settings.experimental_respond_style_short.?);
+
+    try applySettingOverrides(alloc, &settings, &.{.{ .key = "experimental.respond_style_short", .value = .{ .bool = false } }});
+    try std.testing.expectEqual(false, settings.experimental_respond_style_short.?);
+}
+
 test "obsolete web_fetch worker model setting is ignored" {
     var parsed = try parseSettingsJson(std.testing.allocator, "{\"web_fetch_worker_model\":false,\"model\":\"provider/model\"}");
     defer parsed.deinit(std.testing.allocator);
@@ -4139,7 +4707,7 @@ test "workspace override can change effort from high to auto" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(types.ReasoningEffort.auto, settings.effort.?);
@@ -4162,7 +4730,7 @@ test "profile workspace settings effort null loads as auto" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(types.ReasoningEffort.auto, settings.effort.?);
@@ -4181,7 +4749,7 @@ test "invalid permission mode returns InvalidPermissionMode" {
     const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
     defer std.testing.allocator.free(workspace_root);
 
-    try std.testing.expectError(error.InvalidPermissionMode, loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root));
+    try std.testing.expectError(error.InvalidPermissionMode, loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve));
 }
 
 test "oversized user and workspace settings propagate StreamTooLong" {
@@ -4202,11 +4770,11 @@ test "oversized user and workspace settings propagate StreamTooLong" {
     defer std.testing.allocator.free(workspace_settings);
 
     try writeRepeatedByteAbsolute(user_settings, 'a', max_settings_bytes + 1);
-    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root));
+    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve));
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
     try writeRepeatedByteAbsolute(workspace_settings, 'b', max_settings_bytes + 1);
-    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root));
+    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve));
 }
 
 test "permission rules parse from workspace override" {
@@ -4228,7 +4796,7 @@ test "permission rules parse from workspace override" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expect(settings.has_permission_rules);
@@ -4255,7 +4823,7 @@ test "later permission layers replace earlier rules" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expect(settings.has_permission_rules);
@@ -4282,7 +4850,7 @@ test "empty workspace override permission clears earlier rules" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expect(settings.has_permission_rules);
@@ -4302,7 +4870,7 @@ test "nested permission config preserves JSON object order" {
     const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
     defer std.testing.allocator.free(workspace_root);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 4), settings.permission_rules.rules.len);
@@ -4339,21 +4907,23 @@ test "parsePermissionAction accepts only exact case-insensitive labels" {
     try std.testing.expect(parsePermissionAction("accept") == null);
 }
 
-test "userSettingsPath follows absent and present HOME" {
+test "the profile settings path follows absent and present HOME" {
     {
         const home = try TestHome.install(std.testing.allocator, null);
         defer home.deinit();
 
-        try std.testing.expect(try userSettingsPath(std.testing.allocator) == null);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expect(paths.user_settings == null);
     }
 
     {
         const home = try TestHome.install(std.testing.allocator, "/Users/tester");
         defer home.deinit();
 
-        const path = (try userSettingsPath(std.testing.allocator)).?;
-        defer std.testing.allocator.free(path);
-        try std.testing.expectEqualStrings("/Users/tester/.fx/settings.json", path);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("/Users/tester/.fx/settings.json", paths.user_settings.?);
     }
 }
 
@@ -4371,18 +4941,18 @@ test "HOME test helper remains stable across absent A and B states" {
         const home = try TestHome.install(std.testing.allocator, "/home/a");
         defer home.deinit();
 
-        const path = (try userSettingsPath(std.testing.allocator)).?;
-        defer std.testing.allocator.free(path);
-        try std.testing.expectEqualStrings("/home/a/.fx/settings.json", path);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("/home/a/.fx/settings.json", paths.user_settings.?);
     }
 
     {
         const home = try TestHome.install(std.testing.allocator, "/home/b");
         defer home.deinit();
 
-        const path = (try userSettingsPath(std.testing.allocator)).?;
-        defer std.testing.allocator.free(path);
-        try std.testing.expectEqualStrings("/home/b/.fx/settings.json", path);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("/home/b/.fx/settings.json", paths.user_settings.?);
     }
 }
 
@@ -4973,7 +5543,7 @@ test "malformed project profile-only settings are ignored before value parsing" 
     );
     try std.testing.expectError(
         error.InvalidMaxAgentStepsType,
-        loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root),
+        loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve),
     );
 }
 
@@ -5055,7 +5625,7 @@ test "workspace statusline is global only in ordinary and detailed loads" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expectEqual(true, ordinary.statusline_workspace.?);
 
@@ -5063,6 +5633,186 @@ test "workspace statusline is global only in ordinary and detailed loads" {
     defer detailed.deinit(std.testing.allocator);
     try std.testing.expectEqual(true, detailed.settings.statusline_workspace.?);
     try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+}
+
+test "a workspace entry never sets the keys workspaceEntrySets refuses, in ordinary and detailed loads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const user_settings = try alloc.print(
+        "{{\"workspaces\":{{\"{s}\":{{\"update_channel\":\"dev\",\"status_line\":{{\"workspace\":false}},\"provider\":\"codex\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer alloc.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+
+    for (workspace_entry_unread_keys) |key| try std.testing.expect(!workspaceEntrySets(key));
+    try std.testing.expect(workspaceEntrySets("provider"));
+
+    var ordinary = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
+    defer ordinary.deinit(alloc);
+    try std.testing.expect(ordinary.update_channel == null);
+    try std.testing.expect(ordinary.statusline_workspace == null);
+    try std.testing.expect(std.meta.activeTag(ordinary.provider.?) == .codex);
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    try std.testing.expect(detailed.settings.update_channel == null);
+    try std.testing.expect(detailed.settings.statusline_workspace == null);
+    try std.testing.expect(std.meta.activeTag(detailed.settings.provider.?) == .codex);
+}
+
+test "experimental.intercom is read only as a boolean at the profile's top level and stays off by default" {
+    const alloc = std.testing.allocator;
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), absent.experimental_intercom);
+    var on = try parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":true}}");
+    defer on.deinit(alloc);
+    try std.testing.expectEqual(true, on.experimental_intercom.?);
+    var off = try parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":false}}");
+    defer off.deinit(alloc);
+    try std.testing.expectEqual(false, off.experimental_intercom.?);
+    var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"intercom\":true}}", .project);
+    defer project.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), project.experimental_intercom);
+    try std.testing.expect(on.intercom_ignored == null);
+    // A value of another type is ignored alone: the rest of the profile loads,
+    // and the value is kept, bounded and printable, for the notice.
+    for ([_]struct { json: []const u8, shown: []const u8 }{
+        .{ .json = "\"true\"", .shown = "\"true\"" },
+        .{ .json = "1", .shown = "1" },
+        .{ .json = "null", .shown = "null" },
+        .{ .json = "{}", .shown = "{}" },
+        .{ .json = "\"\\u001b[31mred\"", .shown = "\"\\u001b[31mred\"" },
+        .{ .json = "\"" ++ text_utils.repeat("x", 60) ++ "\"", .shown = "\"" ++ text_utils.repeat("x", 44) ++ "..." },
+    }) |case| {
+        const text = try alloc.print("{{\"theme\":\"light\",\"experimental\":{{\"intercom\":{s}}}}}", .{case.json});
+        defer alloc.free(text);
+        var ignored = try parseSettingsJson(alloc, text);
+        defer ignored.deinit(alloc);
+        try std.testing.expectEqual(@as(?bool, null), ignored.experimental_intercom);
+        try std.testing.expectEqualStrings(case.shown, ignored.intercom_ignored.?.text());
+        try std.testing.expectEqualStrings("light", ignored.theme.?);
+    }
+}
+
+test "neither a workspace entry nor .fx.json changes experimental.intercom, in ordinary and detailed loads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"experimental\":{\"intercom\":true}}");
+
+    for ([_]struct { top: []const u8, entry: []const u8, expected: ?bool, notice: bool = false }{
+        .{ .top = "{}", .entry = "true", .expected = null },
+        .{ .top = "{\"intercom\":false}", .entry = "true", .expected = false },
+        .{ .top = "{\"intercom\":true}", .entry = "false", .expected = true },
+        // A workspace entry of the wrong type is never read, so it needs no notice.
+        .{ .top = "{}", .entry = "\"true\"", .expected = null },
+        // A top-level value of the wrong type is ignored alone, with a notice.
+        .{ .top = "{\"intercom\":\"true\"}", .entry = "true", .expected = null, .notice = true },
+    }) |case| {
+        const user_settings = try alloc.print(
+            "{{\"experimental\":{s},\"workspaces\":{{\"{s}\":{{\"experimental\":{{\"intercom\":{s}}}}}}}}}\n",
+            .{ case.top, workspace_root, case.entry },
+        );
+        defer alloc.free(user_settings);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+
+        var ordinary = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
+        defer ordinary.deinit(alloc);
+        try std.testing.expectEqual(case.expected, ordinary.experimental_intercom);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(case.expected, detailed.settings.experimental_intercom);
+        // fx tells the person that .fx.json can't set it; the workspace entry
+        // needs no notice, as for update_channel.
+        try std.testing.expectEqual(@as(usize, 1) + @intFromBool(case.notice), detailed.diagnostics.len);
+        try std.testing.expectEqual(ConfigDiagnosticCause.ignored_project_user_only_setting, detailed.diagnostics[0].cause);
+        try std.testing.expectEqualStrings("experimental", detailed.diagnostics[0].setting_key.?);
+        if (case.notice) {
+            const notice = detailed.diagnostics[1];
+            try std.testing.expectEqual(ConfigDiagnosticCause.invalid_intercom, notice.cause);
+            try std.testing.expectEqual(ConfigLayer.user, notice.layer);
+            try std.testing.expect(!notice.ignoresFile());
+            var line: std.Io.Writer.Allocating = .init(alloc);
+            defer line.deinit();
+            try writeDiagnosticLine(&line.writer, notice);
+            try std.testing.expectEqualStrings(
+                "~/.fx/settings.json: experimental.intercom is ignored, since \"true\" isn't true or false, so Intercom stays off; other settings still load",
+                line.written(),
+            );
+        }
+        try std.testing.expect(!detailed.layer_uses.sets(.user_workspace, "experimental.intercom"));
+    }
+
+    // A profile fx can't read as settings leaves it off, even when its text says true.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"intercom\":true}");
+    var malformed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer malformed.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), malformed.settings.experimental_intercom);
+    try std.testing.expect(malformed.diagnostics.len > 0);
+
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/settings.json");
+    var unreadable = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer unreadable.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), unreadable.settings.experimental_intercom);
+}
+
+test "layer_uses records the loader's decision for the top level and the workspace entry apart" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const Case = struct { top: []const u8, entry: []const u8, uses: LayerUses };
+    for ([_]Case{
+        // A refused top level, nothing to salvage: its workspace entry is still merged.
+        .{ .top = "\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .none, .user_workspace = .merged } },
+        // A refused top level with a provider: the loader salvages its routing.
+        .{ .top = "\"provider\":\"codex\",\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .routing_only, .user_workspace = .merged } },
+        // A refused workspace entry beside a merged top level.
+        .{ .top = "\"effort\":\"high\"", .entry = "\"permission_mode\":\"bogus\"", .uses = .{ .user_global = .merged, .user_workspace = .none } },
+        .{ .top = "\"effort\":\"high\"", .entry = "\"effort\":\"low\"", .uses = .{ .user_global = .merged, .user_workspace = .merged } },
+    }) |case| {
+        const text = try alloc.print("{{{s},\"workspaces\":{{\"{s}\":{{{s}}}}}}}\n", .{ case.top, workspace_root, case.entry });
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(case.uses, detailed.layer_uses);
+    }
+
+    // A file fx cannot parse gives no layer at all.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{ not json\n");
+    var unreadable = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer unreadable.deinit(alloc);
+    try std.testing.expectEqual(LayerUses{}, unreadable.layer_uses);
+
+    const salvaged: LayerUses = .{ .user_global = .routing_only };
+    try std.testing.expect(salvaged.sets(.user_global, "provider"));
+    try std.testing.expect(!salvaged.sets(.user_global, "effort"));
+    try std.testing.expect(!LayerUses.all_merged.sets(.user_workspace, "update_channel"));
+    try std.testing.expect(LayerUses.all_merged.sets(.user_workspace, "effort"));
 }
 
 test "ordinary and detailed loads agree on workspace overrides with legacy statusline containers" {
@@ -5084,7 +5834,7 @@ test "ordinary and detailed loads agree on workspace overrides with legacy statu
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"fast_mode\":true,\"max_agent_steps\":42}\n");
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expectEqual(false, ordinary.fast_mode.?);
     try std.testing.expectEqual(@as(usize, 42), ordinary.max_agent_steps.?);
@@ -5160,7 +5910,7 @@ test "notification settings merge global and workspace while project values are 
         "{\"sound\":{\"turn_end\":false,\"attention_required\":false}}",
     );
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expectEqual(true, ordinary.notification_turn_end.?);
     try std.testing.expectEqual(true, ordinary.notification_attention_required.?);
@@ -5617,7 +6367,7 @@ test "update channel resolves only from the global user profile" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"update_channel\":\"stable\"}");
 
-    var settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer settings.deinit(alloc);
     try std.testing.expectEqual(update_target.Channel.dev, settings.update_channel.?);
 }
@@ -6073,8 +6823,8 @@ test "configuredProviderMessage names failed sign-in command without arguments a
 
     const msg = (try configuredProviderMessage(alloc, error.ConfiguredCommandAuthFailed)).?;
     defer alloc.free(msg);
-    try std.testing.expect(std.mem.find(u8, msg, "connection glm (/bin/sh) failed:") != null);
-    try std.testing.expect(std.mem.find(u8, msg, "no session") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "connection glm (/bin/sh) failed: the helper exited with status 3;") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "no session") == null);
     try std.testing.expect(std.mem.find(u8, msg, "providers.glm.auth.command") != null);
     try std.testing.expect(std.mem.find(u8, msg, "~/.fx/settings.json") != null);
     try std.testing.expect(std.mem.find(u8, msg, "--secret-arg") == null);
@@ -6298,8 +7048,8 @@ test "a refused FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL never a
 
     var detail: std.Io.Writer.Allocating = .init(alloc);
     defer detail.deinit();
-    try writeDiagnosticMetadata(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
-    try std.testing.expectEqualStrings("; " ++ comptime types.RefusedEnvOverride.provider_order.rule(), detail.written());
+    try writeDiagnosticLine(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
+    try std.testing.expectEqualStrings("FX_PROVIDER_ORDER has a value fx can't use; it accepts " ++ comptime types.RefusedEnvOverride.provider_order.accepts(), detail.written());
 }
 
 test "FX_REVIEW_MODEL takes a model id with spaces around it, and its rule does not say spaces are refused" {
@@ -6354,6 +7104,22 @@ test "the settings list gives the types, values, and bounds the settings parser 
         // shortcut tests check that, so the whole-file refusal below doesn't apply.
         if (key.kind == .shortcuts) continue;
         const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
+        // A bad `gateway_endpoint` fails only itself: the Gateway credential
+        // says why, and the rest of the profile still loads.
+        if (std.mem.eql(u8, key.name, "gateway_endpoint")) {
+            try expectSettingForTest(layer, key.name, "\"wrong\"", true);
+            try expectSettingForTest(layer, key.name, "{}", true);
+            continue;
+        }
+        // A bad `fast_talker` value fails only itself: `fast_talker.parse`
+        // keeps it as a problem for fx doctor, and the rest still loads.
+        if (std.mem.eql(u8, key.name, fast_talker.key)) {
+            try expectSettingForTest(layer, key.name, "\"wrong\"", true);
+            try expectSettingForTest(layer, key.name, "{\"codex\":{\"effort\":7}}", true);
+            try expectSettingForTest(layer, key.name, "{}", true);
+            try expectSettingForTest(.project, key.name, "\"wrong\"", true);
+            continue;
+        }
         const wrong = switch (key.kind) {
             .string, .string_or_null => try alloc.dupe(u8, "5"),
             .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children()[0]}),
@@ -6438,8 +7204,13 @@ test "the settings list names every value the settings enums accept" {
     for (std.meta.tags(types.CredentialSource)) |source| {
         if (types.parseCredentialSource(@tagName(source)) != null) try std.testing.expect(listed.has("credential_source", @tagName(source)));
     }
-    for (std.meta.tags(tool_placement.Placement)) |placement| try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
-    try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
+    // Each placement is listed in its new word and its older one, which a
+    // settings file may keep forever.
+    for (std.meta.tags(tool_placement.Placement)) |placement| {
+        try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
+        try std.testing.expect(listed.has("tool_placement", placement.olderWord()));
+    }
+    try std.testing.expectEqual(2 * std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
 }
 
 test "experimental.monitor is read from the profile only and stays off by default" {
@@ -6456,6 +7227,26 @@ test "experimental.monitor is read from the profile only and stays off by defaul
     try std.testing.expectEqual(@as(?bool, null), project.experimental_monitor);
     // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalMonitorType, parseSettingsJson(alloc, "{\"experimental\":{\"monitor\":\"yes\"}}"));
+}
+
+test "experimental.respond_style_short is read from the profile only and stays off by default" {
+    const alloc = std.testing.allocator;
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), absent.experimental_respond_style_short);
+    var on = try parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":true}}");
+    defer on.deinit(alloc);
+    try std.testing.expect(on.experimental_respond_style_short.?);
+    var off = try parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":false}}");
+    defer off.deinit(alloc);
+    try std.testing.expectEqual(false, off.experimental_respond_style_short.?);
+    // A repository's committed .fx.json can never turn it on.
+    var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"respond_style_short\":true}}", .project);
+    defer project.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), project.experimental_respond_style_short);
+    // Only a JSON boolean counts: a string or a number is refused, never read as on.
+    try std.testing.expectError(error.InvalidExperimentalRespondStyleShortType, parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":\"true\"}}"));
+    try std.testing.expectError(error.InvalidExperimentalRespondStyleShortType, parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":1}}"));
 }
 
 test "experimental.sandbox_execution is read from the profile only and stays off by default" {
@@ -6528,6 +7319,35 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
 }
 
+test "a failed project MCP save says which path failed: fx's folder, the save's lock, or the settings file" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    try tmp.dir.createDirPath(zio, "lock/.fx/settings.lock");
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "lock", workspace, .lock);
+
+    try tmp.dir.createDirPath(zio, "file/.fx/settings.json");
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "file", workspace, .file);
+
+    try tmp.dir.createDirPath(zio, "folder");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "folder/.fx", .data = "" });
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "folder", workspace, .folder);
+}
+
+fn expectProjectMcpSaveFails(alloc: Allocator, dir: std.Io.Dir, home_name: []const u8, workspace: []const u8, path: settings_store.SavePath) !void {
+    const home = try io_mod.dirRealpathAlloc(alloc, dir, home_name);
+    defer alloc.free(home);
+    var attempt = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer attempt.deinit(alloc);
+    try std.testing.expect(attempt == .failure);
+    try std.testing.expectEqual(@as(?settings_store.SavePath, path), attempt.failure.path);
+}
+
 test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an entry it leaves empty goes away" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6571,6 +7391,39 @@ test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an 
     var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
     defer trusted_again.deinit(alloc);
     try std.testing.expect(trusted_again == .outcome);
+}
+
+test "fast_talker is read from the profile top level only, and a bad entry keeps the rest" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const user_settings = try alloc.print(
+        \\{{"theme":"light","fast_talker":{{"codex":{{"model":"gpt-5.4-mini","effort":"low"}},"grok":3}},
+        \\ "workspaces":{{"{s}":{{"fast_talker":{{"gateway":{{"model":"workspace/model"}}}}}}}}}}
+    , .{workspace_root});
+    defer alloc.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"fast_talker\":{\"gateway\":{\"effort\":\"high\"}}}");
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    const talker = &detailed.settings.fast_talker;
+    try std.testing.expectEqualStrings("gpt-5.4-mini", talker.entryFor(.codex).model.id);
+    try std.testing.expectEqualStrings("low", talker.entryFor(.codex).effort.named.label());
+    try std.testing.expect(talker.entryFor(.grok).model == .invalid);
+    try std.testing.expectEqualStrings("fast_talker.grok", talker.problems.items[0].path);
+    // Neither the workspace entry nor the project file reaches the map.
+    const gateway = talker.entryFor(.gateway);
+    try std.testing.expect(gateway.model == .main and gateway.effort == .lowest);
+    try std.testing.expectEqualStrings("light", detailed.settings.theme.?);
+    try expectIgnoredProjectKey(detailed.diagnostics, "fast_talker");
 }
 
 test "shortcuts are read from the profile top level only" {
@@ -6620,7 +7473,7 @@ test "a reserved shortcut names its reason, and only the map is dropped" {
     try std.testing.expectEqualStrings("light", settings.theme.?);
     try std.testing.expect(settings.shortcuts == null);
     try std.testing.expectEqualStrings(
-        "shortcuts.ctrl+c; ctrl+c is reserved for fx: interrupts a running turn and exits",
+        "shortcuts.ctrl+c: ctrl+c is reserved for fx: interrupts a running turn and exits",
         settings.shortcut_problem.?,
     );
 }
@@ -6634,7 +7487,7 @@ test "a hand-written refused command is named at load, and only the map is dropp
     try std.testing.expectEqualStrings("light", settings.theme.?);
     try std.testing.expect(settings.shortcuts == null);
     try std.testing.expectEqualStrings(
-        "shortcuts.ctrl+u; /permissions ask is not available from shortcuts",
+        "shortcuts.ctrl+u: /permissions ask is not available from shortcuts",
         settings.shortcut_problem.?,
     );
 }
@@ -6749,7 +7602,7 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
 
     var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
     defer detailed.deinit(alloc);
-    var merged_settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var merged_settings = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer merged_settings.deinit(alloc);
     var direct = try loadConfiguredProviders(alloc);
     defer direct.deinit(alloc);
@@ -6826,7 +7679,7 @@ test "with experimental.mods off, every loader keeps the settings providers and 
 
     var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
     defer detailed.deinit(alloc);
-    var merged_settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var merged_settings = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer merged_settings.deinit(alloc);
     var direct = try loadConfiguredProviders(alloc);
     defer direct.deinit(alloc);
@@ -6971,4 +7824,75 @@ test "too many settings connections name the providers setting with no trailing 
 test "sessionConnectionNotice includes installed mods for removed connections" {
     const notice = sessionConnectionNotice(error.ConfiguredProviderRemoved).?;
     try std.testing.expect(std.mem.find(u8, notice, "settings.json or an installed mod") != null);
+}
+
+test "a mods folder fx can't read says why in words, not by its error's name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, "mods", "not a folder\n");
+    const mods_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "mods");
+    defer std.testing.allocator.free(mods_root);
+    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(std.testing.allocator);
+        diagnostics.deinit(std.testing.allocator);
+    }
+    var registry = try mergeProfileAndModProviders(std.testing.allocator, null, mods_root, &diagnostics);
+    defer if (registry) |*reg| reg.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.items.len);
+    try std.testing.expectEqualStrings("mods folder could not be read: a part of the path is not a folder.", diagnostics.items[0].message.?);
+}
+
+test "stable refuses isolation loss and respects the workspace sandbox override" {
+    const alloc = std.testing.allocator;
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"sandbox_execution\":true}}", .{});
+        defer parsed.deinit();
+        const found = detectUnsupportedIsolation(parsed.value, "/w", false);
+        try std.testing.expect(found.any() and found.sandbox_execution and !found.remove_env_secrets);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"remove_env_secrets\":true}}", .{});
+        defer parsed.deinit();
+        const found = detectUnsupportedIsolation(parsed.value, "/w", false);
+        try std.testing.expect(found.any() and !found.sandbox_execution and found.remove_env_secrets);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            "{\"experimental\":{\"sandbox_execution\":true,\"remove_env_secrets\":false},\"workspaces\":{\"/w\":{\"experimental\":{\"sandbox_execution\":false,\"remove_env_secrets\":true}}}}",
+            .{},
+        );
+        defer parsed.deinit();
+        // Workspace override can turn sandbox_execution off for `/w`, while remove_env_secrets is top-level only.
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/other", false).sandbox_execution);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"mods\":true,\"hooks\":false,\"monitor\":true,\"sandbox_execution\":false}}", .{});
+        defer parsed.deinit();
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+    }
+}
+
+test "stable refuses enabled profile hooks but dev can run them" {
+    const alloc = std.testing.allocator;
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"experimental":{"hooks":true},"workspaces":{"/w":{"experimental":{"hooks":false}}}}
+        , .{});
+        defer parsed.deinit();
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/other", false).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", true).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"workspaces":{"/w":{"experimental":{"hooks":true}}}}
+        , .{});
+        defer parsed.deinit();
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/w", false).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", false).any());
+    }
 }

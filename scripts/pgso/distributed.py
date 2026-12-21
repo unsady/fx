@@ -6,15 +6,18 @@ import dataclasses
 import argparse
 import errno
 import json
+import math
 import os
 import pathlib
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import (
     Corpus,
+    CorpusResult,
     CorpusRunError,
     Scenario,
     load_corpus,
@@ -28,6 +31,7 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_executable,
     copy_file,
+    copy_notes,
     hash_and_size,
     is_scenario_name,
     make_folder,
@@ -41,6 +45,11 @@ from scripts.pgso.model import (
     verify_identity,
     write_text_replacing,
 )
+from scripts.pgso.ir_cold_pre_minsize import (
+    append_github_step_summary,
+    format_cold_pre_minsize_summary_markdown,
+    summarize_cold_pre_minsize_evidence,
+)
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
@@ -50,8 +59,12 @@ from scripts.pgso.pipeline import (
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
+    run_with_outliner_suffix_fallback,
     verify_candidate,
+    zeroext_i16_evidence,
 )
+from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
     STARTUP_COMMANDS,
@@ -66,58 +79,204 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
-from scripts.pgso import platforms
+from scripts.pgso.runner import PipelineCancelled, cancellation_guard, emit_progress, entry_text, error_with_notes, json_result, run_checked, show, show_result
+from scripts.pgso import behavior_parts, platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CORPUS = REPO_ROOT / "scripts" / "pgso" / "corpus.json"
+DEFAULT_WEIGHTS = REPO_ROOT / "scripts" / "pgso" / "shard-weights.json"
 REQUIRED_BUN_VERSION = "1.3.14"
 REQUIRED_HYPERFINE_VERSION = "1.20.0"
+
+SHARD_PHASES = ("training", "behavior", "measure")
+
+# Jobs for each planned phase on each build target. Every job pays a runner's
+# setup and, on macOS, a long wait for one of the few runners, so macOS uses as
+# few jobs as keep its longest one near its longest single item:
+# verify-tui-resume alone takes about 34 minutes of behavior there. Linux
+# runners have no wait, so Linux uses as many jobs as bring its longest one
+# down to its longest single item, such as verify-tui-resume (about 19 minutes
+# of behavior).
+SHARD_COUNTS = {
+    "aarch64-macos": {"training": 5, "behavior": 7, "measure": 2},
+    "aarch64-linux": {"training": 7, "behavior": 9, "measure": 2},
+    "x86_64-linux": {"training": 7, "behavior": 9, "measure": 2},
+}
+
+# A scenario in a training or behavior shard fails as hung once it runs this
+# many times its measured weight, so a shard as a whole gets about three times
+# its normal time. The floor covers short scenarios, whose time varies more
+# than their weight on a busy runner: verify-tui-control-dir took 17 s on one
+# macOS run and 82 s on another. The scenario's corpus timeout stays the
+# ceiling, so no scenario gets longer than it had.
+SCENARIO_TIME_LIMIT_FACTOR = 3
+SCENARIO_TIME_LIMIT_FLOOR_SECONDS = 120
 
 
 @dataclasses.dataclass(frozen=True)
 class ShardPlan:
     shard_id: str
-    scenario_names: tuple[str, ...]
+    names: tuple[str, ...]
     weight: float
 
 
+@dataclasses.dataclass(frozen=True)
+class ShardWeights:
+    """Measured seconds of each corpus scenario and each measurement, from
+    `shard-weights.json`."""
+
+    scenarios: Mapping[str, int]
+    measurements: Mapping[str, int]
+
+
+def _weight_table(value: object, label: str) -> dict[str, int]:
+    if not isinstance(value, dict) or not value:
+        raise PgsoError(f"shard weights {label} must be a nonempty object")
+    table: dict[str, int] = {}
+    for name, seconds in value.items():
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
+            raise PgsoError(f"shard weight of {name} must be a positive integer of seconds")
+        table[name] = seconds
+    return table
+
+
+def load_shard_weights(path: pathlib.Path) -> ShardWeights:
+    document = _read_json(path, "shard weights")
+    if set(document) != {"scenarios", "measurements"}:
+        raise PgsoError("shard weights must hold exactly scenarios and measurements")
+    return ShardWeights(
+        scenarios=_weight_table(document["scenarios"], "scenarios"),
+        measurements=_weight_table(document["measurements"], "measurements"),
+    )
+
+
+def measurement_names() -> tuple[str, ...]:
+    return (
+        *(f"startup-{name}" for name, _argv in STARTUP_COMMANDS),
+        *(workload.name for plan in BENCHMARK_PLANS for workload in plan.workloads),
+    )
+
+
+def require_exact_weights(
+    weights: Mapping[str, int],
+    names: Sequence[str],
+    label: str,
+    source: pathlib.Path,
+) -> None:
+    """Fail unless `weights`, read from `source`, names exactly `names`: a
+    missing weight would leave an item out of the balance, and a stale one
+    hides a removal."""
+    missing = sorted(set(names) - set(weights))
+    if missing:
+        raise PgsoError(
+            f"{label} without a weight in {display(str(source))}: "
+            + ", ".join(missing)
+        )
+    stale = sorted(set(weights) - set(names))
+    if stale:
+        raise PgsoError(
+            f"stale {label} weight in {display(str(source))}: "
+            + ", ".join(stale)
+        )
+
+
+def scenario_time_limit(scenario: Scenario, weight_seconds: int) -> float:
+    """Seconds one run of `scenario` may take in a shard before it fails."""
+    return min(
+        scenario.timeout_seconds,
+        max(SCENARIO_TIME_LIMIT_FLOOR_SECONDS, SCENARIO_TIME_LIMIT_FACTOR * weight_seconds),
+    )
+
+
+def run_shard_scenarios(
+    shard_id: str,
+    selected: Corpus,
+    weights: Mapping[str, int],
+    run: Callable[[Corpus], CorpusResult],
+) -> CorpusResult:
+    """Run a shard's scenarios with `run`, each limited by
+    `scenario_time_limit`. A scenario that fails, such as one that ran past
+    its limit, fails the shard with an error that names the shard and the
+    scenario; a timeout is never a skip or a pass."""
+    scenarios = selected.candidate_scenarios
+    missing = sorted(scenario.name for scenario in scenarios if scenario.name not in weights)
+    if missing:
+        raise PgsoError(
+            f"{shard_id}: scenario without a weight in scripts/pgso/shard-weights.json: "
+            + ", ".join(missing)
+        )
+    limits = {
+        scenario.name: scenario_time_limit(scenario, weights[scenario.name])
+        for scenario in scenarios
+    }
+    limited = dataclasses.replace(
+        selected,
+        scenarios=tuple(
+            dataclasses.replace(scenario, timeout_seconds=limits[scenario.name])
+            for scenario in selected.scenarios
+        ),
+        verification_scenarios=tuple(
+            dataclasses.replace(scenario, timeout_seconds=limits[scenario.name])
+            for scenario in selected.verification_scenarios
+        ),
+    )
+    try:
+        return run(limited)
+    except CorpusRunError as error:
+        shard_error = copy_notes(error, CorpusRunError(f"{shard_id}: {error}", error.result))
+        # What a run on the control found goes with the error, so the shard's
+        # manifest and job summary still record it.
+        shard_error.control_check = error.control_check
+        failed = next(
+            (item.name for item in error.result.results if item.status == "failed"),
+            None,
+        )
+        if failed in limits:
+            shard_error.add_note(
+                f"{failed} has a time limit of {limits[failed]:g} s in {shard_id}: "
+                f"{SCENARIO_TIME_LIMIT_FACTOR} times its {weights[failed]} s in "
+                f"scripts/pgso/shard-weights.json, at least "
+                f"{SCENARIO_TIME_LIMIT_FLOOR_SECONDS} s, and at most its corpus timeout"
+            )
+        raise shard_error from error
+
+
 def plan_shards(
-    scenarios: Sequence[Scenario],
+    items: Sequence[tuple[str, float]],
     *,
     maximum_shards: int,
     prefix: str,
 ) -> tuple[ShardPlan, ...]:
+    """Pack named items into at most `maximum_shards` shards, heaviest first,
+    each into the lightest shard so far."""
     if maximum_shards <= 0:
         raise PgsoError("maximum shard count must be positive")
     if re.fullmatch(r"[a-z][a-z0-9-]*", prefix) is None:
         raise PgsoError(f"invalid shard prefix: {prefix!r}")
-    if not scenarios:
-        raise PgsoError("cannot shard an empty scenario collection")
-    names = [scenario.name for scenario in scenarios]
+    if not items:
+        raise PgsoError("cannot shard an empty collection")
+    names = [name for name, _weight in items]
     if len(names) != len(set(names)):
-        raise PgsoError("cannot shard duplicate scenario names")
+        raise PgsoError("cannot shard duplicate names")
+    if any(weight <= 0 for _name, weight in items):
+        raise PgsoError("shard weights must be positive")
 
-    shard_count = min(maximum_shards, len(scenarios))
-    assignments: list[list[Scenario]] = [[] for _ in range(shard_count)]
+    shard_count = min(maximum_shards, len(items))
+    assignments: list[list[str]] = [[] for _ in range(shard_count)]
     weights = [0.0] * shard_count
-    ordered = sorted(
-        scenarios,
-        key=lambda scenario: (-scenario.timeout_seconds, scenario.name),
-    )
-    for scenario in ordered:
+    for name, weight in sorted(items, key=lambda item: (-item[1], item[0])):
         shard_index = min(range(shard_count), key=lambda index: (weights[index], index))
-        assignments[shard_index].append(scenario)
-        weights[shard_index] += scenario.timeout_seconds
+        assignments[shard_index].append(name)
+        weights[shard_index] += weight
 
     width = max(2, len(str(shard_count)))
     return tuple(
         ShardPlan(
             shard_id=f"{prefix}-{index + 1:0{width}d}",
-            scenario_names=tuple(scenario.name for scenario in assignment),
+            names=tuple(assignment),
             weight=weights[index],
         )
         for index, assignment in enumerate(assignments)
@@ -125,13 +284,31 @@ def plan_shards(
 
 
 def matrix_payload(shards: Sequence[ShardPlan]) -> dict[str, object]:
-    if not shards or any(not shard.scenario_names for shard in shards):
+    if not shards or any(not shard.names for shard in shards):
         raise PgsoError("shard matrix cannot contain empty jobs")
     return {
         "include": [
             {
                 "id": shard.shard_id,
-                "scenarios": ",".join(shard.scenario_names),
+                "scenarios": ",".join(shard.names),
+            }
+            for shard in shards
+        ]
+    }
+
+
+def measure_matrix_payload(shards: Sequence[ShardPlan]) -> dict[str, object]:
+    """A measure job's startup commands and heavy workloads, kept apart
+    because the aggregate reads each kind's evidence on its own."""
+    if not shards or any(not shard.names for shard in shards):
+        raise PgsoError("shard matrix cannot contain empty jobs")
+    startup = {f"startup-{name}": name for name, _argv in STARTUP_COMMANDS}
+    return {
+        "include": [
+            {
+                "id": shard.shard_id,
+                "startup": ",".join(startup[name] for name in shard.names if name in startup),
+                "heavy": ",".join(name for name in shard.names if name not in startup),
             }
             for shard in shards
         ]
@@ -243,6 +420,8 @@ def aggregate_scenario_shards(
     merged_raw_profiles = 0
     for raw_document in documents:
         document = _mapping(raw_document, f"{phase} shard evidence")
+        if document.get("phase") == behavior_parts.PART_PHASE:
+            raise PgsoError(f"{phase} shard is a part, not a whole scenario: {document.get('shard_id')}")
         if document.get("schema_version") != 1:
             raise PgsoError(f"unsupported {phase} shard schema")
         if document.get("phase") != phase:
@@ -314,6 +493,195 @@ def aggregate_scenario_shards(
         "merged_raw_profiles": merged_raw_profiles,
         "results": ordered_results,
     }
+
+
+@dataclasses.dataclass(frozen=True)
+class _BehaviorProof:
+    part: behavior_parts.Part
+    test_file: str
+    manifest_sha256: str
+    document: dict[str, object]
+    identity: BuildIdentity
+
+
+def _load_behavior_proof(
+    folder: pathlib.Path,
+    *,
+    scenario: str,
+    count: int,
+    shard_id: str,
+    source_sha: str,
+    target: str,
+    candidate_sha256: str,
+) -> _BehaviorProof:
+    manifest = folder / "manifest.json"
+    document = _read_json(manifest, "behavior part manifest")
+    if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
+        raise PgsoError("unsupported behavior part schema")
+    if document.get("phase") != behavior_parts.PART_PHASE:
+        raise PgsoError(f"manifest is not a behavior part: phase is {document.get('phase')!r}")
+    part_fields = _mapping(document.get("part"), "behavior part metadata")
+    index = part_fields.get("index")
+    if type(part_fields.get("count")) is not int or part_fields["count"] != count or type(index) is not int:
+        raise PgsoError(f"behavior part metadata does not match {count} parts")
+    if not 1 <= index <= count:
+        raise PgsoError(f"unexpected behavior part {index}/{count}")
+    part = behavior_parts.Part(index=index, count=count)
+    test_file = part_fields.get("test_file")
+    if (
+        part_fields.get("selector") != part.selector
+        or part_fields.get("scenario") != scenario
+        or not isinstance(test_file, str)
+        or not test_file
+    ):
+        raise PgsoError(f"behavior part metadata does not match {part.selector}")
+    if document.get("shard_id") != shard_id:
+        raise PgsoError(f"behavior part {part.selector} belongs to another shard")
+    if document.get("status") != "passed":
+        raise PgsoError(f"behavior part {part.selector} did not pass: {document.get('status')!r}")
+    identity = identity_from_mapping(document.get("identity"))
+    if identity.update_channel != "stable":
+        raise PgsoError(f"behavior part {part.selector} update channel is not stable")
+    if identity.source_sha != source_sha:
+        raise PgsoError(f"behavior part {part.selector} source SHA does not match")
+    if identity.target != target:
+        raise PgsoError(f"behavior part {part.selector} target does not match")
+    if document.get("artifact_sha256") != candidate_sha256:
+        raise PgsoError(f"behavior part {part.selector} candidate digest does not match")
+    return _BehaviorProof(
+        part=part,
+        test_file=test_file,
+        manifest_sha256=read_sha256(manifest, "behavior part manifest"),
+        document=dict(document),
+        identity=identity,
+    )
+
+
+def _part_duration(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise PgsoError(f"{label} is invalid")
+    return float(value)
+
+
+def combine_behavior_parts(
+    part_dirs: Sequence[pathlib.Path],
+    destination: pathlib.Path,
+    *,
+    shard_id: str,
+    scenario: str,
+    count: int,
+    source_sha: str,
+    target: str,
+    candidate_sha256: str,
+) -> None:
+    """Writes one standard behavior manifest for `scenario` to `destination`,
+    but only when `part_dirs` hold every part 1..`count` exactly once, each a
+    passing behavior part of this shard, source, target and candidate digest,
+    with one full identity. Any other input fails before `destination` is
+    made. Its `combined_parts` lists each part in order, with the SHA-256 of
+    its manifest, for audit."""
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= behavior_parts.MAX_SAFE_INTEGER:
+        raise PgsoError("behavior part count must be a positive integer")
+    if not is_scenario_name(scenario):
+        raise PgsoError(f"scenario name is invalid: {scenario!r}")
+    if not isinstance(shard_id, str) or not shard_id:
+        raise PgsoError("shard ID must be a nonempty string")
+    if not isinstance(candidate_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", candidate_sha256) is None:
+        raise PgsoError("candidate digest must be a SHA-256 hex digest")
+    folders = tuple(pathlib.Path(folder) for folder in part_dirs)
+    if len(folders) != count:
+        raise PgsoError(f"{scenario}: expected {count} part folders, got {len(folders)}")
+
+    proofs: dict[int, _BehaviorProof] = {}
+    for folder in folders:
+        proof = _load_behavior_proof(
+            folder,
+            scenario=scenario,
+            count=count,
+            shard_id=shard_id,
+            source_sha=source_sha,
+            target=target,
+            candidate_sha256=candidate_sha256,
+        )
+        if proof.part.index in proofs:
+            raise PgsoError(f"duplicate behavior part {proof.part.selector}: {scenario}")
+        proofs[proof.part.index] = proof
+    missing = [f"{index}/{count}" for index in range(1, count + 1) if index not in proofs]
+    if missing:
+        raise PgsoError("missing behavior part: " + ", ".join(missing))
+
+    ordered = [proofs[index] for index in range(1, count + 1)]
+    reference = ordered[0].identity
+    test_file = ordered[0].test_file
+    evidence: list[dict[str, object]] = []
+    for proof in ordered:
+        if proof.test_file != test_file:
+            raise PgsoError(f"behavior part {proof.part.selector} test file does not match")
+        view = {**proof.document, "phase": "behavior"}
+        aggregated = aggregate_scenario_shards(
+            [view],
+            phase="behavior",
+            expected_names=(scenario,),
+            expected_identity=reference,
+            expected_artifact_sha256=candidate_sha256,
+        )
+        item = aggregated["results"][0]
+        elapsed = _part_duration(item.get("elapsed_seconds"), f"behavior part {proof.part.selector} elapsed time")
+        raw_profiles = item.get("raw_profiles")
+        if isinstance(raw_profiles, bool) or not isinstance(raw_profiles, int) or raw_profiles < 0:
+            raise PgsoError(f"behavior part {proof.part.selector} raw profile count is invalid")
+        evidence.append(
+            {
+                "index": proof.part.index,
+                "selector": proof.part.selector,
+                "shard_id": shard_id,
+                "status": "passed",
+                "manifest_sha256": proof.manifest_sha256,
+                "elapsed_seconds": elapsed,
+                "raw_profiles": raw_profiles,
+                "merged_raw_profiles": aggregated["merged_raw_profiles"],
+            }
+        )
+
+    combined = {
+        "schema_version": 1,
+        "status": "passed",
+        "phase": "behavior",
+        "shard_id": shard_id,
+        "identity": dataclasses.asdict(reference),
+        "artifact_sha256": candidate_sha256,
+        "assigned_scenarios": [scenario],
+        "result": {
+            "passed": 1,
+            "skipped": 0,
+            "failed": 0,
+            "merged_raw_profiles": sum(item["merged_raw_profiles"] for item in evidence),
+            "results": [
+                {
+                    "name": scenario,
+                    "status": "passed",
+                    "elapsed_seconds": sum(item["elapsed_seconds"] for item in evidence),
+                    "raw_profiles": sum(item["raw_profiles"] for item in evidence),
+                    "error": None,
+                }
+            ],
+        },
+        "combined_parts": {
+            "scenario": scenario,
+            "count": count,
+            "test_file": test_file,
+            "evidence": evidence,
+        },
+    }
+    aggregate_scenario_shards(
+        [combined],
+        phase="behavior",
+        expected_names=(scenario,),
+        expected_identity=reference,
+        expected_artifact_sha256=candidate_sha256,
+    )
+    folder = _fresh_directory(destination)
+    _write_json(folder / "manifest.json", combined)
 
 
 def aggregate_measurement_shards(
@@ -418,7 +786,8 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
         if not checked_is_file(path):
             raise PgsoError(f"{label} does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
+        # JSONDecodeError, UnicodeDecodeError and the digit limit on long integers are ValueErrors.
         raise PgsoError(f"could not read {label}: {error}") from error
     return _mapping(payload, label)
 
@@ -501,9 +870,9 @@ def _require_hash(path: pathlib.Path, expected: object, label: str) -> str:
 
 def _checkout_sha(log_dir: pathlib.Path) -> str:
     result = run_checked(
-        ("git", "rev-parse", "HEAD"),
+        git_command(REPO_ROOT, "rev-parse", "HEAD"),
         cwd=REPO_ROOT,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=log_dir / "source-sha.json",
         require_empty_stderr=True,
@@ -521,9 +890,9 @@ def _validate_checkout(
     if corpus.manifest_sha256 != identity.corpus_sha256:
         raise PgsoError("distributed job corpus hash does not match seed identity")
     status = run_checked(
-        ("git", "status", "--porcelain", "--untracked-files=no"),
+        git_command(REPO_ROOT, "status", "--porcelain", "--untracked-files=no"),
         cwd=REPO_ROOT,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=log_dir / "source-status.json",
         require_empty_stderr=True,
@@ -885,26 +1254,42 @@ def _load_documents(
     )
 
 
-def run_plan(phase: str, corpus_path: pathlib.Path, maximum_shards: int) -> dict[str, object]:
-    if phase == "startup":
-        return {"include": [{"name": name} for name, _argv in STARTUP_COMMANDS]}
-    if phase == "heavy":
-        return {
-            "include": [
-                {"name": workload.name}
-                for plan in BENCHMARK_PLANS
-                for workload in plan.workloads
-            ]
-        }
-    corpus = load_corpus(corpus_path, repo_root=REPO_ROOT)
-    if phase == "training":
-        scenarios = corpus.scenarios
-    elif phase == "behavior":
-        scenarios = corpus.candidate_scenarios
-    else:
+def run_plan(
+    phase: str,
+    target: str,
+    corpus_path: pathlib.Path,
+    weights_path: pathlib.Path,
+) -> dict[str, object]:
+    if phase not in SHARD_PHASES:
         raise PgsoError(f"unsupported shard plan phase: {phase}")
+    if target not in SHARD_COUNTS:
+        raise PgsoError(f"unsupported shard plan target: {target}")
+    shard_count = SHARD_COUNTS[target][phase]
+    weights = load_shard_weights(weights_path)
+    if phase == "measure":
+        names = measurement_names()
+        require_exact_weights(weights.measurements, names, "measurement", weights_path)
+        return measure_matrix_payload(
+            plan_shards(
+                [(name, weights.measurements[name]) for name in names],
+                maximum_shards=shard_count,
+                prefix=phase,
+            )
+        )
+    corpus = load_corpus(corpus_path, repo_root=REPO_ROOT)
+    require_exact_weights(
+        weights.scenarios,
+        [scenario.name for scenario in corpus.candidate_scenarios],
+        "scenario",
+        weights_path,
+    )
+    scenarios = corpus.scenarios if phase == "training" else corpus.candidate_scenarios
     return matrix_payload(
-        plan_shards(scenarios, maximum_shards=maximum_shards, prefix=phase)
+        plan_shards(
+            [(scenario.name, weights.scenarios[scenario.name]) for scenario in scenarios],
+            maximum_shards=shard_count,
+            prefix=phase,
+        )
     )
 
 
@@ -939,16 +1324,22 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     )
     instrumented_hash = str(instrumented.get("sha256"))
     manifest_path = output / "manifest.json"
+    weights = load_shard_weights(arguments.weights).scenarios
     try:
-        result = run_corpus(
+        result = run_shard_scenarios(
+            arguments.shard_id,
             selected,
-            seed_paths.instrumented_binary,
-            output / "profiles" / "raw",
-            output / "profile.profdata",
-            toolchain=toolchain,
-            bun=bun,
-            startup_scenarios=startup_scenarios,
-            startup_profile_dir=startup_profile_dir,
+            weights,
+            lambda limited: run_corpus(
+                limited,
+                seed_paths.instrumented_binary,
+                output / "profiles" / "raw",
+                output / "profile.profdata",
+                toolchain=toolchain,
+                bun=bun,
+                startup_scenarios=startup_scenarios,
+                startup_profile_dir=startup_profile_dir,
+            ),
         )
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -1075,28 +1466,51 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         instrumented_binary=seed_paths.instrumented_binary,
         repo_root=REPO_ROOT,
     )
-    apply_profile(
-        toolchain,
-        paths,
-        identity.bitcode_sha256,
-        opt_size_functions=paths.startup_exempt if startup_scenarios else None,
-        no_outline_functions=paths.startup_order if startup_scenarios else None,
-        no_merge_functions=no_merge_functions,
-        cold_rodata_exclude_functions=cold_rodata_exclude,
-    )
-    link_candidate(toolchain, paths)
+    control = _mapping(seed_evidence.get("control"), "seed control evidence")
+    control_identity = toolchain.platform.control_identity_from_evidence(control)
+
+    def build_and_verify_fx(enable_cold_pre_minsize: bool) -> tuple[object, str]:
+        extra_kwargs: dict[str, object] = (
+            {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+        )
+        apply_profile(
+            toolchain,
+            paths,
+            identity.bitcode_sha256,
+            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
+            no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
+            cold_rodata_exclude_functions=cold_rodata_exclude,
+            **extra_kwargs,
+        )
+        def link_and_verify(enable_outliner_suffix: bool):
+            if enable_outliner_suffix:
+                link_candidate(toolchain, paths)
+            else:
+                link_candidate(toolchain, paths, enable_outliner_suffix=False)
+            verified = verify_candidate(toolchain, paths, control_identity)
+            if not verified.artifact.preferred_headroom_met:
+                raise PgsoError(
+                    "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
+                )
+            return verified
+
+        verified = run_with_outliner_suffix_fallback(paths, link_and_verify)
+        ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
+        for linked in linked_benchmarks.values():
+            verify_supplement_functions(
+                ir_text,
+                linked.supplement.function_names,
+                production_module="fx",
+            )
+        return verified, ir_text
+
+    candidate, production_ir = run_with_cold_pre_minsize_fallback(paths, build_and_verify_fx)
     linked_benchmarks = relink_profile_linked_benchmarks(
         toolchain,
         paths,
         linked_benchmarks,
     )
-    control = _mapping(seed_evidence.get("control"), "seed control evidence")
-    control_identity = toolchain.platform.control_identity_from_evidence(control)
-    candidate = verify_candidate(toolchain, paths, control_identity)
-    if not candidate.artifact.preferred_headroom_met:
-        raise PgsoError(
-            "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
-        )
     artifacts = {
         "control": {
             **hash_and_size(paths.control_binary, "candidate control binary"),
@@ -1110,12 +1524,15 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         },
         "warnings": 0,
         "linker": _read_json(paths.logs / "candidate-layout.json", "candidate layout"),
+        "zeroext_i16": zeroext_i16_evidence(paths),
+        "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
+            paths.logs, heavy_root=paths.root / "heavy"
+        ),
     }
     smoke_profile = _mapping(
         instrumented.get("smoke_profile"),
         "seed smoke profile evidence",
     )
-    production_ir = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
     supplement_evidence = profile_linked_benchmark_evidence(
         linked_benchmarks,
         production_ir,
@@ -1164,44 +1581,88 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
     _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "behavior", names)
+    part = None
+    raw_part = getattr(arguments, "part", None)
+    if raw_part is not None:
+        part = behavior_parts.select_part(corpus, selected, names, raw_part)
+        selected = part.corpus
+    phase = "behavior" if part is None else behavior_parts.PART_PHASE
+    part_fields: dict[str, object] = {} if part is None else {"part": part.metadata()}
     manifest_path = output / "manifest.json"
+    weights = load_shard_weights(arguments.weights).scenarios
     try:
-        result = run_behavior_corpus(
+        result = run_shard_scenarios(
+            arguments.shard_id,
             selected,
-            candidate_paths.candidate_binary,
-            output / "behavior",
-            bun=bun,
+            weights,
+            lambda limited: run_behavior_corpus(
+                limited,
+                candidate_paths.candidate_binary,
+                output / "behavior",
+                bun=bun,
+                control_binary=candidate_paths.control_binary,
+            ),
         )
         payload: dict[str, object] = {
             "schema_version": 1,
             "status": "passed",
-            "phase": "behavior",
+            "phase": phase,
             "shard_id": arguments.shard_id,
             "identity": dataclasses.asdict(identity),
             "artifact_sha256": candidate_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(result),
+            **part_fields,
         }
     except CorpusRunError as error:
         payload = {
             "schema_version": 1,
             "status": "failed",
-            "phase": "behavior",
+            "phase": phase,
             "shard_id": arguments.shard_id,
             "identity": dataclasses.asdict(identity),
             "artifact_sha256": candidate_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
             "error": error_with_notes(error),
+            **part_fields,
         }
+        if error.control_check is not None:
+            payload["control_check"] = dataclasses.asdict(error.control_check)
+            _write_step_summary(
+                f"### {arguments.shard_id}: {error.control_check.scenario} failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {error.control_check.verdict}.\n"
+            )
         _write_json(manifest_path, payload)
         raise
     _write_json(manifest_path, payload)
     return manifest_path
 
 
-def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
-    output = _fresh_directory(arguments.output_dir)
+def _write_step_summary(text: str) -> None:
+    """Appends `text` to the GitHub Actions job summary, when there is one.
+    The summary only explains; a summary that cannot be written is said on
+    stderr and changes nothing else."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    try:
+        with open(summary, "a", encoding="utf-8") as stream:
+            stream.write(text)
+    except OSError as error:
+        show(sys.stderr, f"Distributed PGSO could not write the job summary: {entry_text(str(error))}\n")
+
+
+def _measure_one(
+    arguments: argparse.Namespace,
+    kind: str,
+    name: str,
+    output_dir: pathlib.Path,
+) -> pathlib.Path:
+    """One same-runner comparison of control and candidate, with its own
+    folders, binary copies, runner probe, and evidence document, as when a
+    job measured nothing else."""
+    output = _fresh_directory(output_dir)
     log_dir = output / "driver-logs"
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
     candidate_paths, _evidence, identity, candidate_hash = _load_candidate(
@@ -1210,14 +1671,14 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
         log_dir,
     )
     hyperfine: pathlib.Path | None = None
-    if arguments.kind in ("startup", "heavy"):
+    if kind in ("startup", "heavy"):
         hyperfine = _require_version(
             arguments.hyperfine,
             f"hyperfine {REQUIRED_HYPERFINE_VERSION}",
             "Hyperfine",
             log_dir / "hyperfine-version.json",
         )
-    if arguments.kind == "startup":
+    if kind == "startup":
         results = measure_startup(
             repo_root=REPO_ROOT,
             control_binary=candidate_paths.control_binary,
@@ -1226,7 +1687,7 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
             output_dir=output / "measurements",
             samples=arguments.samples,
             timeout_s=arguments.timeout_seconds,
-            command_names=(arguments.name,),
+            command_names=(name,),
         )
         phase = "startup"
     else:
@@ -1240,7 +1701,7 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
             output_dir=output / "measurements",
             samples=arguments.samples,
             timeout_s=arguments.timeout_seconds,
-            workload_names=(arguments.name,),
+            workload_names=(name,),
             prebuilt_pairs=benchmark_pairs,
             hyperfine_binary=hyperfine,
         )
@@ -1268,7 +1729,7 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
         plan = next(
             plan
             for plan in BENCHMARK_PLANS
-            if any(workload.name == arguments.name for workload in plan.workloads)
+            if any(workload.name == name for workload in plan.workloads)
         )
         supplement = _mapping(
             supplements.get(plan.selector),
@@ -1296,6 +1757,52 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
     return manifest_path
 
 
+def _optional_names(value: str) -> tuple[str, ...]:
+    return _parse_names(value) if value else ()
+
+
+def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
+    """Measure every assigned startup command and heavy workload, each in its
+    own folder under `<output>/<kind>/<name>`, and fail after the last one if
+    any failed, so one failure does not leave the others unmeasured."""
+    assigned = [
+        *(("startup", name) for name in _optional_names(arguments.startup)),
+        *(("heavy", name) for name in _optional_names(arguments.heavy)),
+    ]
+    if not assigned:
+        raise PgsoError("measure shard has no assigned measurements")
+    output = _fresh_directory(arguments.output_dir)
+    failures: list[str] = []
+    for kind, name in assigned:
+        target = output / kind / name
+        try:
+            _measure_one(arguments, kind, name, target)
+        except PipelineCancelled:
+            raise
+        except (PgsoError, OSError) as error:
+            failures.append(f"{kind} {name}: {error_with_notes(error)}")
+            make_folder(target, "measurement output directory")
+            _write_json(
+                target / "failure.json",
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "eligible": False,
+                    "command": "measure",
+                    "error": error_with_notes(error),
+                },
+            )
+    if failures:
+        raise PgsoError("measurement failed: " + "; ".join(failures))
+    return output
+
+
+def measurements_eligible(documents: Sequence[Mapping[str, object]]) -> bool:
+    # The native workflows also distribute jobs, but only a diagnostic import
+    # takes measurements from outside the workflow or the builder.
+    return bool(documents) and all("diagnostic_run_id" not in doc for doc in documents)
+
+
 def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     output = _fresh_directory(arguments.output_dir)
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
@@ -1312,8 +1819,9 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=candidate_hash,
     )
     startup_names = tuple(f"startup-{name}" for name, _argv in STARTUP_COMMANDS)
+    startup_documents = _load_documents(arguments.startup_dir)
     startup = aggregate_measurement_shards(
-        _load_documents(arguments.startup_dir),
+        startup_documents,
         phase="startup",
         expected_names=startup_names,
         expected_identity=identity,
@@ -1356,8 +1864,9 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         }
         for workload in plan.workloads:
             heavy_profile_linkage[workload.name] = linkage
+    heavy_documents = _load_documents(arguments.heavy_dir)
     heavy = aggregate_measurement_shards(
-        _load_documents(arguments.heavy_dir),
+        heavy_documents,
         phase="heavy",
         expected_names=heavy_names,
         expected_identity=identity,
@@ -1377,7 +1886,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         "command": "distributed",
         "status": "passed",
         "stage": "complete",
-        "eligible": True,
+        "eligible": measurements_eligible(startup_documents) and measurements_eligible(heavy_documents),
         "error": None,
         "evidence": {
             "identity": dataclasses.asdict(identity),
@@ -1397,11 +1906,35 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     }
     manifest_path = output / "manifest.json"
     _write_json(manifest_path, payload)
+    cand_artifacts = candidate_evidence.get("artifacts")
+    cold_pre = cand_artifacts.get("cold_pre_minsize") if isinstance(cand_artifacts, Mapping) else None
+    if isinstance(cold_pre, Mapping):
+        fallbacks = cold_pre.get("fallbacks") or []
+        if fallbacks:
+            emit_progress(
+                "warning: cold pre-minsize fell back to base pipeline for: "
+                + ", ".join(str(name) for name in fallbacks)
+            )
+        else:
+            fx_entry = cold_pre.get("fx") if isinstance(cold_pre.get("fx"), Mapping) else None
+            if fx_entry is None:
+                emit_progress("cold pre-minsize: not recorded (fallbacks=0)")
+            elif fx_entry.get("skipped"):
+                emit_progress(f"cold pre-minsize: skipped ({fx_entry['skipped']}, fallbacks=0)")
+            elif fx_entry.get("applied"):
+                emit_progress(
+                    f"cold pre-minsize: applied (fx marked={fx_entry.get('marked_cold', 0)}, "
+                    f"attempts={fx_entry.get('attempts', 0)}, fallbacks=0)"
+                )
+            else:
+                emit_progress("cold pre-minsize: inactive (fallbacks=0)")
+        append_github_step_summary(format_cold_pre_minsize_summary_markdown(cold_pre))
     return manifest_path
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
+    parser.add_argument("--weights", type=pathlib.Path, default=DEFAULT_WEIGHTS)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1410,12 +1943,8 @@ def _parser() -> argparse.ArgumentParser:
 
     plan = subparsers.add_parser("plan")
     _add_common(plan)
-    plan.add_argument(
-        "--phase",
-        choices=("training", "behavior", "startup", "heavy"),
-        required=True,
-    )
-    plan.add_argument("--maximum-shards", type=int, default=20)
+    plan.add_argument("--phase", choices=SHARD_PHASES, required=True)
+    plan.add_argument("--target", choices=tuple(SHARD_COUNTS), required=True)
 
     training = subparsers.add_parser("train-shard")
     _add_common(training)
@@ -1442,13 +1971,14 @@ def _parser() -> argparse.ArgumentParser:
     behavior.add_argument("--shard-id", required=True)
     behavior.add_argument("--scenarios", required=True)
     behavior.add_argument("--bun", default="bun")
+    behavior.add_argument("--part", default=None)
 
     measurement = subparsers.add_parser("measure")
     _add_common(measurement)
     measurement.add_argument("--candidate-dir", required=True, type=pathlib.Path)
     measurement.add_argument("--output-dir", required=True, type=pathlib.Path)
-    measurement.add_argument("--kind", choices=("startup", "heavy"), required=True)
-    measurement.add_argument("--name", required=True)
+    measurement.add_argument("--startup", default="")
+    measurement.add_argument("--heavy", default="")
     measurement.add_argument("--hyperfine", default="hyperfine")
     measurement.add_argument("--samples", type=int, default=50)
     measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
@@ -1470,8 +2000,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if arguments.command == "plan":
                 payload = run_plan(
                     arguments.phase,
+                    arguments.target,
                     arguments.corpus,
-                    arguments.maximum_shards,
+                    arguments.weights,
                 )
                 show_result(json_result(payload, separators=(",", ":"), sort_keys=True))
                 return 0

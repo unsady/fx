@@ -17,6 +17,7 @@ REQUIRED_LLVM_VERSION = "22.1.8"
 DEFAULT_TARGET = "aarch64-macos"
 IR_SIZE_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_size.py")
 IR_MERGE_SIMILAR_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_merge_similar.py")
+IR_COLD_PRE_MINSIZE_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_cold_pre_minsize.py")
 
 
 def _resolve_executable(command: str, display_name: str) -> pathlib.Path:
@@ -112,6 +113,8 @@ class Toolchain:
     target: str
     host_arch: str
     ir_merge_similar: pathlib.Path = IR_MERGE_SIMILAR_SCRIPT
+    ir_cold_pre_minsize: pathlib.Path = IR_COLD_PRE_MINSIZE_SCRIPT
+    llvm_mc: pathlib.Path | None = None
 
     @classmethod
     def discover(
@@ -148,6 +151,7 @@ class Toolchain:
         for name in (
             "opt",
             "llc",
+            "llvm-mc",
             "llvm-profdata",
             "llvm-ar",
             "llvm-nm",
@@ -184,6 +188,7 @@ class Toolchain:
             raise PgsoError(f"missing LLVM C library: {libllvm}")
         _require_pass_script(IR_SIZE_SCRIPT, "IR size passes")
         _require_pass_script(IR_MERGE_SIMILAR_SCRIPT, "IR merge-similar pass")
+        _require_pass_script(IR_COLD_PRE_MINSIZE_SCRIPT, "IR cold pre-minsize pass")
 
         tools, profile_runtime = host.discover_tools(zig_path, llvm_tools["clang"])
 
@@ -208,4 +213,6 @@ class Toolchain:
             target=target,
             host_arch=host_arch,
             ir_merge_similar=IR_MERGE_SIMILAR_SCRIPT,
+            ir_cold_pre_minsize=IR_COLD_PRE_MINSIZE_SCRIPT,
+            llvm_mc=llvm_tools["llvm-mc"],
         )

@@ -15,6 +15,7 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const url_reader = @import("../core/shared/url_reader.zig");
 const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
@@ -115,15 +116,15 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-/// Takes ownership of `body` and returns the caller-owned copy with
-/// `credential` masked, as `redact_error_detail` masks it: the detail reaches
-/// the turn, its events, and the saved session, so a server that quotes the
-/// request's own key back must not put it there. With no credential, returns
-/// `body` itself.
+/// Takes ownership of `body`, wipes it, and returns the caller-owned copy
+/// that `redact_error_detail` makes, with `credential` masked when there is
+/// one: the detail reaches the turn, its events, and the saved session, so a
+/// server that quotes a key back must not put it there. A host-managed
+/// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    const secret = credential orelse return body;
     defer secret_wipe.zeroAndFree(alloc, body);
-    return redact_error_detail(alloc, body, secret);
+    var slot: [1][]const u8 = undefined;
+    return redact_error_detail(alloc, body, secretList(&slot, credential));
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -139,11 +140,6 @@ pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelC
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
     const alloc = std.testing.allocator;
-    const raw = try alloc.dupe(u8, "refused secret-token");
-    const kept = try redactOwnedErrorBody(alloc, raw, null);
-    defer alloc.free(kept);
-    try std.testing.expectEqual(raw.ptr, kept.ptr);
-
     const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused secret-token\"}}");
     const masked = try redactOwnedErrorBody(alloc, echoed, "secret-token");
     defer alloc.free(masked);
@@ -162,10 +158,42 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
     try std.testing.expectEqualStrings("", empty);
 }
 
-/// Caller owns the bounded diagnostic. Normalize JSON before masking so later
-/// diagnostic decoding cannot restore an escaped credential.
-pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []const u8) Allocator.Error![]u8 {
-    if (raw.len > 64 * 1024 or credential.len > 16 * 1024) return alloc.dupe(u8, "Provider error details exceeded the local limit");
+test "an owned error body with no credential still loses every known token shape, and stays bounded" {
+    // A host-managed request holds no credential, and its refusal can quote
+    // tokens JSON-escaped in any field.
+    const alloc = std.testing.allocator;
+    const quoting = "{\"detail\":\"rejected \\u0076ck_HostCustomLeak01234567890 and 1\\/\\/0gHostCustomRefresh0123456789abcde\"}";
+    const masked = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, quoting), null);
+    defer alloc.free(masked);
+    try std.testing.expectEqualStrings("{\"detail\":\"rejected [redacted] and [redacted]\"}", masked);
+
+    const plain = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "refused AIzaSyHostCustomLeak0123456789abcdefghij"), null);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("refused [redacted]", plain);
+
+    const huge = try alloc.alloc(u8, 1 << 20);
+    @memset(huge, 'x');
+    const bounded = try redactOwnedErrorBody(alloc, huge, null);
+    defer alloc.free(bounded);
+    try std.testing.expect(bounded.len < 128);
+}
+
+/// The longest provider error detail fx decodes and masks; a longer one
+/// becomes a fixed message.
+const max_error_detail_bytes: usize = 64 * 1024;
+/// The longest held secret fx masks in an error detail; with a longer one the
+/// detail becomes a fixed message.
+const max_masked_secret_bytes: usize = 16 * 1024;
+
+/// Caller owns the bounded diagnostic, which holds none of `secrets` and no
+/// secret of a shape `text_utils.maskSecretsCutShort` knows. Each JSON string and key
+/// is masked after it is decoded, so later diagnostic decoding cannot restore
+/// an escaped secret, and the detail stays valid JSON; the parse reads the
+/// whole text and cuts none of it. `secrets` are masked with asterisks first,
+/// then the other shapes, and once more over the whole detail.
+pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    if (raw.len > max_error_detail_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
+    for (secrets) |value| if (value.len > max_masked_secret_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     check_json_depth(raw) catch return alloc.dupe(u8, "Provider error details exceeded the nesting limit");
     // Built through Wiping: the parse tree and the growing writers give back blocks that hold the credential.
     var wiping: secret_wipe.Wiping = .init(alloc);
@@ -177,17 +205,204 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []cons
         else => if (json_shaped) return alloc.dupe(u8, "Provider error details could not be decoded") else null,
     };
     defer if (parsed) |*value| value.deinit();
-    const detail = if (parsed) |value| try std.json.Stringify.valueAlloc(wiped, value.value, .{}) else try alloc.dupe(u8, raw);
-    if (detail.len > 64 * 1024) {
+    // Each secret's forms are built once for the whole detail, and each
+    // string's copies live in `scratch` only while it is masked, so what this
+    // holds grows with `raw` and `secrets`, not with their product.
+    const held = try HeldForms.init(alloc, secrets);
+    defer held.deinit(alloc);
+    var scratch: std.heap.ArenaAllocator = .init(wiped);
+    defer scratch.deinit();
+    const detail = if (parsed) |*value| detail: {
+        try maskJsonSecrets(value.arena.allocator(), &scratch, &value.value, held.forms);
+        break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
+    } else try maskSecretText(alloc, &scratch, raw, held.forms);
+    if (detail.len > max_error_detail_bytes) {
         secret_wipe.zeroAndFree(alloc, detail);
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
     errdefer secret_wipe.zeroAndFree(alloc, detail);
-    const encoded = try std.json.Stringify.valueAlloc(wiped, credential, .{});
-    defer secret_wipe.zeroAndFree(alloc, encoded);
-    text_utils.maskLiteral(detail, encoded[1 .. encoded.len - 1]);
-    text_utils.maskLiteral(detail, credential);
+    try maskHeldForms(alloc, detail, held.forms);
     return detail;
+}
+
+/// Masks each held secret, given by its `forms`, and every other secret in
+/// every string of `value`, object keys included, in place. `arena` owns the
+/// masked strings and the rebuilt objects.
+fn maskJsonSecrets(arena: Allocator, scratch: *std.heap.ArenaAllocator, value: *std.json.Value, forms: []const []const u8) Allocator.Error!void {
+    switch (value.*) {
+        .string => |text| value.* = .{ .string = try maskSecretText(arena, scratch, text, forms) },
+        .array => |*items| for (items.items) |*item| try maskJsonSecrets(arena, scratch, item, forms),
+        .object => |*fields| {
+            var masked: std.json.ObjectMap = .empty;
+            for (fields.keys(), fields.values()) |key, *field| {
+                if (isSecretField(key, field.*)) {
+                    field.* = .{ .string = text_utils.redaction_marker };
+                } else try maskJsonSecrets(arena, scratch, field, forms);
+                try masked.put(arena, try maskSecretText(arena, scratch, key, forms), field.*);
+            }
+            value.* = .{ .object = masked };
+        },
+        else => {},
+    }
+}
+
+/// Whether `value` is a secret by the name of its field alone: a string or a
+/// number under a decoded `key` that the one key rule names
+/// (`text_utils.isSecretKey`), other than a count such as `max_tokens`. Each
+/// string is masked apart from its key, so an opaque password of no known
+/// shape is found only here.
+fn isSecretField(key: []const u8, value: std.json.Value) bool {
+    switch (value) {
+        .string, .number_string, .integer, .float => {},
+        else => return false,
+    }
+    return text_utils.isSecretKey(key) and !text_utils.isCountKey(key);
+}
+
+/// `text` with each held secret, given by its `forms`, masked first, with
+/// asterisks of its length, then every secret `text_utils.maskSecretsCutShort`
+/// knows, whole or ended by a cut marker, after each URL with a key in a host
+/// (`url_reader.hideUrlsWithKeyHosts`). `alloc` owns the result. The work is
+/// done in `scratch`, which is reset before this returns.
+fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
+    defer _ = scratch.reset(.retain_capacity);
+    const work = scratch.allocator();
+    const copy = try work.dupe(u8, text);
+    try maskHeldForms(work, copy, forms);
+    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, copy)));
+}
+
+/// Each held secret in both forms a server can quote one: as sent and
+/// JSON-escaped, built once for every text it masks.
+const HeldForms = struct {
+    /// Borrowed from the secrets and `quoted`: as sent, then escaped.
+    forms: []const []const u8,
+    /// Each secret JSON-quoted, owned and wiped on `deinit`.
+    quoted: [][]u8,
+
+    fn init(alloc: Allocator, secrets: []const []const u8) Allocator.Error!HeldForms {
+        // Built through Wiping: the growing writers give back blocks that hold a secret.
+        var wiping: secret_wipe.Wiping = .init(alloc);
+        const quoted = try alloc.alloc([]u8, secrets.len);
+        var quoted_count: usize = 0;
+        errdefer {
+            for (quoted[0..quoted_count]) |form| secret_wipe.zeroAndFree(alloc, form);
+            alloc.free(quoted);
+        }
+        for (secrets) |value| {
+            quoted[quoted_count] = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
+            quoted_count += 1;
+        }
+        const forms = try alloc.alloc([]const u8, 2 * secrets.len);
+        for (secrets, quoted, 0..) |value, form, index| {
+            forms[2 * index] = value;
+            forms[2 * index + 1] = form[1 .. form.len - 1];
+        }
+        return .{ .forms = forms, .quoted = quoted };
+    }
+
+    fn deinit(self: HeldForms, alloc: Allocator) void {
+        for (self.quoted) |form| secret_wipe.zeroAndFree(alloc, form);
+        alloc.free(self.quoted);
+        alloc.free(self.forms);
+    }
+};
+
+/// Masks each of `secrets`, the keys a request sent, in the whole of `text`,
+/// in place, in both forms a server can quote one: as sent and JSON-escaped.
+/// This is the one way error text is masked before it is bounded, trimmed,
+/// parsed, decoded or cut (RULES.md R4.8): a cut made first can split a key
+/// and leave its first bytes, which no mask finds after.
+fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
+    if (text.len == 0 or secrets.len == 0) return;
+    const held = try HeldForms.init(alloc, secrets);
+    defer held.deinit(alloc);
+    try maskHeldForms(alloc, text, held.forms);
+}
+
+/// Masks every one of `forms` in the whole of `text`, in place, with
+/// asterisks. Every form is found in an unmasked copy of `text`, so a secret
+/// that holds a shorter one, or overlaps another, is masked whole in any
+/// order.
+fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u8) Allocator.Error!void {
+    if (text.len == 0 or forms.len == 0) return;
+    const unmasked = try alloc.dupe(u8, text);
+    defer secret_wipe.zeroAndFree(alloc, unmasked);
+    for (forms) |form| {
+        if (form.len == 0) continue;
+        var start: usize = 0;
+        while (std.mem.findPos(u8, unmasked, start, form)) |at| : (start = at + 1) {
+            @memset(text[at..][0..form.len], '*');
+        }
+    }
+}
+
+/// A copy of `text` with each of `secrets` masked in the whole of it, as
+/// `maskHeldSecrets` masks them, for a caller that bounds, trims or cuts it
+/// next: a cut of this copy shows only asterisks of a secret it splits. The
+/// caller frees it with `zeroAndFree`.
+pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    const copy = try alloc.dupe(u8, text);
+    errdefer secret_wipe.zeroAndFree(alloc, copy);
+    try maskHeldSecrets(alloc, copy, secrets);
+    return copy;
+}
+
+/// `key` as a list of one secret, held in `slot`, or no secrets without a key.
+pub fn secretList(slot: *[1][]const u8, key: ?[]const u8) []const []const u8 {
+    slot[0] = key orelse return &.{};
+    return slot;
+}
+
+test "a copy for a cut masks a secret the cut splits, and leaves text without one as it is" {
+    const alloc = std.testing.allocator;
+    const filler: [20]u8 = @splat('x');
+    const text: []const u8 = &filler ++ " refused SECRET_MARK, then more";
+    // The key starts at byte 29, so a cut at 33 lands in it: the copy masks
+    // it whole, and the cut shows no byte of it.
+    const masked = try maskedForCut(alloc, text, &.{"SECRET_MARK"});
+    defer secret_wipe.zeroAndFree(alloc, masked);
+    try std.testing.expectEqualStrings(&filler ++ " refused ****", masked[0..33]);
+    try std.testing.expectEqualStrings(&filler ++ " refused ***********, then more", masked);
+    // A rendered JSON value quotes the key JSON-escaped.
+    const escaped = try maskedForCut(alloc, "refused \"SECRET\\\\MARK\"", &.{"SECRET\\MARK"});
+    defer secret_wipe.zeroAndFree(alloc, escaped);
+    try std.testing.expectEqualStrings("refused \"************\"", escaped);
+    // With no secret in it, the copy is the text.
+    const plain = try maskedForCut(alloc, text, &.{"OTHER_KEY"});
+    defer secret_wipe.zeroAndFree(alloc, plain);
+    try std.testing.expectEqualStrings(text, plain);
+    const none = try maskedForCut(alloc, text, &.{});
+    defer secret_wipe.zeroAndFree(alloc, none);
+    try std.testing.expectEqualStrings(text, none);
+}
+
+test "held secrets are masked whole when one sits inside another or overlaps it, in any order" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { secrets: []const []const u8, text: []const u8, masked: []const u8 }{
+        .{ .secrets = &.{ "inner", "outer-inner-tail" }, .text = "x outer-inner-tail y", .masked = "x **************** y" },
+        .{ .secrets = &.{ "outer-inner-tail", "inner" }, .text = "x outer-inner-tail y inner", .masked = "x **************** y *****" },
+        .{ .secrets = &.{ "abcd", "cdef" }, .text = "x abcdef y", .masked = "x ****** y" },
+        // A secret that overlaps itself, and one with no bytes.
+        .{ .secrets = &.{ "aa", "" }, .text = "aaa b", .masked = "*** b" },
+        // The JSON-escaped form of one secret holds another.
+        .{ .secrets = &.{ "a\"b", "\\\"" }, .text = "x a\\\"b y", .masked = "x **** y" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.text});
+        const text = try alloc.dupe(u8, case.text);
+        defer alloc.free(text);
+        try maskHeldSecrets(alloc, text, case.secrets);
+        try std.testing.expectEqualStrings(case.masked, text);
+    }
+}
+
+test "maskHeldSecrets wipes its unmasked copy and the escaped forms it builds" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var text = "refused SECRET_MARK and SECRET\\\\MARK_TWO".*;
+    try maskHeldSecrets(scan.allocator(), &text, &.{ "SECRET_MARK", "SECRET\\MARK_TWO" });
+    try std.testing.expectEqualStrings("refused *********** and ****************", &text);
+    try scan.expectWiped();
 }
 
 test "chat completions error masking survives JSON and recovery decoding" {
@@ -200,25 +415,113 @@ test "chat completions error masking survives JSON and recovery decoding" {
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.raw});
-        const detail = try redact_error_detail(alloc, case.raw, case.key);
+        const detail = try redact_error_detail(alloc, case.raw, &.{case.key});
         defer alloc.free(detail);
         const message = try @import("../core/shared/gateway_error_format.zig").formatHttpRecoveryDiagnostic(alloc, .bad_request, detail);
         defer alloc.free(message);
         try std.testing.expect(std.mem.find(u8, message, case.key) == null);
         try std.testing.expect(std.mem.find(u8, message, "rejected") != null);
     }
-    const duplicate = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"},\"alpha/beta\":0,\"alpha\\/beta\":1}", "alpha/beta");
+    const duplicate = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"},\"alpha/beta\":0,\"alpha\\/beta\":1}", &.{"alpha/beta"});
     defer alloc.free(duplicate);
     try std.testing.expectEqualStrings("Provider error details could not be decoded", duplicate);
     const nested = text_utils.repeat("[", 65) ++ "0" ++ text_utils.repeat("]", 65);
-    const bounded = try redact_error_detail(alloc, nested, "alpha");
+    const bounded = try redact_error_detail(alloc, nested, &.{"alpha"});
     defer alloc.free(bounded);
     try std.testing.expectEqualStrings("Provider error details exceeded the nesting limit", bounded);
 }
 
+test "redact_error_detail masks every known token shape, in JSON strings and keys and in plain text" {
+    const alloc = std.testing.allocator;
+    const github = "ghp_" ++ text_utils.repeat("Fk0", 12);
+    const json_detail = try redact_error_detail(
+        alloc,
+        "{\"error\":{\"message\":\"rejected \\u0076ck_fxsentinel0d7shapes00000001 and " ++ github ++ "\",\"sk-fxsentinel0d7shape0002\":1}}",
+        &.{"credential-not-quoted"},
+    );
+    defer alloc.free(json_detail);
+    for ([_][]const u8{ "ck_fxsentinel0d7shapes00000001", github, "sk-fxsentinel0d7shape0002" }) |token| {
+        try std.testing.expect(std.mem.find(u8, json_detail, token) == null);
+    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_detail, .{});
+    defer parsed.deinit();
+    const error_object = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("rejected [redacted] and [redacted]", error_object.get("message").?.string);
+    try std.testing.expect(error_object.get("[redacted]") != null);
+
+    const plain = try redact_error_detail(alloc, "rejected AIzaSyD-fake0fake1fake2fake3fake4fake56 here", &.{"credential-not-quoted"});
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("rejected [redacted] here", plain);
+}
+
+test "redact_error_detail masks the value of a secret-named JSON field" {
+    const alloc = std.testing.allocator;
+    const raw = "{\"error\":{\"type\":\"upstream_auth\",\"password\":\"opaque-pass-value-7Qm2\",\"max_tokens\":4096}}";
+    const detail = try redact_error_detail(alloc, raw, &.{"fixture-secret-key"});
+    defer alloc.free(detail);
+    try std.testing.expect(std.mem.find(u8, detail, "opaque-pass-value-7Qm2") == null);
+    try std.testing.expect(std.mem.find(u8, detail, "upstream_auth") != null);
+    try std.testing.expect(std.mem.find(u8, detail, "4096") != null);
+}
+
+test "redact_error_detail masks a key that a cut marker ends, in JSON strings and in plain text" {
+    const alloc = std.testing.allocator;
+    const json_detail = try redact_error_detail(alloc, "{\"error\":{\"message\":\"rejected ghp_SplitValue123456... and sk-proj-abc\\u2026\"}}", &.{"credential-not-quoted"});
+    defer alloc.free(json_detail);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_detail, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("rejected [redacted]... and [redacted]\u{2026}", parsed.value.object.get("error").?.object.get("message").?.string);
+
+    const plain = try redact_error_detail(alloc, "rejected ghp_SplitValue123456... here", &.{"credential-not-quoted"});
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("rejected [redacted]... here", plain);
+
+    // A URL whose host holds a key in a later label hides whole.
+    const host = try redact_error_detail(alloc, "{\"error\":{\"message\":\"no route to https://api.sk-proj-abc.../v1 or https://AKIAIOSFODNN7EXAMPLE.example.com/v1\"}}", &.{"credential-not-quoted"});
+    defer alloc.free(host);
+    try std.testing.expect(std.mem.find(u8, host, "sk-proj") == null);
+    try std.testing.expect(std.mem.find(u8, host, "IOSFODNN7") == null);
+    try std.testing.expect(std.mem.find(u8, host, "no route to [redacted URL] or [redacted URL]") != null);
+}
+
+test "redact_error_detail holds a bounded amount of memory for many strings and large held secrets" {
+    // A small error body of many short strings, with
+    // several large headers, must not make fx hold a copy of every secret
+    // for each string.
+    const string_count = 2000;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    try body.append(std.testing.allocator, '[');
+    for (0..string_count) |index| {
+        if (index != 0) try body.append(std.testing.allocator, ',');
+        try body.appendSlice(std.testing.allocator, "\"x\"");
+    }
+    try body.append(std.testing.allocator, ']');
+    var secrets: [4][]const u8 = undefined;
+    var storage: [secrets.len][max_masked_secret_bytes]u8 = undefined;
+    for (&storage, &secrets, 0..) |*bytes, *secret, index| {
+        @memset(bytes, @intCast('a' + index));
+        secret.* = bytes;
+    }
+    const without = try redactPeakBytes(body.items, &.{});
+    const with = try redactPeakBytes(body.items, &secrets);
+    // The secrets may add their escaped forms and a little more, once.
+    errdefer std.debug.print("peak live bytes: {d} without secrets, {d} with them\n", .{ without, with });
+    try std.testing.expect(with <= without + 4 * secrets.len * max_masked_secret_bytes);
+}
+
+/// The most bytes `redact_error_detail` held at once for `raw` and `secrets`.
+fn redactPeakBytes(raw: []const u8, secrets: []const []const u8) !usize {
+    var live: testing_allocator.LiveBytes = .{ .child = std.testing.allocator };
+    const detail = try redact_error_detail(live.allocator(), raw, secrets);
+    defer live.allocator().free(detail);
+    try std.testing.expectEqualStrings(raw, detail);
+    return live.peak;
+}
+
 test "redact_error_detail wipes its JSON-quoted credential copy before it is freed" {
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-    const detail = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"bad key\"}}", "SECRET_MARK");
+    const detail = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"bad key\"}}", &.{"SECRET_MARK"});
     scan.allocator().free(detail);
     try scan.expectWiped();
 }
@@ -243,9 +546,9 @@ test "redact_error_detail wipes an echoed credential it builds and frees" {
     const filler: [3000]u8 = @splat('x');
     const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"rejected SECRET_MARK {s}\"}}}}", .{filler[0..]});
     defer std.testing.allocator.free(long_text);
-    const long = try redact_error_detail(scan.allocator(), long_text, "SECRET_MARK");
+    const long = try redact_error_detail(scan.allocator(), long_text, &.{"SECRET_MARK"});
     scan.allocator().free(long);
-    const escaped = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"rejected \\u0053ECRET_MARK\"}}", "SECRET_MARK");
+    const escaped = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"rejected \\u0053ECRET_MARK\"}}", &.{"SECRET_MARK"});
     const escaped_has_secret = std.mem.find(u8, escaped, "SECRET_MARK") != null;
     scan.allocator().free(escaped);
     try std.testing.expect(!escaped_has_secret);
@@ -255,12 +558,14 @@ test "redact_error_detail wipes an echoed credential it builds and frees" {
 test "chat completions error masking releases partial allocations" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
-            const detail = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"}}", "alpha/beta");
+            const detail = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"}}", &.{"alpha/beta"});
             defer alloc.free(detail);
-            const invalid = try redact_error_detail(alloc, "{\"x\":0,\"x\":1}", "alpha/beta");
+            const invalid = try redact_error_detail(alloc, "{\"x\":0,\"x\":1}", &.{"alpha/beta"});
             defer alloc.free(invalid);
-            const plain = try redact_error_detail(alloc, "rejected alpha/beta", "alpha/beta");
+            const plain = try redact_error_detail(alloc, "rejected alpha/beta", &.{ "alpha/beta", "beta" });
             defer alloc.free(plain);
+            var text = "rejected alpha/beta".*;
+            try maskHeldSecrets(alloc, &text, &.{ "alpha", "alpha/beta" });
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
@@ -621,18 +926,39 @@ const ReasoningPart = struct {
     bytes: std.ArrayList(u8) = .empty,
 };
 
+const ToolEvent = union(enum) {
+    started: struct {
+        index: usize,
+        has_valid_args: bool = false,
+    },
+    input_delta: struct {
+        index: usize,
+        start: usize,
+        len: usize,
+    },
+    input_progress: struct {
+        index: usize,
+    },
+};
+
 const Deltas = struct {
     content: ?[]const u8 = null,
+    /// This chunk holds the reply's first reasoning text or detail.
+    reasoning_started: bool = false,
     reasoning: [2]?[]const u8 = @splat(null),
+    tool_events: []const ToolEvent = &.{},
 };
 
 const Tool = struct {
     id: ?[]u8 = null,
+    /// The id emitted on `tool_started` / `tool_input_progress` before `finish`.
+    live_id: ?[]u8 = null,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Tool, alloc: Allocator) void {
         if (self.id) |id| alloc.free(id);
+        if (self.live_id) |id| alloc.free(id);
         self.name.deinit(alloc);
         self.arguments.deinit(alloc);
     }
@@ -649,7 +975,13 @@ pub const Reducer = struct {
     choice: types.ToolChoice,
     requested_model: []const u8,
     call_ids: tool_call_ids.ReplyIds,
+    /// Tool names advertised on this request (owned by `call_ids.arena`), used
+    /// to avoid emitting a premature `tool_started` for a split or ambiguous
+    /// `function.name` prefix before the full name arrives.
+    advertised_names: []const []const u8 = &.{},
     tools: std.ArrayList(Tool) = .empty,
+    pending_tool_events: std.ArrayList(ToolEvent) = .empty,
+    next_live_id: usize = 1,
     content: std.ArrayList(u8) = .empty,
     generation_id: ?[]u8 = null,
     response_model: ?[]u8 = null,
@@ -663,6 +995,9 @@ pub const Reducer = struct {
     reasoning: [2]ReasoningPart = @splat(.{}),
     reasoning_details: ReasoningPart = .{},
     reasoning_bytes: usize = 0,
+    /// A reasoning text or detail of this reply arrived. Chat Completions has
+    /// no start event, so the first one is the start.
+    reasoning_seen: bool = false,
     refusal_seen: bool = false,
     finish_reason: ?types.ProviderFinishReason = null,
     phase: enum { receiving, finished, done, closed } = .receiving,
@@ -673,13 +1008,39 @@ pub const Reducer = struct {
         // The reply answers a request `build_request` already let through, so
         // an effort it carries was declared.
         try validate_request(request, true);
-        return .{ .alloc = alloc, .limits = limits, .choice = request.tool_choice, .requested_model = request.model, .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }) };
+        var call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages });
+        errdefer call_ids.deinit();
+        const advertised_names = try collect_advertised_names(call_ids.arena.allocator(), request);
+        return .{
+            .alloc = alloc,
+            .limits = limits,
+            .choice = request.tool_choice,
+            .requested_model = request.model,
+            .call_ids = call_ids,
+            .advertised_names = advertised_names,
+        };
+    }
+
+    fn collect_advertised_names(arena: Allocator, request: stream_provider.RequestData) Allocator.Error![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (request.tools.advertised_names) |name| try append_unique_name(arena, &names, name);
+        for (request.tools.advertised_functions) |func| try append_unique_name(arena, &names, func.name);
+        for (request.tools.additional_functions) |func| try append_unique_name(arena, &names, func.name);
+        for (request.tools.selected_dynamic) |func| try append_unique_name(arena, &names, func.name);
+        if (request.vision_mode != .unavailable) try append_unique_name(arena, &names, "vision");
+        return names.items;
+    }
+
+    fn append_unique_name(arena: Allocator, names: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
+        if (name.len == 0 or function_tools.contains_name(names.items, name)) return;
+        try names.append(arena, try arena.dupe(u8, name));
     }
 
     pub fn deinit(self: *Reducer) void {
         self.call_ids.deinit();
         for (self.tools.items) |*tool| tool.deinit(self.alloc);
         self.tools.deinit(self.alloc);
+        self.pending_tool_events.deinit(self.alloc);
         self.content.deinit(self.alloc);
         for (&self.reasoning) |*part| part.bytes.deinit(self.alloc);
         self.reasoning_details.bytes.deinit(self.alloc);
@@ -692,6 +1053,7 @@ pub const Reducer = struct {
     /// storage, not parsed JSON, until the next mutation or deinit. JSON-only
     /// callers must also bound framing wire; consume_stream includes comments.
     pub fn accept(self: *Reducer, data: []const u8, cancelled: bool) Error!Deltas {
+        self.pending_tool_events.clearRetainingCapacity();
         errdefer self.phase = .closed;
         if (cancelled) return error.Cancelled;
         if (self.phase == .closed or self.phase == .done) return error.StreamClosed;
@@ -762,7 +1124,12 @@ pub const Reducer = struct {
         // chunk; it says nothing, so it counts as absent.
         if (non_null(delta, "function_call")) |value| if (!empty_function_call(value)) return error.InvalidChunk;
         if (non_null(delta, "audio") != null) return error.InvalidChunk;
+        const details_start = self.reasoning_details.bytes.items.len;
         const reasoning_delta = try self.accept_reasoning(delta);
+        const reasoned = reasoning_delta[0] != null or reasoning_delta[1] != null or
+            self.reasoning_details.bytes.items.len > details_start;
+        const reasoning_started = reasoned and !self.reasoning_seen;
+        self.reasoning_seen = self.reasoning_seen or reasoned;
         const content_start = self.content.items.len;
         if (non_null(delta, "content")) |value| try append_bounded(self.alloc, &self.content, try string(value), self.limits.content_bytes, error.ContentTooLarge);
         if (non_null(delta, "refusal")) |value| {
@@ -775,10 +1142,20 @@ pub const Reducer = struct {
             const reason = try string(value);
             self.finish_reason = if (std.mem.eql(u8, reason, "stop")) .stop else if (std.mem.eql(u8, reason, "tool_calls")) .tool_calls else if (std.mem.eql(u8, reason, "length")) .length else if (std.mem.eql(u8, reason, "content_filter")) .content_filter else return error.InvalidFinishReason;
             self.phase = .finished;
+            // No later tool deltas can arrive after finish_reason; flush any
+            // deferred ambiguous or unadvertised tool starts now before [DONE].
+            for (self.tools.items, 0..) |tool, index| {
+                if (tool.live_id != null or tool.name.items.len == 0) continue;
+                if (function_tools.validate_name(tool.name.items)) |_| {
+                    try self.emit_tool_start(index, 0, 0);
+                } else |_| {}
+            }
         }
         return .{
             .content = if (self.content.items.len > content_start) self.content.items[content_start..] else null,
+            .reasoning_started = reasoning_started,
             .reasoning = reasoning_delta,
+            .tool_events = self.pending_tool_events.items,
         };
     }
 
@@ -888,13 +1265,97 @@ pub const Reducer = struct {
 
     /// Gives every call the id it keeps in fx (`tool_call_ids.ReplyIds`).
     fn assign_tool_ids(self: *Reducer) Error!void {
+        // Live ids belong to the calls that published them, not to the lowest index.
+        for (self.tools.items) |tool| {
+            const live = tool.live_id orelse continue;
+            if (self.call_ids.taken.contains(live)) {
+                // A repeat may publish an earlier id only while its name and arguments still match.
+                if (!try self.call_ids.sameCallAgain(live, tool.name.items, tool.arguments.items)) return error.ConflictingIdentity;
+            } else try self.call_ids.keep(live);
+        }
         for (self.tools.items) |*tool| {
+            if (tool.live_id) |live| if (tool.id) |source| if (std.mem.eql(u8, source, live)) continue;
             if (try self.call_ids.sameCallAgain(tool.id, tool.name.items, tool.arguments.items)) continue;
             const id = try self.call_ids.assign(tool.id);
             if (tool.id) |source| if (std.mem.eql(u8, source, id)) continue;
             const owned = try self.alloc.dupe(u8, id);
             if (tool.id) |source| self.alloc.free(source);
             tool.id = owned;
+        }
+    }
+
+    const AdvertisedMatch = enum {
+        none,
+        prefix_only,
+        ambiguous_exact,
+        unambiguous_exact,
+    };
+
+    fn match_advertised_name(self: *const Reducer, name: []const u8) AdvertisedMatch {
+        var exact = false;
+        var has_longer_prefix = false;
+        for (self.advertised_names) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) {
+                exact = true;
+            } else if (candidate.len > name.len and std.mem.startsWith(u8, candidate, name)) {
+                has_longer_prefix = true;
+            }
+        }
+        if (exact) return if (has_longer_prefix) .ambiguous_exact else .unambiguous_exact;
+        return if (has_longer_prefix) .prefix_only else .none;
+    }
+
+    fn live_id_claimed_in_reply(self: *const Reducer, candidate: []const u8, skip_index: ?usize) bool {
+        for (self.tools.items, 0..) |tool, i| {
+            if (skip_index != null and i == skip_index.?) continue;
+            if (tool.live_id) |live| if (std.mem.eql(u8, live, candidate)) return true;
+            if (tool.id) |id| if (std.mem.eql(u8, id, candidate)) return true;
+        }
+        return false;
+    }
+
+    fn live_id_used(self: *const Reducer, candidate: []const u8, skip_index: ?usize) bool {
+        if (self.call_ids.taken.contains(candidate)) return true;
+        return self.live_id_claimed_in_reply(candidate, skip_index);
+    }
+
+    fn assign_live_id(self: *Reducer, tool_index: usize, has_valid_args: bool) Error!void {
+        const tool = &self.tools.items[tool_index];
+        if (tool.id) |source| {
+            const usable_id = types.ConversationIdentity.invalidReason(source) == null and
+                !types.ConversationIdentity.isBlank(source);
+            const can_reuse_source = usable_id and (!self.live_id_used(source, tool_index) or
+                (has_valid_args and
+                    !self.live_id_claimed_in_reply(source, tool_index) and
+                    try self.call_ids.isEarlierCall(self.alloc, source, tool.name.items, tool.arguments.items)));
+            if (can_reuse_source) {
+                tool.live_id = try self.alloc.dupe(u8, source);
+                return;
+            }
+        }
+        var buffer: [64]u8 = undefined;
+        while (true) {
+            const candidate = std.mem.print(&buffer, "fx_stream_{d}", .{self.next_live_id}) catch unreachable;
+            self.next_live_id += 1;
+            if (!self.live_id_used(candidate, null)) {
+                tool.live_id = try self.alloc.dupe(u8, candidate);
+                return;
+            }
+        }
+    }
+
+    fn emit_tool_start(self: *Reducer, index: usize, args_start: usize, args_len: usize) Error!void {
+        const tool = &self.tools.items[index];
+        const has_valid_args = tool.arguments.items.len > 0 and
+            !json_depth.exceeds(tool.arguments.items) and
+            (try types.ToolArgumentIntegrity.classifyFunctionInput(self.alloc, tool.arguments.items)) == .valid;
+        try self.assign_live_id(index, has_valid_args);
+        try self.pending_tool_events.append(self.alloc, .{ .started = .{ .index = index, .has_valid_args = has_valid_args } });
+        if (args_len > 0) {
+            try self.pending_tool_events.append(self.alloc, .{ .input_delta = .{ .index = index, .start = args_start, .len = args_len } });
+        }
+        if (!has_valid_args and tool.arguments.items.len > 0) {
+            try self.pending_tool_events.append(self.alloc, .{ .input_progress = .{ .index = index } });
         }
     }
 
@@ -916,13 +1377,40 @@ pub const Reducer = struct {
             // type names nothing rather than a bad one.
             if (named(non_null(delta, "type"))) |kind| if (!std.mem.eql(u8, try string(kind), "function")) return error.InvalidChunk;
             try self.accept_tool_id(tool, non_null(delta, "id"));
+            const args_start = tool.arguments.items.len;
+            var name_fragment_len: usize = 0;
             if (non_null(delta, "function")) |function_value| {
                 const function = try object(function_value);
                 if (non_null(function, "name")) |name_value| {
                     const fragment = try string(name_value);
+                    name_fragment_len = fragment.len;
                     try append_bounded(self.alloc, &tool.name, fragment, @min(max_name_bytes, self.limits.identity_bytes), error.IdentityTooLarge);
                 }
                 if (non_null(function, "arguments")) |arguments| try append_bounded(self.alloc, &tool.arguments, try string(arguments), self.limits.arguments_bytes, error.ArgumentsTooLarge);
+            }
+            const args_len = tool.arguments.items.len - args_start;
+            if (tool.live_id == null) {
+                // Only emit mid-stream once `function.name` is an exact advertised tool:
+                // immediately when unambiguous, or on an arguments-only follow-up when
+                // another advertised tool extends it. Incomplete prefixes and unadvertised
+                // names never emit speculatively and flush only at `finish_reason`.
+                const name_stable = switch (self.match_advertised_name(tool.name.items)) {
+                    .unambiguous_exact => true,
+                    .ambiguous_exact => name_fragment_len == 0 and args_len > 0,
+                    .prefix_only, .none => false,
+                };
+                if (tool.name.items.len > 0 and name_stable) {
+                    if (function_tools.validate_name(tool.name.items)) |_| {
+                        try self.emit_tool_start(index, args_start, args_len);
+                        continue;
+                    } else |_| {}
+                }
+                if (args_len > 0) {
+                    try self.pending_tool_events.append(self.alloc, .{ .input_delta = .{ .index = index, .start = args_start, .len = args_len } });
+                }
+            } else if (args_len > 0) {
+                try self.pending_tool_events.append(self.alloc, .{ .input_delta = .{ .index = index, .start = args_start, .len = args_len } });
+                try self.pending_tool_events.append(self.alloc, .{ .input_progress = .{ .index = index } });
             }
         }
     }
@@ -1031,11 +1519,7 @@ pub const Reducer = struct {
         errdefer if (provider_state) |state| self.alloc.free(state);
         var calls: std.ArrayList(types.ToolCall) = .empty;
         errdefer {
-            for (calls.items) |call| {
-                self.alloc.free(call.id);
-                self.alloc.free(call.name);
-                self.alloc.free(call.arguments_json);
-            }
+            for (calls.items) |call| types.freeToolCall(self.alloc, call);
             calls.deinit(self.alloc);
         }
         for (self.tools.items) |*tool| {
@@ -1048,7 +1532,16 @@ pub const Reducer = struct {
             errdefer self.alloc.free(name);
             const arguments = try tool.arguments.toOwnedSlice(self.alloc);
             errdefer self.alloc.free(arguments);
-            try calls.append(self.alloc, .{ .id = id, .name = name, .arguments_json = arguments });
+            const provisional_id: ?[]u8 = if (tool.live_id) |live| blk: {
+                tool.live_id = null;
+                if (std.mem.eql(u8, live, id)) {
+                    self.alloc.free(live);
+                    break :blk null;
+                }
+                break :blk live;
+            } else null;
+            errdefer if (provisional_id) |pid| self.alloc.free(pid);
+            try calls.append(self.alloc, .{ .id = id, .name = name, .arguments_json = arguments, .provisional_id = provisional_id });
         }
         const content = if (self.content.items.len != 0) try self.content.toOwnedSlice(self.alloc) else null;
         errdefer if (content) |text| self.alloc.free(text);
@@ -1161,6 +1654,10 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
         };
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
         if (events) |sink| {
+            if (deltas.reasoning_started) {
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                sink.emit(.reasoning_started);
+            }
             for (deltas.reasoning) |delta| if (delta) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .reasoning_delta = text });
@@ -1168,6 +1665,31 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             if (deltas.content) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .content_delta = text });
+            }
+            for (deltas.tool_events) |event| {
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                switch (event) {
+                    .started => |started| {
+                        const tool = &reducer.tools.items[started.index];
+                        sink.emit(.{ .tool_started = .{
+                            .id = tool.live_id.?,
+                            .name = tool.name.items,
+                            .arguments_json = if (started.has_valid_args) tool.arguments.items else null,
+                            .early_request = true,
+                        } });
+                    },
+                    .input_delta => |delta| {
+                        const tool = &reducer.tools.items[delta.index];
+                        sink.emit(.{ .tool_input_delta = tool.arguments.items[delta.start .. delta.start + delta.len] });
+                    },
+                    .input_progress => |progress_event| {
+                        const tool = &reducer.tools.items[progress_event.index];
+                        sink.emit(.{ .tool_input_progress = .{
+                            .id = tool.live_id.?,
+                            .arguments = tool.arguments.items,
+                        } });
+                    },
+                }
             }
         }
         if (reducer.phase == .done) return reducer.finish(cancel_flag.load(.seq_cst));
@@ -1222,6 +1744,7 @@ fn test_finish(reducer: *Reducer, terminal: []const u8) Error!stream_provider.Re
 test "chat completions reasoning fields survive a completed response" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "reasoning", "reasoning_content" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         for ([_][]const u8{ "think ", "carefully" }) |fragment| {
@@ -1363,6 +1886,7 @@ test "chat completions stripped replay-only rows are omitted without changing ca
         .{ .provider = changed, .model = replay.source.model },
         .{ .provider = provider, .model = "another-model" },
     }) |target| for ([_]bool{ false, true }) |with_instructions| {
+        errdefer std.debug.print("failed case: model={s} with_instructions={}\n", .{ target.model, with_instructions });
         var request = test_request();
         request.model = target.model;
         if (!with_instructions) request.instructions = &.{};
@@ -1454,7 +1978,8 @@ test "chat completions replay preserves sequence protected IDs affinity and cano
     try std.testing.expect(std.mem.find(u8, body, "\"number\":0.12345678901234567890,\"large\":18446744073709551616") != null);
     var changed = provider;
     changed.configured.binding.?[0] ^= 1;
-    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }) |other| {
+    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }, [_][]const u8{ "changed binding", "unbound local", "gateway" }) |other, name| {
+        errdefer std.debug.print("failed case: {s}\n", .{name});
         const stripped = try build_request(alloc, request, .{ .provider = &other });
         defer alloc.free(stripped);
         try std.testing.expect(std.mem.find(u8, stripped, "reasoning") == null);
@@ -1501,6 +2026,7 @@ test "chat completions recovered replay rejects injection malformed associations
         "{\"reasoning\":null,\"_tool_call_ids\":[\"x\",\"x\"]}",        "{\"reasoning\":null,\"_tool_call_ids\":[\"\"]}",                          "{\"reasoning\":\"one\",\"reasoning\":\"two\",\"_tool_call_ids\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"role\":\"system\"}",
         "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_calls\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_choice\":\"required\"}",
     }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         var request = test_request();
         const replay: types.ProviderReplay = .{ .source = .{ .provider = provider, .model = request.model }, .parts_json = raw };
         request.messages = &.{.{ .role = .assistant, .content = "answer", .provider_replay = replay }};
@@ -1535,6 +2061,7 @@ test "chat completions replay accepts exactly the byte and nesting limits" {
 test "chat completions reasoning rejects malformed deltas and enforces aggregate and final bounds" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "\"reasoning\":{}", "\"reasoning_content\":1", "\"reasoning_details\":{}", "\"reasoning_details\":[null]", "\"reasoning_details\":[[]]" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{{s}}}}}]}}", .{field});
@@ -1549,6 +2076,7 @@ test "chat completions reasoning rejects malformed deltas and enforces aggregate
     defer result.deinit(alloc);
     const size = result.completed.completion.provider_state_json.?.len;
     for ([_]usize{ size, size - 1 }) |limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{limit});
         var reducer = try Reducer.init(alloc, test_request(), .{ .reasoning_bytes = limit });
         defer reducer.deinit();
         try test_accept(&reducer, test_reasoning);
@@ -1614,6 +2142,7 @@ test "chat completions reasoning presentation checks cancellation before content
     };
     const wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think\\n\",\"content\":\"answer\"}}]}\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n\n";
     for ([_]bool{ false, true }) |cancel| {
+        errdefer std.debug.print("failed case: {}\n", .{cancel});
         var flag = std.atomic.Value(bool).init(false);
         var observer: Observer = .{ .flag = &flag, .cancel_on_reasoning = cancel };
         var source = std.Io.Reader.fixed(wire);
@@ -1626,6 +2155,40 @@ test "chat completions reasoning presentation checks cancellation before content
         }
         try std.testing.expectEqual(@as(usize, 1), observer.reasoning_count);
         try std.testing.expectEqual(@as(usize, if (cancel) 0 else 1), observer.content_count);
+    }
+}
+
+test "chat completions reasoning start: the first reasoning item of a reply says so once, also an encrypted one, and an empty field does not" {
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    const encrypted = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"opaque\",\"index\":0}]}}]}";
+    const cases = [_]struct { name: []const u8, chunks: []const []const u8, kinds: []const u8 }{
+        .{ .name = "encrypted details", .chunks = &.{ encrypted, encrypted, test_text }, .kinds = "reasoning_started;content_delta;" },
+        .{ .name = "reasoning text", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think \"}}]}", "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\"}}]}", test_text }, .kinds = "reasoning_started;reasoning_delta;reasoning_delta;content_delta;" },
+        .{ .name = "empty and null fields", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"\",\"reasoning_content\":null,\"reasoning_details\":null}}]}", test_text }, .kinds = "content_delta;" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        for (case.chunks) |chunk| try wire.print(std.testing.allocator, "data: {s}\n\n", .{chunk});
+        try wire.print(std.testing.allocator, "data: {s}\n\ndata: [DONE]\n\n", .{test_stop});
+        var kinds: Kinds = .{};
+        defer kinds.names.deinit(std.testing.allocator);
+        var flag = std.atomic.Value(bool).init(false);
+        var source = std.Io.Reader.fixed(wire.items);
+        var result = try consume_stream(std.testing.allocator, &source, test_request(), .{}, .{ .context = &kinds, .emit_fn = Kinds.emit }, &flag, null);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!kinds.failed);
+        try std.testing.expectEqualStrings(case.kinds, kinds.names.items);
     }
 }
 
@@ -1717,6 +2280,7 @@ test "chat completions final usage allows optional total metadata in either orde
     const counts = "{\"prompt_tokens\":10,\"completion_tokens\":3}";
     const with_total = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}";
     for ([_]bool{ false, true }) |total_first| {
+        errdefer std.debug.print("failed case: {}\n", .{total_first});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{if (total_first) with_total else counts});
@@ -1737,6 +2301,7 @@ test "chat completions final usage allows optional total metadata in either orde
 test "chat completions partial usage snapshots enrich without erasing known counters" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |final| {
+        errdefer std.debug.print("failed case: {}\n", .{final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         if (final) try test_accept(&reducer, test_stop);
@@ -1793,6 +2358,7 @@ test "chat completions partial final fields do not freeze carried progress obser
         "{}",
         "{\"prompt_tokens\":null,\"completion_tokens\":null,\"total_tokens\":null}",
     }) |initial_final| {
+        errdefer std.debug.print("failed case: {s}\n", .{initial_final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_usage_snapshot(&reducer, "{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}");
@@ -1958,6 +2524,7 @@ test "chat completions partial usage rejects conflicts against merged observatio
 test "chat completions opaque number preservation does not relax index or usage validation" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"", "null" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":{s},\"delta\":{{}}}}]}}", .{number});
@@ -1965,6 +2532,7 @@ test "chat completions opaque number preservation does not relax index or usage 
         try std.testing.expectError(error.InvalidChunk, reducer.accept(chunk, false));
     }
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2065,6 +2633,7 @@ test "chat completions history correlation preserves canonical IDs and JSON stri
 test "chat completions tool choice controls and deliberate basic option mapping" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -2332,6 +2901,7 @@ test "chat completions rejects unmatched native malformed and duplicate history 
 test "chat completions accepts matching empty terminal usage choices" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
+        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2379,6 +2949,7 @@ test "chat completions usage trailers may omit the repeated finish reason" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
         for ([_][]const u8{ "", ",\"finish_reason\":null" }) |reason| {
+            errdefer std.debug.print("failed case: with tools {}, finish reason \"{s}\"\n", .{ with_tools, reason });
             var reducer = try Reducer.init(alloc, test_tool_request(), .{});
             defer reducer.deinit();
             try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2403,6 +2974,7 @@ test "chat completions usage trailers may omit the repeated finish reason" {
         "{\"choices\":[{\"index\":0,\"delta\":{}}]}",
         "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}",
     }) |trailer| {
+        errdefer std.debug.print("failed case: {s}\n", .{trailer});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2420,6 +2992,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "{\"name\":null,\"arguments\":null}",
         "{\"name\":\"\"}",
     }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}");
@@ -2449,6 +3022,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "\"function_call\":[]",
         "\"audio\":{}",
     }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2461,6 +3035,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "{\"name\":\"\",\"arguments\":\"{}\"}",
         "\"\"",
     }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2547,6 +3122,7 @@ test "chat completions returns unadvertised names and invalid arguments as sent"
         .{ .name = "read_file", .arguments = "{\"x\":1,\"x\":2}" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: tool {s}, arguments {s}\n", .{ case.name, case.arguments });
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2596,6 +3172,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
     // for the agent loop to resend; the loop never runs its calls.
     const test_length = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}";
     for ([_]?[]const u8{ test_call, null }) |call| {
+        errdefer std.debug.print("failed case: {?s}\n", .{call});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         if (call) |chunk| try test_accept(&reducer, chunk);
@@ -2608,6 +3185,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
         .{ .reason = "content_filter", .failure = error.ContentFiltered },
         .{ .reason = "stop", .failure = error.InconsistentFinishReason },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.reason});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_call);
@@ -2693,6 +3271,7 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     const wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
     const cancelled = std.atomic.Value(bool).init(false);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(wire);
@@ -2766,6 +3345,7 @@ test "chat completions consume_stream wipes the framing of an error event that q
         "data: {\"error\":{\"message\":\"refused SECRET_MARK" ++ text_utils.repeat("x", 512) ++ "\",\n" ++
         "data: \"code\":\"invalid_api_key\"}}\n";
     for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var buffer: [64]u8 = undefined;
         var fixed = std.Io.Reader.fixed(wire);
@@ -2784,6 +3364,7 @@ test "chat completions consume_stream wipes the parse of an error chunk that quo
         "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
     }) |event| {
         for ([_]usize{ 1, 7, 64 }) |size| {
+            errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
             var wire: std.ArrayList(u8) = .empty;
             defer wire.deinit(std.testing.allocator);
             try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });
@@ -2960,7 +3541,8 @@ test "chat completions reducer caps events content identities arguments tools an
         .{ .limits = .{ .arguments_bytes = 2 }, .chunk = test_call, .failure = error.ArgumentsTooLarge },
         .{ .limits = .{ .tool_calls = 0 }, .chunk = test_call, .failure = error.TooManyTools },
         .{ .limits = .{}, .chunk = text_utils.repeat("[", 65) ++ text_utils.repeat("]", 65), .failure = error.JsonTooDeep },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_tool_request(), case.limits);
         defer reducer.deinit();
         try std.testing.expectError(case.failure, reducer.accept(case.chunk, false));
@@ -3052,6 +3634,7 @@ test "chat completions accepts empty name fragments without losing arguments" {
 test "chat completions empty models carry no identity" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_model| {
+        errdefer std.debug.print("failed case: {}\n", .{with_model});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, "{\"id\":\"a\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}");
@@ -3136,6 +3719,7 @@ test "chat completions model bounds and serializer ignore external cancellation 
     const alloc = std.testing.allocator;
     var request = test_request();
     for ([_][]const u8{ " leading", "trailing ", "bad\xff", text_utils.repeat("m", configured_provider.max_model_bytes + 1) }) |invalid| {
+        errdefer std.debug.print("failed case: {s}\n", .{invalid});
         request.model = invalid;
         try std.testing.expectError(error.InvalidModel, build_request(alloc, request, .{}));
     }
@@ -3328,7 +3912,8 @@ test "chat completions exact wire and aggregate delta bounds include the termina
         .{ .limits = .{ .total_wire_bytes = test_text.len }, .failure = error.StreamTooLarge },
         .{ .limits = .{ .events = 1 }, .failure = error.TooManyEvents },
         .{ .limits = .{ .content_bytes = 9 }, .failure = error.ContentTooLarge },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_request(), case.limits);
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -3354,4 +3939,268 @@ test "chat completions prose resembling a call stays prose and cancellation afte
     try test_accept(&cancelled, test_stop);
     try test_accept(&cancelled, "[DONE]");
     try std.testing.expectError(error.Cancelled, cancelled.finish(true));
+}
+
+test "chat completions reports each identifiable tool request once before finish" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        alloc: Allocator,
+        started: std.ArrayList(u8) = .empty,
+        progress: std.ArrayList(u8) = .empty,
+        input_bytes: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.progress.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_started => |tool| {
+                    std.debug.assert(tool.early_request);
+                    self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom");
+                },
+                .tool_input_delta => |delta| self.input_bytes += delta.len,
+                .tool_input_progress => |p| self.progress.print(self.alloc, "{s}={s};", .{ p.id, p.arguments }) catch @panic("test oom"),
+                else => {},
+            }
+        }
+    };
+
+    var request = test_tool_request();
+    request.tools.additional_functions = &.{
+        .{ .name = "write_file", .description = "Write file." },
+        .{ .name = "grep_files", .description = "Grep files." },
+    };
+    const earlier = [_]types.ToolCall{.{ .id = "dup", .name = "read_file", .arguments_json = "{\"path\":\"old.txt\"}" }};
+    request.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .assistant, .tool_calls = &earlier },
+        .{ .role = .tool, .tool_call_id = "dup", .tool_name = "read_file", .content = "old" },
+    };
+
+    const wire =
+        // Call 0: complete call in one delta.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 1: start without arguments, then partial argument deltas.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"b.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 2: repeats earlier call id+name+args (sameCallAgain) as a complete call: reuses canonical id without same-turn collision.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"dup\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"old.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 3: second repeat of `dup` in the same reply gets synthesized live id and reconciles to fx_call_1.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":3,\"id\":\"dup\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"old.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 4: arrives without name first, then receives name in next chunk.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":4,\"id\":\"c4\",\"type\":\"function\",\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":4,\"function\":{\"name\":\"grep_files\"}}]}}]}\n\n" ++
+        "data: " ++ test_tools_finish ++ "\n\n" ++
+        "data: [DONE]\n\n";
+
+    var sink: Sink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var source = std.Io.Reader.fixed(wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, request, .{}, .{ .context = &sink, .emit_fn = Sink.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "c1:write_file:{\"path\":\"a.txt\"};c2:read_file:;dup:read_file:{\"path\":\"old.txt\"};fx_stream_1:read_file:{\"path\":\"old.txt\"};c4:grep_files:{\"pattern\":\"x\"};",
+        sink.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "c2={\"path\":;c2={\"path\":\"b.txt\"};",
+        sink.progress.items,
+    );
+    try std.testing.expect(sink.input_bytes > 0);
+    const calls = result.completed.completion.tool_calls;
+    try std.testing.expectEqual(@as(usize, 5), calls.len);
+    try std.testing.expectEqualStrings("c1", calls[0].id);
+    try std.testing.expect(calls[0].provisional_id == null);
+    try std.testing.expectEqualStrings("c2", calls[1].id);
+    try std.testing.expect(calls[1].provisional_id == null);
+    try std.testing.expectEqualStrings("dup", calls[2].id);
+    try std.testing.expect(calls[2].provisional_id == null);
+    try std.testing.expectEqualStrings("fx_call_1", calls[3].id);
+    try std.testing.expectEqualStrings("fx_stream_1", calls[3].provisional_id.?);
+    try std.testing.expectEqualStrings("c4", calls[4].id);
+    try std.testing.expect(calls[4].provisional_id == null);
+    try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(result.completed.completion));
+}
+
+fn test_live_id_owner(comptime scenario: enum { duplicate, late, repeated, generated }) !void {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    if (scenario == .repeated) request.messages = &.{
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }} },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "read_file", .content = "old" },
+    };
+    var reducer = try Reducer.init(alloc, request, .{});
+    defer reducer.deinit();
+    const owner_id = if (scenario == .generated) "fx_call_1" else "c1";
+    if (scenario == .late) try test_accept(&reducer, test_tool_delta("0", ""));
+    try test_accept(&reducer, test_tool_delta("1", ",\"id\":\"" ++ owner_id ++ "\""));
+    try test_accept(&reducer, switch (scenario) {
+        .duplicate, .repeated => test_tool_delta("0", ",\"id\":\"c1\""),
+        .generated => test_tool_delta("0", ""),
+        .late =>
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1"}]}}]}
+        ,
+    });
+    try std.testing.expectEqualStrings("fx_stream_1", reducer.tools.items[0].live_id.?);
+    try std.testing.expectEqualStrings(owner_id, reducer.tools.items[1].live_id.?);
+
+    var result = try test_finish(&reducer, test_tools_finish);
+    defer result.deinit(alloc);
+    const completion = result.completed.completion;
+    const calls = completion.tool_calls;
+    try std.testing.expectEqual(2, calls.len);
+    try std.testing.expectEqualStrings(owner_id, calls[1].id);
+    try std.testing.expect(calls[1].provisional_id == null);
+    try std.testing.expectEqualStrings(if (scenario == .generated) "fx_call_2" else "fx_call_1", calls[0].id);
+    try std.testing.expectEqualStrings("fx_stream_1", calls[0].provisional_id.?);
+    try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(completion));
+}
+
+test "chat completions preserves live id ownership for out-of-order duplicate ids" {
+    try test_live_id_owner(.duplicate);
+}
+
+test "chat completions preserves live id ownership for a late duplicate id" {
+    try test_live_id_owner(.late);
+}
+
+test "chat completions preserves live id ownership for out-of-order repeats of an earlier call" {
+    try test_live_id_owner(.repeated);
+}
+
+test "chat completions preserves live id ownership when generating a missing id" {
+    try test_live_id_owner(.generated);
+}
+
+test "chat completions rejects a repeated id when the published call changes identity" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }} },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "read_file", .content = "old" },
+    };
+    var reducer = try Reducer.init(alloc, request, .{});
+    defer reducer.deinit();
+    try test_accept(&reducer, test_tool_delta("1", ",\"id\":\"c1\""));
+    try test_accept(&reducer,
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"_changed"}}]}}]}
+    );
+    try test_accept(&reducer, test_tool_delta("0", ",\"id\":\"c1\""));
+    try std.testing.expectError(error.ConflictingIdentity, test_finish(&reducer, test_tools_finish));
+}
+
+test "chat completions waits for unambiguous split tool names and avoids late wire id collisions" {
+    const alloc = std.testing.allocator;
+    var request = test_request();
+    request.tools.additional_functions = &.{
+        .{ .name = "read", .description = "Read." },
+        .{ .name = "read_file", .description = "Read file." },
+        .{ .name = "shell", .description = "Shell." },
+    };
+
+    // 1. Split name fragment `read_` and ambiguous prefix `read` wait before emitting tool_started.
+    {
+        var reducer = try Reducer.init(alloc, request, .{});
+        defer reducer.deinit();
+
+        // Call 0: split `read_` + partial args, followed by an arguments-only delta while
+        // `read_` is still an incomplete non-name prefix, must NOT emit a bogus `read_` start.
+        var deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .input_delta);
+
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .input_delta);
+
+        // Completing `file` resolves `read_file` unambiguously before finish_reason.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file\",\"arguments\":\"}\"}}]}}]}", false);
+        try std.testing.expect(deltas.tool_events.len >= 1);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read_file", reducer.tools.items[0].name.items);
+        try std.testing.expect(deltas.tool_events[0].started.has_valid_args);
+
+        // Call 1: ambiguous prefix `read` with `{}` waits while held.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", false);
+        for (deltas.tool_events) |ev| try std.testing.expect(ev != .started);
+        // Suffix `_file` resolves to `read_file` once.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"_file\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read_file", reducer.tools.items[1].name.items);
+
+        // Call 2: ambiguous prefix `read` resolved by arguments-only follow-up delta.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 0), deltas.tool_events.len);
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]}}]}", false);
+        try std.testing.expect(deltas.tool_events.len >= 1);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read", reducer.tools.items[2].name.items);
+        try std.testing.expect(deltas.tool_events[0].started.has_valid_args);
+
+        // Call 3: empty name start then valid final name.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":3,\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 0), deltas.tool_events.len);
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":3,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}", false);
+        try std.testing.expect(deltas.tool_events.len >= 1);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("shell", reducer.tools.items[3].name.items);
+
+        // Call 4: ambiguous prefix `read` with `{}` and no later deltas flushes at finish_reason.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":4,\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", false);
+        for (deltas.tool_events) |ev| try std.testing.expect(ev != .started);
+        deltas = try reducer.accept(test_tools_finish, false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read", reducer.tools.items[4].name.items);
+
+        try test_accept(&reducer, "[DONE]");
+        var result = try reducer.finish(false);
+        defer result.deinit(alloc);
+        const calls = result.completed.completion.tool_calls;
+        try std.testing.expectEqual(@as(usize, 5), calls.len);
+        try std.testing.expectEqualStrings("read_file", calls[0].name);
+        try std.testing.expectEqualStrings("read_file", calls[1].name);
+        try std.testing.expectEqualStrings("read", calls[2].name);
+        try std.testing.expectEqualStrings("shell", calls[3].name);
+        try std.testing.expectEqualStrings("read", calls[4].name);
+    }
+
+    // 2. Late wire id equal to another call's synthesized live id never collides at finish.
+    {
+        var reducer = try Reducer.init(alloc, request, .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}");
+        try std.testing.expectEqualStrings("fx_stream_1", reducer.tools.items[0].live_id.?);
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"fx_stream_1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}");
+        try std.testing.expectEqualStrings("fx_stream_2", reducer.tools.items[1].live_id.?);
+        var result = try test_finish(&reducer, test_tools_finish);
+        defer result.deinit(alloc);
+        const calls = result.completed.completion.tool_calls;
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("fx_stream_1", calls[0].provisional_id.?);
+        try std.testing.expect(!std.mem.eql(u8, calls[1].id, calls[0].provisional_id.?));
+        try std.testing.expect(!std.mem.eql(u8, calls[0].id, calls[1].id));
+        try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(result.completed.completion));
+    }
+
+    // 3. Same-tool late wire id equal to its own synthesized live id stays clean without provisional_id.
+    {
+        var reducer = try Reducer.init(alloc, request, .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}");
+        try std.testing.expectEqualStrings("fx_stream_1", reducer.tools.items[0].live_id.?);
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fx_stream_1\",\"function\":{\"arguments\":\"{}\"}}]}}]}");
+        var result = try test_finish(&reducer, test_tools_finish);
+        defer result.deinit(alloc);
+        const calls = result.completed.completion.tool_calls;
+        try std.testing.expectEqualStrings("fx_stream_1", calls[0].id);
+        try std.testing.expect(calls[0].provisional_id == null);
+    }
 }

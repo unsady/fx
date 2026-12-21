@@ -242,7 +242,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | `children` | one record per child, in first-spawn order, counting only lines after `forked_from.seq`: the newest `work_id`, whether that work is unfinished, the newest finished work's `outcome`, the newest `child_spawned` and `child_finished` `data`, and the seq of the child's newest line, which fx uses as a generation (D22) |
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
 | `open_inputs` | each `input_accepted` that no `input_delivered` or `input_withdrawn` names, with its seq and byte offset, and the newest accepted id; at most 256. A snapshot an older fx wrote has none: an open for writing folds them from the lines before it and writes the state back once (D114). Past the cap, or after a settle of an id no line accepted, the fold gives up on them and its snapshots say so (`open_inputs_unknown`), so readers scan the log, as before |
-| `reports_from` | a line before which no work the host started is open and no report is owed, which the host keeps after it folds the report lines (D115); not folded from lines. A snapshot without it, or a fork's copied one, reads the report lines from line 1 |
+| `reports_from` | a line before which no work the host started is open and no report is owed, which the host keeps after it folds the report lines (D115); not folded from lines. A snapshot without it, a fork's copied one, or one whose place can't be read, reads the report lines from line 1 |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
 | `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one, else `created_ms`; 0 before the publish (D20, D110) |
@@ -313,8 +313,8 @@ manager:
   `data` comes from v1's piece codec (`encodeConversationFrame`,
   `src/core/session/session_event.zig` lines 439 to 482). The types are
   `user`, `assistant`, `tool_call`, `tool_result`, `steering`,
-  `context_note` (D93), `runtime_context` (D94), `toolbox_menu` and
-  `toolbox_noted` (D103), `model_call` (D96),
+  `context_note` and `sent_rules` (D93), `runtime_context` (D94),
+  `toolbox_menu` and `toolbox_noted` (D103), `model_call` (D96),
   `mcp_bridge_call` (D99), `cancelled_command` (D100), `subagent_started`
   (D101), `cancelled_wait` (D102), `opened_record` (D105), `turn_effort`
   (D106), `turn_end` (files
@@ -369,7 +369,8 @@ manager:
   fx has since dropped its local usage ledger and these markers with it,
   so this item describes the design before that change, and `Wiring.tla`
   no longer models it (D85). `set usage` now holds the session's token
-  totals, written after each reply (D92).
+  totals, written after each reply (D92), and who billed each request
+  (D121).
 - **Checks the adapter keeps:** tool call and result pairing, and v1's
   per-piece size rules, before anything reaches `append`.
 
@@ -437,7 +438,14 @@ reused as ideas; no v1 code is shared.
     D85);
   - on `close()`;
   - on the first publish;
-  - at the end of `open(.resume)` repair.
+  - at the end of `open(.resume)` repair;
+  - right before each model request of a turn leaves fx (`syncWritten`), so
+    the prompt and the input lines it carries are durable before the model
+    can have them, and a hard stop after the send loses nothing
+    (`RULES.md` R3.4). `input_accepted` itself stays unsynced on the input
+    path;
+  - right before a step's tools run, after the batch that saves its calls
+    as `tool_running` (D124).
 
   A blob is durable before `put_blob` returns: its file, then its folder
   entry. That is required because one log `fsync` makes every line already
@@ -470,6 +478,24 @@ reused as ideas; no v1 code is shared.
 - **Versioning:** `v` is on every line, and only the manager writes it.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
+  - Every line the manager writes has `v` 1 (`schema.first_version`), so
+    every released fx reads every session it writes (R3.5). A `compacted`
+    line that leaves a turn in progress without its text, which the
+    compactor's part records hold (`OpenTurn.last_part`), keeps a fixed
+    marker as its text, so a turn an older fx saves from it says it is
+    partial while the log keeps the whole turn
+    (`tests/tla/compaction/OpenTurnParts.tla` `SavedTurnExactOrLabeled`).
+  - The manager reads `v` 2 (`schema.version`). Development builds wrote it
+    for a while, from the first such `compacted` line on, and its lines mean
+    what lines of `v` 1 mean. An older fx refuses a session whose last lines
+    have `v` 2 until two lines of `v` 1 follow them, since an open checks
+    only the last two lines (`OpenTurnParts.tla` `OlderReads`).
+  - A fork copies a line of `v` 2 as `v` 1, with a new checksum, so an older
+    fx opens the fork. A fork, and a copy of a child, fails with
+    `UnsupportedVersion` when a line of its source, before or after the
+    fork point or the child's cut, has a version newer than the manager
+    reads, as a resume does, so it never writes such a line again as a
+    version it knows (`session.zig` `forkReads`, `forkReadsRest`).
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -655,7 +681,7 @@ The figures are medians from 2026-09-27 on a Mac (APFS, SSD).
 | Child with a log but no finish | `child_finished{outcome: interrupted}` |
 | Orphan blob, `.tmp` or `.trash` entry | Harmless; removed by rebuild |
 | A blob the log names is missing, or its bytes fail their hash | The session is damaged, as for a bad line: resume refuses (`InvalidSessionFormat` in fx), `verify` counts it, and `recover` forks up to the last turn before the first line that names it (D39) |
-| Stale index | `list` self-heals entries whose folder is missing; rebuild fixes the rest |
+| Stale index | `list` and `resolve` recover missing entries from published folders and check stale entries against their logs (D107) |
 
 - **Stickiness:** "ask after an unclean exit" is carried by the last
   interrupted turn's `reason: crash` until the user starts a new turn.
@@ -962,7 +988,9 @@ Settled on 2026-09-28:
   read "FileTooBig" on one run and "Io" on another; the fault grid later
   found a new session in a read-only folder reading "Io". **Alternative:** keep `Io` and have every fx host
   remember the first error itself. No TLA+ change: the specs model a
-  session going down, not the name of the error.
+  session going down, not the name of the error. D117 lets one more line
+  through a session that a full disk failed cleanly: the open turn's
+  cancel mark.
 - **D41 Decision:** a host switching sessions may open the next session
   before it closes the current one. ACP creates or loads the next session
   first and closes the current one only once the next is ready, so a
@@ -1384,7 +1412,15 @@ Settled while removing v1 (2026-10-17):
   a file or a symlink, with `SessionPathUnsafe` before any session is
   asked for: `fx ask` warns and runs without saving, as v1 did, and a
   resume fails with that error. A missing folder is made by the first
-  write; one others can read converts (D61). **Why:** every write would
+  write; one others can read converts (D61). A `--resume <folder>` value
+  names the session whose folder sits directly in `v2` under its own
+  name: a link in `v2` is no session folder of its own, as the store
+  refuses to open one, so it is refused as not a session folder rather
+  than read as the session it points to. The path above that last part is
+  resolved on the file system, `..` and links included, as `cd -P` would,
+  so `<link>/..` is the link's target's parent, not the folder the text
+  names. A last part of `..` is resolved with the rest, so
+  `<session>/blobs/..` names that session. **Why:** every write would
   fail on such a path, and the user hears why before the turn.
   **Alternative:** fail at the first write, mid-turn.
 - **D68 Decision:** the converter's tests read copies of sessions a v1
@@ -1650,6 +1686,63 @@ only by quitting):
   harness can read afterwards. **Alternative:** put each reply's counts on
   its `assistant` item, which a reply with no text and no provider replay
   does not write.
+- **D121 Decision (amends D92):** while `experimental.provider_usage` is on,
+  the same `set usage` value also keeps who billed each request, after the
+  D92 totals: `providers`, as `{"v":1,"rows":[...],"open":[...]}`
+  (`src/core/session_usage/session_usage.zig`). A row is one provider label
+  and billing mode (`metered`, `subscription`, or null when fx cannot tell)
+  with the settled sum of its requests: their count, their five token
+  counts, null while no request reported one, their known amounts in `usd`
+  and `credits` as decimal strings, never added to each other, and how many
+  requests had each price status (`reported`, `estimated`, `partial`,
+  `pending`, `unavailable`). An open entry is one request the provider
+  named, by provider and id, with its own counts and price; a row's total
+  is its settled sum plus its open entries.
+  - **Once per request:** a reply whose provider and id match an open
+    entry is the same request again, such as a repeated confirmation: its
+    newest evidence replaces the entry's, so a confirmed price replaces a
+    pending one and newer counts replace older ones, while a count the
+    reply leaves out keeps the one the entry knows. The D92 totals do not
+    count it again: they move by the same change to its counts, so they
+    count it once at its newest counts. A request keeps
+    the row it was first counted in. A reply with no id, and the oldest open
+    entry once 16 are open, settle into their row for good; the same id
+    after that counts as a new request. A retry the provider charged again
+    has its own id and counts on its own.
+  - **Stop and resume:** the request and the totals land in the one line
+    D92 writes after each reply, so a stop or a kill at any point keeps
+    every request saved before it. A resume or a fork reads the newest
+    value; nothing replays a saved request into it, so a replay adds
+    nothing, and each request the resumed turn sends again counts.
+  - **Gateway prices:** an AI Gateway request's price is the debit its
+    finish frame confirms, `gatewayCost`, surcharges included
+    (`src/gateway/gateway_charge.zig`); without one it is pending while its
+    generation id can still confirm one, and unavailable otherwise. A
+    request that a stop ends after its finish keeps a confirmed price
+    (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
+  - **Older sessions:** a value with no `providers` keeps its totals
+    unattributed: the first request this fx records starts an empty record,
+    and the totals go on counting past it. A record of another version, or
+    one that breaks these rules, is a newer fx's or a damaged one: fx keeps
+    its bytes as it read them, at any depth, and counts only the totals
+    (R3.5). A release from
+    before D121 reads the totals and passes over `providers`, and its next
+    write drops the record, which leaves the rest unattributed again.
+  - **Limits:** at most 44 rows: each built-in provider in every billing
+    mode, and each of the 32 custom connections, whose billing fx cannot
+    tell. Usage of a pair past that counts only in the totals. Provider labels and ids follow the call
+    record's text rule (`types.validModelCallText`); an id that breaks it
+    counts as none. While the experiment is off, fx writes the D92 value
+    alone, as before.
+
+  **Why:** one account pays for many sessions and one session uses several
+  providers, so a session's charges come from its own requests, never from
+  an account's balance. Keeping them in the value D92 already writes adds
+  no line, no set key, and no item kind that a released fx would refuse.
+  **Alternative:** a `set` key of its own, which the released session
+  manager refuses as a bad line; or each request on its `model_call` item,
+  which a turn saves only at a step boundary, so a kill loses it, and which
+  a reader must fold over the whole log.
 
 Settled for context notes (2026-10-22, to add context mid-session without
 rewriting a cached prompt prefix):
@@ -1687,12 +1780,65 @@ rewriting a cached prompt prefix):
     and p6-note-openai.cfg).
   - **Delivered rules:** a turn counts each file a saved note delivered as
     delivered while its stamp still matches, so a tool call that reaches it
-    again does not deliver it again. The next delivery of a changed file
-    says it replaces the earlier copy. A deleted file's rules stay in the
-    conversation until compaction. fx no longer rebuilds rules from earlier
+    again does not deliver it again. fx no longer rebuilds rules from earlier
     tool calls into the instructions.
+  - **Changed rules** (revised 2026-12-13): the instructions keep the
+    project rules the conversation first sent, or after a resume the rules
+    it saved (Saved rules), so an edited rule file never rewrites the
+    cached prefix. Each turn starts by checking
+    every rule file the model holds a copy of: the session-start files, a
+    session-start file that appeared since, and each file a saved note
+    delivered (`src/core/agent/runtime/orchestrator.zig` queueRuleUpdates).
+    A changed file goes in a note on the turn's own message: its changed
+    lines when they are shorter than half the file, or else the whole file,
+    which says it replaces the earlier copy
+    (`src/core/rule_updates/rule_updates.zig`). A deleted file gets a note
+    that its rules no longer apply. The note saves each file with its
+    stamp, so the gate does not deliver the file again. fx checks a
+    folder's path and the outside-read policy before it stats a file, so
+    nothing about a file it may not read reaches the model. The policy
+    judges the file by its own path, also when the file is gone, so a rule
+    that names only that file
+    keeps its deletion quiet too, and the files that saved notes name get
+    the same checks when a turn reads them back. A file it cannot stat keeps
+    its copy, and only a missing or empty file counts as deleted; a file
+    under a path part that is no longer a folder is missing too, and the
+    policy judges it by its path with every symlink on the way resolved,
+    also a symlink to a file, so a link cannot hide a refused folder. The
+    newest saved note on a file decides what a resumed turn counts: a note
+    that said the file is gone ends the delivery an older note gave, and the
+    reminder that its rules still apply, even when fx cannot stat the file
+    now. The notes of the interrupted turn being recovered count as the
+    turn's own, so a file one of them delivered gets no reminder either. A
+    file the total limit left out of the
+    instructions or of a later selection holds no copy, does not count as
+    delivered, and gets no notice that it was cut, and updates that do not
+    fit in `project_instructions_total_bytes` wait for a later turn.
+  - **Saved rules** (revised 2026-12-15): the turn that gathers the
+    instructions' project rules saves them once, in every save from its
+    first, as a `sent_rules` item: the project-rules text, the workspace,
+    the conversation's compaction count, and each file's copy, its stamp
+    and, for a host file, its text. The item comes after any toolbox item
+    (D103) and before `runtime_context` (D94). A resume, `/resume`, or an
+    ACP `session/load` in the same workspace sends those instructions again
+    and takes each file that a later saved note names at the note's stamp,
+    without its text. Its first turn then checks the files as every turn
+    does, so an edit made while fx was closed rides on that turn's message
+    and the provider's cached prefix stays
+    (`tests/tla/prompt_context/PromptCache.tla` closed_edit, invariants
+    MidSessionKeepsHistory and EditReachesModel, p6-current-closed-edit.cfg
+    and p6-mutant-closed-edit-not-noted.cfg). A file whose copy holds only
+    a stamp goes whole. A recovered turn takes the rules its first attempt
+    saved. A compaction gathers the instructions again, and so does a
+    resume when the newest saved rules came before the newest compaction or
+    from another workspace, as when the session's folder moved (D112); a
+    file that a saved note covers and that changed since then goes whole,
+    so no older note contradicts the instructions (`PromptCache.tla`
+    "edit", p6-mutant-edit-in-instructions.cfg).
   - **Older fx:** an fx from before D93 does not know the type and leaves
-    the item out (D17), so it reads the turn without the note.
+    the item out (D17), so it reads the turn without the note. An fx from
+    before the saved rules leaves the `sent_rules` item out the same way
+    and gathers the instructions again on a resume, as before.
   - **libfx and ACP saved state:** the execution JSON in
     `session_codec.zig` names notes only in schema version 11, written only
     for a turn that has notes; a turn without them keeps version 10 and its
@@ -1700,7 +1846,10 @@ rewriting a cached prompt prefix):
     version. A libfx journal event, kernel checkpoint, or snapshot that
     holds such a turn is written as version 4, so an older libfx reports a
     newer journal format, `FxJournalVersionError`, instead of an invalid
-    journal; one without notes keeps its earlier version.
+    journal; one without notes keeps its earlier version. Saved rules need
+    schema version 15, written only for the turn that saved them, which
+    names every key version 14 names and adds `sent_rules`; libfx versions
+    the journal, checkpoint, and snapshot that hold it the same way.
   - **Compaction:** notes in turns a summary covers go with them. In the
     first kept turn, the notes before the cut's step boundary go, and so do
     the notes at that boundary when the cut also covers steering there,
@@ -2448,16 +2597,15 @@ not drop the cached prompt):
     the open turn as superseded and writes it whole again; the session
     trace names that a stream mismatch (`session_adapter.zig`
     streamedPrefix).
-  - **Known gap, accepted (FXC-1610):** a turn whose steps the block kept
+  - **Known gap, accepted:** a turn whose steps the block kept
     keeps its bytes and does not decide again. When the update that set
     its effort was in a turn the block removed, the rest of that turn runs
     at the anchor's effort, not the one it asked for (the model's `stale`
     case; `tests/e2e/provider-compaction.test.ts` "a GPT-6 block that keeps
     the running turn's steps leaves the rest of that turn at the anchor,
     and the next turn decides again (D106)"). The next turn decides
-    against the block and the kept turns and runs as asked. FXC-1610
-    tracks sending the update after the kept steps, which needs a live
-    provider check.
+    against the block and the kept turns and runs as asked. Sending
+    the update after the kept steps needs a live provider check.
   - **Recovery:** a recovered turn keeps the effort and update its first
     attempt saved.
   - **Refused updates:** when the model's own provider fails, the AI
@@ -2513,7 +2661,13 @@ not drop the cached prompt):
     the common case costs no re-read. Nothing else writes between them but
     a turn's first message when it comes after the start (D110), so a long
     turn still writes two or three entries, not one per line.
-  - **Read:** `list` and `resolve` stat each live root's log, one stat per
+  - **Read:** A crash can leave a published folder without its first index
+    entry. `list` and `resolve` check the folder names against the index,
+    including its tombstones. For a missing entry they read the log and use
+    its summary even if the index still cannot take a write. Only the creating
+    host and time are known for `-c` in this case. A v1 conversion does not
+    count as work by the host that converted it (D104).
+    For indexed sessions, `list` and `resolve` stat each live root's log, one stat per
     entry, and re-read the log of the entries whose stamp differs. The
     re-read is the same backward scan a resume does, and the entry is
     written again from it with the host times the index alone holds
@@ -2774,19 +2928,41 @@ not drop the cached prompt):
   listing can show the row, such as when the listing fails, fx opens the
   session here with the line that says it moved (`SessionOpen.tla`
   LaunchAsksWhenShown). A session whose folder is gone resumes here at once
-  with the line that says so, and one another fx holds fails busy, as
-  before. The launch's first prompt (`fx -r <id> "<prompt>"`) waits for the
+  with the line that says so, and one another fx holds opens the picker on
+  its busy row (D120). The launch's first prompt
+  (`fx -r <id> "<prompt>"`) waits for the
   answer, and goes only in the launch's own session: `n` sends it there,
   and the restart passes it on as `fx --resume <id> -- <prompt>`. Another
   session the person opens gets it in its composer, unsent, as a picker
   that closes without an open does, and a restart into another session
   prints it to stderr instead of sending it, so nothing runs that the
-  person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
+  person did not choose and the prompt is not lost; it prints first, so a
+  restart that then fails to start prints it too. An exit that does not run
+  the restart, because it could not save the session or an update restarts
+  fx instead, says the same once: the prompt it would have printed, how to
+  resume the session from its folder, and that the prompt it would have
+  sent was not sent. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
-  shows and goes to the composer of the session the person opens, unsent.
-  A composer that already holds the person's own text, such as keys typed
-  before fx started, keeps it, and a notice says the prompt was not sent
-  (R3.8). An update's restart
+  shows and goes to the composer of the session the person opens, unsent,
+  and a restart prints it with the words that the launch named no session.
+  A plain `fx "<prompt>"` whose picker opens before the prompt goes, such as
+  with Super+R typed early, keeps the prompt for the new session the launch
+  opened: Esc sends it there, a session the person opens gets it in its
+  composer, unsent, and a restart prints it as for another session. A `/new`,
+  `/clear`, or `/reset` that runs before the prompt goes, such as one a host
+  passes on from keys typed while fx loads, replaces that session too, and
+  the prompt waits in the composer of the one it opened, unsent. A host
+  with no picker (fx-term.wasm) opens a fresh session for a bare `fx -r`,
+  and for a resume it cannot open (a missing id, an empty `last`, or a session
+  it cannot read, which the native TUI refuses at launch), and the prompt
+  waits in its composer the same way. A launch prompt waits while any menu
+  holds the composer as its search box, such as the agent list Ctrl+X opens
+  in place of the picker, so it is never typed into a search; when the menu
+  closes, it goes on as it would have. Closing the first instance while its
+  launch prompt waits frees the prompt, and the instance that takes over
+  says the prompt was not sent. A composer that already holds the person's
+  own text, such as keys typed before fx started, keeps it, and a notice
+  says the prompt was not sent (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the
@@ -2851,6 +3027,11 @@ not drop the cached prompt):
     (`snapshot_write_failed`); the open goes on with what it counted, and
     the next open writes it. Only a cut that fails too fails the open. A
     second fx waits on the flock (D38).
+  - **Every snapshot:** the snapshot after an append's or an import's batch
+    writes the same way. A write that fails is cut back and reported, the
+    batch already written stands and is synced, and the next snapshot waits
+    as long as after one that was written. Only a cut that fails too fails
+    the append or the import.
   - **Gave up:** a fold that gives up on the inputs (past the cap, or a
     settle of an id no line accepted) writes `open_inputs_unknown: true`, so
     an open does not count them again for nothing. An older fx ignores the
@@ -2858,7 +3039,8 @@ not drop the cached prompt):
   - **History:** the snapshot line sends nothing and starts no page, as a
     `closed` line, so pages, cursors and the newest-end marker are as before.
   - **Model:** `ResumeSnapshot.tla` `OpenEqualsFullReplay`,
-    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`.
+    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`,
+    over both `OpenWriteFails` and `SnapshotWriteFails`.
 
   **Why:** a long chat opened with three reads of its whole log, two of
   them for fields its snapshot lacked, on every open. **Alternative:** count
@@ -2880,15 +3062,324 @@ not drop the cached prompt):
     among them, reads from line 1, and the next resume keeps it. Lines an
     older fx writes later come after the place, so they never make it
     stale. A fork encodes its copied snapshots from its own fold, which
-    keeps no place, and an open drops a place in a copied snapshot or one
-    that names a line at or past its snapshot. A place that no longer
-    starts a line reads from line 1.
-  - **Model:** `ResumeSnapshot.tla` `ReportsFromMark`.
+    keeps no place, and an open drops a place in a copied snapshot, one
+    that names a line at or before the fork point, or one at or past its
+    snapshot, and `keepReportsFrom` keeps none at or before the fork point,
+    so a fork never reads its source's lines through a place.
+  - **Unreadable place:** the place is only a cache, so a place in a shape
+    this fx can't read (`[1,0]`, `[2]`, a negative or too large number, a
+    string, `null`, an object) is dropped, never a reason to refuse the
+    snapshot; every other field keeps its strict rule. A place
+    that no longer starts a line reads from line 1, and the host forgets it
+    (`forgetReportsFrom`), so the place its read keeps replaces it, at the
+    same seq too, and the next open reads from there. Each drop is
+    reported (`reports_from_dropped`).
+  - **Model:** `ResumeSnapshot.tla` `ReportsFromMark` and
+    `UnreadMarkReplaced`.
 
   **Why:** every load of a long chat with subagents read every report line
   from line 1 and kept them all in memory. **Alternative:** fold the owed
   reports into the snapshot, which needs the host's report rules in the
   manager and a new record an older fx reads as damage.
+- **D116 Decision:** a fork takes the saved permission rules its source
+  has when it forks, allows and denies, not the ones it had at the fork
+  point. `/permissions remember` and `/permissions revoke` save the whole
+  rule set as one `permissions` setting, at any time, so a fork that
+  copied lines 2..S (D5) kept only what was saved by the end of turn S: a
+  deny saved later was missing, and an allow revoked later came back.
+  - **Write:** when the source saved its rules after S, the fork's first
+    batch ends, after the copies' registrations (D97), with one more
+    `permissions` line holding the source's newest value, read from the
+    source's lines after S up to the first damaged line. The source is
+    not written. Every fork goes through the manager's fork: `/fork` in
+    the app, `fx session fork`, and `fx session recover`.
+  - **Ids:** each rule keeps its id and the value keeps its next id, as
+    the rules saved before S always did. The fork has its own setting, so
+    a revoke by id changes only the session it runs in, and its later
+    rules get ids after the copied ones.
+  - **Session approvals:** `always` answers live only in the process
+    that gave them and are not saved rules, so a fork does not take them.
+  - **Model:** `Fork.tla` `ForkTakesNewestRules`, checked by
+    `Fork.mutants.cfg`.
+
+  **Why:** the person saved a rule for this conversation's work, and a
+  fork goes on with that work, so a deny must hold there as in the
+  source. **Alternative:** new ids in the fork, which keep nothing apart
+  that the fork's own setting does not already, and change the ids of the
+  rules before S; or copy the source's rules in each host that forks,
+  which every new fork path would have to repeat.
+
+- **D117 Decision:** a session log keeps blocks held past its end, so the
+  open turn's cancel mark (D108) lands on a full disk
+  (`tests/tla/turn_cancel/design/SPACE.md`).
+  - **Reserve:** before each append the log makes sure the file holds the
+    blocks for the batch and 4 KiB past it (`log.reserve_bytes`), asking a
+    64 KiB step at a time: `fallocate` with `FALLOC_FL_KEEP_SIZE` on Linux.
+    The file's length stays where the lines end, so no reader, an older fx
+    included, sees the held blocks. A file system that has no such call, or
+    refuses it for any reason but space, gets no reserve, and its log writes
+    as before.
+  - **Refusal:** when the disk cannot hold the blocks, the log refuses the
+    batch before it touches the file, with the `NoSpaceLeft` cause (D29).
+    The session is then failed as D40 says, with one exception: the log is
+    whole, so the open turn's cancel mark alone still lands, once, in the
+    reserve, and is synced. A failed sync and a failed cut leave the log's
+    end unknown, and the session takes no mark after them, nor after a
+    write that tore, which D123 cuts back. A snapshot the disk has no room for touches nothing, so it is
+    skipped and reported, and the session goes on (D114).
+  - **The mark:** a lone `turn_cancelling` batch may use the reserve
+    whenever the disk refuses more, while the session is live too. Then
+    every later batch needs new blocks.
+  - **macOS:** off until APFS proves that a write into `F_PREALLOCATE`
+    blocks and its sync land on a full disk. One switch turns it on,
+    `apfs_reserve_proven` in `storage.zig`. Until then a macOS log keeps
+    no reserve, and a cancel on a full disk keeps saying "Cancelling…".
+
+  **Why:** a disk that refused every new block after a turn's first write
+  lost the turn's cancel: the mark was refused, the session was failed, and
+  a crash resumed the turn (`tests/tla/turn_cancel/TurnCancel.tla`
+  `FullDiskCancelKept`, config `full-today`). **Alternative:** a cancel slot
+  file beside the log, which is a second record of the truth that every
+  reader must know (SPACE.md, option B).
+
+- **D118 Decision:** a question that a stop left open is asked again when
+  its turn goes on. A question is an `ask_user_question` call,
+  direct or through `toolbox`, whose result was not recorded when fx
+  stopped, so a resume answers it as one that may have partly run (D28).
+  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  - **When:** a continued turn asks each such call of its newest step
+    before its first model request, on every host that continues a stopped
+    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
+    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
+    control dir answer that waits for the call (the Mac app) answers it
+    first, and then nothing is asked.
+  - **What:** the same call, under the id and arguments the model gave it,
+    goes through the host's own question path, so it gets the answer a live
+    call gets: the terminal's box with the same questions and options in
+    the same order, laid out for the terminal's size now; on ACP and libfx,
+    which ask no one, the answer that no question can be shown. Drafts are
+    not saved, so the box starts empty.
+  - **Once:** no model request goes out before the answer. The answer takes
+    the place of the may-have-partly-run result, and the save before the
+    first request holds it, so a later stop keeps it and asks nothing. A
+    stop while the question shows again leaves the call open, and the next
+    resume asks again.
+  - **Count:** before each question shows again, the continuation writes
+    the turn as it stands, so its count of abrupt deaths reaches the log
+    first, and with it every answer the step already holds: a control dir
+    answer to another question of the step, which is acked and deleted once
+    the turn is queued, and the answer to a question of the step that
+    showed again before this one. A question that kills fx each time it shows still
+    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
+    and a turn at the guard asks nothing. The continuation writes the whole
+    turn (the copy format), since its answer replaces the one the stopped
+    turn holds; the save after the answer writes a fresh copy of it, which
+    keeps its count.
+  - **Same call:** a question that `toolbox` ran is asked as the question
+    itself, as the live loop runs it, and its answer comes back under the
+    `toolbox` call. The answer gets a live answer's size limit and stored
+    body (`max_tool_result_bytes`), and so does a control dir answer that
+    waited for the call.
+  - **Cancel:** Esc on the question cancels the turn, as it does live: the
+    turn ends cancelled, and the next launch does not resume it. A turn
+    cancelled before its question shows asks nothing and writes nothing.
+  - **Subagents:** a subagent's question goes to its parent as a message,
+    which is not safe to send twice, so a subagent's open call keeps the
+    may-have-partly-run result. When the parent asks the person for it,
+    that question is the parent's own and is asked again.
+  - **Host tools:** only a call that runs fx's own question tool is asked
+    again. A libfx host's own tool with that name may have effects outside
+    fx, so it keeps its host's rule for running again (`onAmbiguous`).
+
+  **Why:** the box closed with the window, and the resumed turn told the
+  model the question may have partly run, so the turn went on without the
+  person's answer. **Alternative:** show the box from the app before the
+  turn is queued, which needs a second question path beside the worker's.
+
+Settled for forking a chat as it stands (2026-12-11, after a person could
+fork only before a prompt, which took the last reply away and put the
+prompt back in the input box):
+- **D119 Decision (amends D58):** `/fork`'s menu has one more row, `Fork
+  at this exact point`, below the newest prompt, without a number, and the
+  menu opens on it. It forks the session as it stands: the manager's fork
+  point `.now` ends at the source's last line, before any damage, where no
+  turn is open. So the fork holds every turn with its reply and tool
+  results, and every line after the last turn, such as a `/model` change,
+  a `/rename`, or a compaction, and it takes the preferences the source has
+  now. A close line is never that end, since it is the source's and the
+  fork writes its own. The input box keeps what it holds: nothing goes back
+  into it. The rows above work as D58 says. While a turn runs, its lines
+  are not whole, so the row does not fork: `/fork` does not open, and when
+  a turn starts while the menu is open, such as one a subagent's report
+  opens, Enter on the row says `/fork is available once the current turn
+  finishes` and the menu stays. A subagent question the row asked closes
+  then too, so it holds no key and covers no sign-in picker, and Enter
+  asks again once the turn ends. `.now` moves as the session grows, so
+  Enter on the row pins it: the manager names the line `.now` ends at
+  (`forkPointLine`), and the question's subagents, the preferences, and
+  the copied lines all read that line, `ForkPoint.line`, which is a fork
+  point only while it is a line where no turn is open. A subagent that
+  finishes while the question waits is then copied as it stood at the pin,
+  with the outcome its registration says. `Fork.tla` already lets a fork
+  end at any line where no turn is open, and `trace/ForkLog.tla`
+  AtBoundary checks a kept fork's copied lines. **Why:** the last reply is
+  part of what the person forks, and a fork that ends at a turn's end loses
+  what was set after it. **Alternative:** a fork after the newest turn's
+  end, which loses the lines after it; a fork of the finished part while a
+  turn runs, which loses what the person sees that turn write; or reading
+  `.now` again for each step, which let a subagent's copy and its
+  registration disagree when it finished in between.
+- **D120 Decision (amends D38, D112):** a terminal launch that names a
+  session another fx holds (`fx -c`, `fx --resume last`, or
+  `fx --resume <id>`) does not exit. When its open finds the session busy,
+  after the launch's usual 2 s lock wait, fx reads the id the target names
+  without any lock (`session_adapter.targetSessionId`) and opens the
+  picker on it, as D112's launch does: in this folder for `-c` and
+  `last`, which name only its sessions, and in every folder for an id.
+  The listing that shows the row starts its open, which fails busy at
+  once (D38), so the row says what `/resume` says for a held session.
+  That busy row, in `/resume`, `fx -r`, and such a launch, takes keys as
+  the folder question does: Enter tries the open again, `f` forks the
+  session, and Esc goes back to the list. Typed text, an edit, or a
+  paste changes nothing while it shows, so the search, and with it the
+  row the key acts on, stays. `f` starts a picker open whose read first
+  forks the session with `forkSession` (D5), which reads the source
+  without its lock, and then opens the fork, off the UI thread as every
+  picker open is. The fork works in the source's folder, so its open asks
+  about that folder like any other (D112), and the restart names the
+  fork. A fork that opens at once says it is a fork and how to resume
+  the source; one opened after that question shows its title marked as a
+  fork (D58).
+  An Esc after the fork was made leaves it saved and closed, as
+  `fx session fork` does. A launch prompt goes to the fork's composer,
+  unsent, as for any session the launch did not name.
+  `tests/tla/session_picker/SessionOpen.tla` models the fork (`Fork`,
+  NoLockOnHeld) and the launch on a held session of this folder
+  (`design-b-busy-launch.cfg`). **Why:** a second window on a session
+  ended in an error with no way on; the person had to find the other
+  window or start over. **Alternative:** keep the exit and name
+  `fx session fork` in it, which leaves the person to copy an id and run
+  two commands; open the session read-only, which fx has no mode for;
+  or let `f` edit the search while the row shows, which forks when the
+  person meant to search for a word that starts with f.
+- **D124 Decision:** a listing's first page reads the recent file,
+  `.index-recent` in the store's root, never the whole index
+  (`src/core/session_manager/recent.zig`, `Catalog.recentPage`). The file
+  keeps, for each workspace and for every workspace together, the newest
+  256 root sessions as the folded index held them at one length of one
+  `index.jsonl` file, each row an index `put` line with its checksum, and
+  where a scope's rows stop being known (its boundary). Its header names
+  that index file: its inode, the length folded (whole lines only), and
+  the last folded line's length and CRC32C. A first page reads the
+  header, one scope's rows, and at most 128 KiB of index lines appended
+  since, folds them as `Index.fold` does, places no row past the
+  boundary, and checks only the rows it returns: a gone folder is left
+  out and a log that moved past its entry is read again, as `list` does
+  (D107). The page also holds every later row with its last row's time,
+  since the picker breaks equal times by the larger id and `list` by the
+  smaller one, so each caller finds its own first page in it. When the
+  file is missing, damaged, older, or names another index file, or rows
+  past the boundary could fill the page or share its last row's time, the
+  caller lists, and the trace says why (`recent_file_unused`). A full
+  listing writes the file after its repairs, also when the store refused
+  one of them, as while another fx holds `index.lock`: the file takes no
+  lock, and a reader checks each row it shows against its log. fx's own
+  rewrite of the index writes it for the new file; an append under
+  `index.lock` folds its new lines into it once they pass 32 KiB, so many
+  windows never push a reader past its bound. Writers write under a fresh
+  name in `.tmp` and rename, unsynced: a kill leaves the old file, and a
+  temporary file is swept with `.tmp`'s other entries. A write that
+  fails is traced (`recent_file_not_written`) and leaves the old file. The file is
+  derived: stable 0.0.20 lists only folders in the root and sweeps only
+  `.tmp` and `.trash`, so it ignores the file, and when it writes the
+  index, the stamp sends a reader to the index until a listing writes
+  the file again. Three limits remain. A missing or damaged file, or
+  more than 128 KiB of index lines that no writer folded in, as an older
+  fx appends them, costs one full listing. A log that a crash left ahead
+  of its index line outside the rows a page checks takes its place at
+  the next full listing, as only a stat of every session would find it.
+  A session folder that a crash left with no index line shows on a first
+  page only once a full listing has seen it, as only a read of every
+  folder would find it; the listing that follows the page shows it.
+  `tests/tla/session_manager/RecentPage.tla` models it (`FirstPageExact`),
+  and the law test in `catalog.zig` compares the fold with the whole
+  index's on random histories. **Why:** the index lists sessions in no
+  order, so a first page read from it read and parsed every line and
+  stat'ed every session: 0.6 s with 60,000 sessions and 14 s with
+  200,000 on the reference Mac, against a 5 ms limit (S4.10).
+  **Alternative:** read `index.jsonl` from its end, which cannot prove
+  the order of lines a conversion, a fork, or a repair appended; keep
+  the catalog in memory after startup, which leaves the first open slow
+  and costs every launch; or make the full pass faster, which stays far
+  over 5 ms.
+
+Settled for the check plain fx runs at every start (2026-12-14, after it
+read the whole index and checked every session's log on the input path,
+about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
+- **D122 Decision (amends D107):** plain fx's check for an interrupted
+  turn (`session_adapter.hasInterruptedTurn`) finds the session `-c`
+  opens from only the index's last 256 KiB (`Manager.lastOpenedRecently`,
+  `Catalog.resolveRecent`), by `resolve`'s own rule for `.last_opened`. It
+  decodes only the lines there that can name the workspace, so it takes
+  about 3 ms at most, when every entry names it. It
+  takes each entry there as it is, reads no other session's log, lists no
+  folder, and writes nothing; a session whose folder is gone is passed
+  over without its tombstone. A session the app worked in long ago, or
+  one the index never listed, as a crash between its publish and its
+  first index write leaves it (D107), gets no hint until a listing or a
+  turn writes its entry again. Every fx, an older one too, appends a
+  session's entry at each turn's start and end (D104, D107), so a session
+  the app worked in or that stopped lately is in that tail. A rewrite of
+  the index, by compaction or `rebuild`, writes its entries oldest
+  message first, `list`'s order reversed, and a host's open time is the
+  message time it worked at (D110), so the tail holds the sessions worked
+  in last after a rewrite too. It sorts with `list`'s own sort, since a
+  second one grew libfx's addon by 22 KB. The fold does not depend on the
+  order, and `Catalog.tla` lets a
+  rebuild write any order. `fx -c`, `--resume last`, `fx sessions`, and
+  the picker still read the whole index as D107 says. **Why:** the check
+  runs at every launch, and R2.2 does not let its cost grow with saved
+  sessions. **Alternative:** run the whole `resolve` off the UI thread,
+  which keeps the input free but still costs every launch that CPU; a
+  separate file of recent sessions that each index write keeps, which a
+  stable fx that writes the index without it leaves stale; or a tail of
+  1 MiB read by a second, lighter reader of the index format, which
+  reaches further back for a second rule of how a line reads.
+
+- **D123 Decision (amends D117):** an append whose write tore, as on a
+  full disk, a file-size limit, or an I/O error, is cut back to where its
+  batch began (`Log.cutBack`), as D114 cuts back a snapshot, and the
+  session is then failed as D40 says. A later open finds none of the
+  batch's lines, so a batch lands whole or not at all for every write
+  failure fx lives through. The session still takes no cancel mark after
+  a torn write, as D117 says, and a cut that fails too leaves the log
+  down, so the next open cuts only its torn last line, as before. A
+  `kill -9` or a machine crash inside the write can still leave a prefix
+  of the batch. **Why:** a prompt's batch (`turn_started`, its `user`
+  item, `input_delivered`) that a file-size limit cut after the item kept
+  the item and lost the marker. The next launch continued the turn, so
+  the prompt reached the model, and also put it back in the composer as
+  not delivered, so Enter sent it a second time
+  (`tests/tla/session/AcceptedInput.tla` `FailDelivery`, config
+  `accepted-current-failed-write`). **Alternative:** settle a prompt by
+  its id in the item line itself, which also covers a crash inside the
+  write but changes the item format that every released fx reads.
+
+- **D124 Decision (amends D28):** the batch that saves a step's calls as
+  `tool_running` is synced before any of them runs, with the same sync as
+  the one before each request (`syncWritten`). A sync that fails fails the
+  turn before any tool runs, as a write of that batch that fails already
+  does. **Why:** D28's record survived a kill of fx, whose written bytes
+  stay in the kernel, but not a machine crash or a power cut before the
+  next request's sync, which keeps only synced bytes (D3). The tool's
+  effect stayed, the next launch read no running call, resumed the request,
+  and the model ran the tool again with no word that it had run.
+  **Cost:** one more sync per tool step, not per tool: 0.085 ms median on
+  the test machine. **Alternative:** sync only before a tool that can change
+  something, which needs a second rule of which tools change things at the
+  sync, for a cost no measure showed; or keep D3's limit for tool calls.
+  No TLA+ change: the specs model a kill, which keeps written bytes, and
+  `SessionLog.tla` already models what a sync makes durable.
 
 ## Design Risks And Failure Behavior
 

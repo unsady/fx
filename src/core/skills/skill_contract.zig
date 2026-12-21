@@ -47,6 +47,8 @@ pub const Skill = struct {
 pub const SkillDiagnosticCause = union(enum) {
     invalid_metadata: InvalidMetadataCause,
     linked_candidate_unavailable,
+    /// A link in a root that follows no links: fx's own skills folder or a mod's.
+    link_not_followed,
     unreadable,
     oversized,
 };
@@ -127,18 +129,9 @@ pub const Locations = struct {
 
 pub const SkillSource = enum {
     workspace_fx,
-    workspace_shared,
-    workspace_opencode,
-    workspace_codex,
-    workspace_claude,
     workspace_agents,
-    workspace_claw,
     global_fx,
-    global_opencode,
-    global_codex,
-    global_claude,
     global_agents,
-    global_claw,
     /// A skill a mod ships. Its `Skill.mod_label` names the mod.
     mod,
 };
@@ -206,7 +199,7 @@ pub const InvalidMetadataCause = enum {
     control_byte,
 };
 
-pub const MetadataStatus = union(enum) {
+const MetadataStatus = union(enum) {
     no_frontmatter,
     valid,
     invalid: InvalidMetadataCause,
@@ -219,7 +212,7 @@ const BlockDescriptionStyle = enum {
     plain_folded,
 };
 
-pub const BlockDescription = struct {
+const BlockDescription = struct {
     style: BlockDescriptionStyle,
     base_indent: usize,
     decoded_len: usize,
@@ -234,7 +227,7 @@ pub const BlockDescription = struct {
     }
 };
 
-pub const ParsedSkillFile = struct {
+const ParsedSkillFile = struct {
     name: ?[]const u8,
     description: ?[]const u8,
     description_block: ?BlockDescription = null,
@@ -261,7 +254,7 @@ pub const SkillMetadata = struct {
     }
 };
 
-pub const SkillMetadataResult = union(enum) {
+const SkillMetadataResult = union(enum) {
     valid: SkillMetadata,
     invalid: InvalidMetadataCause,
 };
@@ -681,7 +674,7 @@ const ClosingDelimiter = struct {
     body_start: usize,
 };
 
-pub fn frontmatterHeaderStart(content: []const u8) ?usize {
+fn frontmatterHeaderStart(content: []const u8) ?usize {
     if (std.mem.startsWith(u8, content, "---\r\n")) return 5;
     if (std.mem.startsWith(u8, content, "---\n")) return 4;
     if (std.mem.eql(u8, content, "---")) return 3;
@@ -811,7 +804,7 @@ fn invalidTextCause(value: []const u8) ?InvalidMetadataCause {
     return null;
 }
 
-pub fn invalidSkillNameCause(name: []const u8) ?InvalidMetadataCause {
+fn invalidSkillNameCause(name: []const u8) ?InvalidMetadataCause {
     if (name.len == 0) return .missing_name;
     if (name.len > max_name_bytes) return .name_too_long;
     if (invalidTextCause(name)) |cause| return cause;

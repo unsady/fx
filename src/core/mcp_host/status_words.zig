@@ -114,43 +114,46 @@ pub fn login(s: Status) ?[]const u8 {
     return if (holdsSavedLogin(s)) "saved" else null;
 }
 
-/// The `tools` count of `fx mcp list --json`: the count of a ready server, and of an idle one once fx knows its
-/// list; null otherwise.
+/// The `tools` count of `fx mcp list --json`: the count of a ready server once fx has a list of it or a refusal, and
+/// of an idle one once fx knows its list; null otherwise.
 pub fn toolCount(s: Status) ?usize {
     return switch (wordOf(s)) {
-        .ready => s.tools,
+        .ready => if (countUnknown(s)) null else s.tools,
         .idle => if (s.tools_known) s.tools else null,
         else => null,
     };
 }
 
-/// Whether the activity row counts the server: its row says "connecting", in its first connect attempt since fx
-/// loaded its config (`Status.first_connect`). An idle server, which fx connects on demand, does not count, nor one
-/// that waits to retry, needs a login, or failed, nor an attempt after a failed one: `/mcp` shows those.
-pub fn connecting(s: Status) bool {
-    return s.first_connect and wordOf(s) == .connecting;
-}
-
-/// How many of `statuses` fx is connecting now (`connecting`), for the activity row.
-pub fn connectingCount(statuses: []const Status) u16 {
-    var count: u16 = 0;
-    for (statuses) |s| {
-        if (connecting(s)) count +|= 1;
-    }
-    return count;
-}
-
 /// The status line's words for a server that waits on the person: its row words, the reason a login is needed
-/// included. Null when it waits on no one.
+/// included, `keeps failing` for one that retries and never got ready (`Status.keeps_failing`), or `command not
+/// found` for an idle one whose command names no program (`Status.command_missing`). Null when it waits on no one.
 pub fn attention(s: Status) ?Attention {
-    if (!wordOf(s).needsPerson()) return null;
+    if (!wordOf(s).needsPerson() and !keepsFailing(s) and !commandMissing(s)) return null;
     return .{ .status = s };
+}
+
+/// An idle server whose command names no program fx can find (`Status.command_missing`): the start it waits for
+/// would fail, so the person hears of it before anything starts it.
+fn commandMissing(s: Status) bool {
+    return s.command_missing and wordOf(s) == .idle;
+}
+
+const command_missing_words = "command not found";
+
+/// A server whose attempts since fx loaded its config failed and never made it ready, while fx waits to try
+/// again or tries again (`Status.keeps_failing`). Its row still says `retrying` or `connecting`; only the status
+/// line says it keeps failing. A login it needs, or config's hold on it, wins.
+fn keepsFailing(s: Status) bool {
+    const word = wordOf(s);
+    return s.keeps_failing and (word == .retrying or word == .connecting);
 }
 
 pub const Attention = struct {
     status: Status,
 
     pub fn format(a: Attention, w: *Writer) Writer.Error!void {
+        if (keepsFailing(a.status)) return w.writeAll("keeps failing");
+        if (commandMissing(a.status)) return w.writeAll(command_missing_words);
         try writeWords(w, a.status, .whole);
     }
 };
@@ -191,20 +194,31 @@ fn writeWords(w: *Writer, s: Status, form: Form) Writer.Error!void {
 }
 
 /// `· 3 tools`, and a refused newest list: `· tool list refused` with no list served, else
-/// `· 3 tools · newer list refused`.
+/// `· 3 tools · newer list refused`. No count before fx has a list, since fx doesn't know it yet.
 fn writeReadyFacts(w: *Writer, s: Status) Writer.Error!void {
+    if (countUnknown(s)) return;
     if (s.tools_error == null) return writeCount(w, s.tools);
     if (s.tools == 0) return w.print("{s}{s}", .{ separator, faultText(s, .tool_list, .whole) });
     try writeCount(w, s.tools);
     try w.print("{s}{s}", .{ separator, faultText(s, .newer_list, .whole) });
 }
 
-/// `· 3 tools` once fx knows the list, `· starts on demand` for a server fx starts, and `· saved login`.
+/// `· 3 tools` once fx knows the list, `· starts on demand` for a server fx starts, or `· command not found` for one
+/// whose command names no program, and `· saved login`.
 fn writeIdleFacts(w: *Writer, s: Status, form: Form) Writer.Error!void {
     if (s.tools_known) try writeCount(w, s.tools);
     if (form == .with_count) return;
-    if (s.transport == .stdio) try w.print("{s}starts on demand", .{separator});
+    if (commandMissing(s)) {
+        try w.print("{s}{s}", .{ separator, command_missing_words });
+    } else if (s.transport == .stdio) try w.print("{s}starts on demand", .{separator});
     if (holdsSavedLogin(s)) try w.print("{s}saved login", .{separator});
+}
+
+/// A ready server that fx has no list of yet (`Status.tools_known`): its `tools` says 0 only because no list came,
+/// whether the first one is on its way, its page failed, or fx only heard the shared owner's answer. A refused list
+/// is what fx knows.
+fn countUnknown(s: Status) bool {
+    return !s.tools_known and s.tools == 0 and s.tools_error == null;
 }
 
 fn writeCount(w: *Writer, tools: usize) Writer.Error!void {
@@ -221,6 +235,12 @@ const max_short_forms = 4;
 fn shortForms(arena: Allocator, s: Status, forms: *[max_short_forms][]const u8) Allocator.Error![]const []const u8 {
     switch (wordOf(s)) {
         .idle => {
+            // The missing command is the fact that matters, so every shorter form keeps it.
+            if (commandMissing(s)) {
+                forms[0] = command_missing_words;
+                forms[1] = "not found";
+                return forms[0..2];
+            }
             var n: usize = 0;
             if (s.tools_known) {
                 forms[n] = try write(arena, s, .with_count);
@@ -290,8 +310,14 @@ test "each status has one row, one JSON status, a login only when idle with one 
         .{ .s = with(stdio, .{ .state = .ready, .tools = 3, .tools_known = true }), .row = "ready · 3 tools", .token = "ready", .tools = 3 },
         .{ .s = with(http, .{ .state = .ready, .tools = 1, .tools_known = true }), .row = "ready · 1 tool", .token = "ready", .tools = 1 },
         .{ .s = with(http, .{ .state = .ready, .tools = 0, .tools_known = true }), .row = "ready · 0 tools", .token = "ready", .tools = 0 },
-        // The first list is on its way: ready counts what it has.
-        .{ .s = with(stdio, .{ .state = .ready, .tools_pending = true }), .row = "ready · 0 tools", .token = "ready", .tools = 0 },
+        // The first list is on its way: fx doesn't know the count yet, so it says none.
+        .{ .s = with(stdio, .{ .state = .ready, .tools_pending = true }), .row = "ready", .token = "ready" },
+        // No list came and none is on its way here: the shared owner's answer to `fx mcp list` while its first list
+        // loads, a first list whose page failed, or a server that came back after a crash mid-list.
+        .{ .s = with(stdio, .{ .state = .ready }), .row = "ready", .token = "ready" },
+        .{ .s = with(http, .{ .state = .ready }), .row = "ready", .token = "ready" },
+        // A refused first list stays what fx knows while it lists again.
+        .{ .s = with(http, .{ .state = .ready, .tools_pending = true, .tools_error = refused_words }), .row = "ready · tool list refused", .token = "ready", .tools = 0 },
         // fx refused the newest list: the refusal keeps its facts.
         .{ .s = with(http, .{ .state = .ready, .tools_error = refused_words }), .row = "ready · tool list refused", .token = "ready", .tools = 0 },
         .{ .s = with(http, .{ .state = .ready, .tools = 3, .tools_known = true, .tools_error = refused_words }), .row = "ready · 3 tools · newer list refused", .token = "ready", .tools = 3 },
@@ -303,6 +329,9 @@ test "each status has one row, one JSON status, a login only when idle with one 
         .{ .s = with(stdio, .{ .tools = 1, .tools_known = true }), .row = "idle · 1 tool · starts on demand", .token = "idle", .tools = 1 },
         // A list of no tools is a known list.
         .{ .s = with(stdio, .{ .tools_known = true }), .row = "idle · 0 tools · starts on demand", .token = "idle", .tools = 0 },
+        // fx found no program for its command (`Status.command_missing`): that fact takes the place of starting on demand.
+        .{ .s = with(stdio, .{ .command_missing = true }), .row = "idle · command not found", .token = "idle" },
+        .{ .s = with(stdio, .{ .command_missing = true, .tools = 3, .tools_known = true }), .row = "idle · 3 tools · command not found", .token = "idle", .tools = 3 },
         .{ .s = http, .row = "idle", .token = "idle" },
         .{ .s = with(http, .{ .tools = 3, .tools_known = true }), .row = "idle · 3 tools", .token = "idle", .tools = 3 },
         // A saved login is a fact next to idle, and a field of its own in JSON.
@@ -335,37 +364,7 @@ test "each status has one row, one JSON status, a login only when idle with one 
         try testing.expectEqualStrings(case.token, token(case.s));
         try testing.expectEqual(case.login, login(case.s));
         try testing.expectEqual(case.tools, toolCount(case.s));
-        // The activity row counts a server exactly when its row says "connecting", in its first attempt only.
-        var first = case.s;
-        first.first_connect = true;
-        try testing.expectEqual(std.mem.eql(u8, case.row, "connecting"), connecting(first));
-        var later = case.s;
-        later.first_connect = false;
-        try testing.expect(!connecting(later));
     }
-}
-
-test "the servers in their first connect attempt are counted, and an idle one or a later attempt is not" {
-    const statuses = [_]Status{
-        with(stdio, .{ .state = .connecting, .first_connect = true }),
-        with(http, .{ .state = .connecting, .signed_in = true, .first_connect = true }),
-        // An attempt after a failed one: /mcp still says connecting, and the row has left the server.
-        with(stdio, .{ .state = .connecting }),
-        // Idle: fx connects it on demand, so nothing waits for it now.
-        with(stdio, .{ .tools = 3, .tools_known = true }),
-        http,
-        // Kept by the shared owner, which this session joins on demand.
-        with(stdio, .{ .share_key = @as(?[32]u8, @splat(7)) }),
-        // It needs a login, waits to retry, failed, or config holds it: /mcp and the status line say so.
-        with(http, .{ .state = .connecting, .needs_login = true, .first_connect = true }),
-        with(stdio, .{ .state = .retrying }),
-        with(stdio, .{ .state = .failed, .last_error = "exited" }),
-        with(stdio, .{ .state = .waiting_for_approval }),
-        with(stdio, .{ .state = .ready, .tools = 1, .tools_known = true }),
-    };
-    try testing.expectEqual(@as(u16, 2), connectingCount(&statuses));
-    try testing.expectEqual(@as(u16, 0), connectingCount(statuses[2..]));
-    try testing.expectEqual(@as(u16, 0), connectingCount(&.{}));
 }
 
 test "no status says not started, and no JSON status is not_started or saved_login" {
@@ -419,6 +418,12 @@ test "a row too wide for its column says the same facts in fewer words, the shor
         .{ .s = refused, .columns = 16, .want = "list refused" },
         .{ .s = refused, .columns = 11, .want = "refused" },
         .{ .s = older_refused, .columns = 20, .want = "newer list refused" },
+        // The missing command is the fact a cut keeps.
+        .{ .s = with(stdio, .{ .command_missing = true }), .columns = 24, .want = "idle · command not found" },
+        .{ .s = with(stdio, .{ .command_missing = true }), .columns = 23, .want = "command not found" },
+        .{ .s = with(idle_three, .{ .command_missing = true }), .columns = 33, .want = "command not found" },
+        .{ .s = with(stdio, .{ .command_missing = true }), .columns = 9, .want = "not found" },
+        .{ .s = with(stdio, .{ .command_missing = true }), .columns = 2, .want = "not found" },
         // Other words have no shorter form: the caller cuts them.
         .{ .s = with(stdio, .{ .state = .connecting }), .columns = 4, .want = "connecting" },
         .{ .s = with(stdio, .{ .state = .ready, .tools = 12, .tools_known = true }), .columns = 4, .want = "ready · 12 tools" },
@@ -444,6 +449,14 @@ test "the status line says the row words of a server that waits on the person, w
         .{ .s = with(http, .{ .signed_in = true }), .want = null },
         .{ .s = with(stdio, .{ .state = .connecting }), .want = null },
         .{ .s = with(stdio, .{ .state = .retrying }), .want = null },
+        // Its command names no program fx can find, so the start it waits for would fail.
+        .{ .s = with(stdio, .{ .command_missing = true }), .want = "command not found" },
+        .{ .s = with(stdio, .{ .command_missing = true, .tools = 3, .tools_known = true }), .want = "command not found" },
+        // It retries and no attempt made it ready since fx loaded its config.
+        .{ .s = with(stdio, .{ .state = .retrying, .keeps_failing = true }), .want = "keeps failing" },
+        .{ .s = with(http, .{ .state = .retrying, .keeps_failing = true, .needs_login = true }), .want = "needs login" },
+        .{ .s = with(stdio, .{ .state = .connecting, .keeps_failing = true }), .want = "keeps failing" },
+        .{ .s = with(stdio, .{ .state = .disabled, .keeps_failing = true }), .want = null },
         .{ .s = with(stdio, .{ .state = .disabled }), .want = null },
         .{ .s = with(stdio, .{ .state = .rejected }), .want = null },
         .{ .s = with(http, .{ .state = .unsupported }), .want = null },
@@ -455,7 +468,7 @@ test "the status line says the row words of a server that waits on the person, w
     }
 }
 
-test "the status line's words for a server are its row words" {
+test "the status line's words for a server are its row words, but for one that keeps failing or whose command fx cannot find" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();

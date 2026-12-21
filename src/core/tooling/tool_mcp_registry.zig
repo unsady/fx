@@ -95,6 +95,7 @@ fn call(
     } orelse return unsupported(ctx);
     const status = output.status;
     const images = output.takeImages();
+    tool_dispatch.recordFailureStatusDetail(ctx, output.takeStatusDetail());
     const body = @constCast(output.takeModelOutput(ctx.allocator));
     if (images.len > 0) return .{ .rich = .{ .text = body, .images = images, .is_error = status != .success } };
     return switch (status) {
@@ -103,12 +104,12 @@ fn call(
     };
 }
 
-/// How large an MCP result may come back. Where fx keeps results behind a
-/// handle, that store keeps it whole and the model sees a preview; only
-/// without one is it cut to the model's limit here.
-fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
-    if (ctx.session_child_capability != null or ctx.tool_result_dir != null) return result_store.stored_text_max_bytes;
-    return ctx.max_tool_result_bytes;
+/// How large an MCP result may come back before the model-view layer formats
+/// it. Both saved and `--no-save` runs receive the same full serialized
+/// envelope (up to `result_store.stored_text_max_bytes`), so `execution_memory`
+/// cuts both with the exact same formatter and budget.
+fn resultBytes(_: tool_dispatch.DispatchContext) usize {
+    return result_store.stored_text_max_bytes;
 }
 
 /// What a call of an MCP tool fx can't run says. A toolbox run (`carried_by`
@@ -123,7 +124,7 @@ pub fn unsupportedOutputTexts(
     carried_by: ?[]const u8,
     mcp_tool: ?core_types.McpToolName,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    if (carried_by == null) return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
+    if (carried_by == null) return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, .{}, name);
     const texts = try model_context_encoding.formatModelAndDisplay(
         alloc,
         "{f} is no longer available. Use toolbox search to find current tools.",
@@ -297,6 +298,27 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     const decoded = try model_context_encoding.decodeScalarAlloc(arena, encoded);
     try @import("fuzz_seed").expectEqualEscaped(name, decoded);
 
+    // With tools offered, the text only adds a suggestion: one offered tool,
+    // never the name itself.
+    const offered: tool_dispatch.OfferedTools = .{
+        .builtin = &.{ "read_file", "read_tool_result", "grep_files", "glob_files", "shell" },
+        .dynamic = &.{"mcp_fixture_echo"},
+    };
+    const hinted = (try tool_dispatch.unsupportedToolOutputTexts(arena, .{}, offered, name)).model;
+    try std.testing.expect(std.mem.startsWith(u8, hinted, shown));
+    const added = hinted[shown.len..];
+    if (added.len > 0) {
+        const lead = ". Did you mean ";
+        try std.testing.expect(std.mem.startsWith(u8, added, lead) and std.mem.endsWith(u8, added, "?"));
+        const suggestion = added[lead.len .. added.len - 1];
+        try std.testing.expect(!std.mem.eql(u8, suggestion, name));
+        var named = false;
+        for ([_][]const []const u8{ offered.builtin, offered.dynamic }) |names| {
+            for (names) |candidate| named = named or std.mem.eql(u8, candidate, suggestion);
+        }
+        try std.testing.expect(named);
+    }
+
     var plain = std.mem.find(u8, name, "\xc2\x85") == null and
         std.mem.find(u8, name, "\xe2\x80\xa8") == null and
         std.mem.find(u8, name, "\xe2\x80\xa9") == null;
@@ -393,7 +415,7 @@ test "an MCP result may be as large as the result store keeps where fx stores re
     const tools = [_]tool_dispatch.Tool{tool};
     const registry = tool_dispatch.Registry{ .tools = tools[0..] };
     const Case = struct { dir: ?[]const u8, want: usize };
-    for ([_]Case{ .{ .dir = null, .want = 4096 }, .{ .dir = "/nonexistent-tool-results", .want = result_store.stored_text_max_bytes } }) |case| {
+    for ([_]Case{ .{ .dir = null, .want = result_store.stored_text_max_bytes }, .{ .dir = "/nonexistent-tool-results", .want = result_store.stored_text_max_bytes } }) |case| {
         const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = std.testing.allocator,
             .tool_call_name = "mcp_fs_read",
@@ -437,6 +459,28 @@ test "a model's MCP call asks for the model's view of the result" {
     }, .{ .tools = tools[0..] }, .{ .id = "view-test", .name = "mcp_fs_read", .arguments_json = "{}" });
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(tool_mcp_runtime.ResultView.model, seen);
+}
+
+test "an unsaved MCP call fetches up to stored_text_max_bytes so execution_memory cuts it identically to saved" {
+    var seen: usize = 0;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{ .context = @ptrCast(&seen), .call_tool = callRecordingBytes };
+    const tool = switch (resolve(&advertised, runtime, "mcp_fs_read")) {
+        .registered => |registered| registered,
+        else => return error.TestUnexpectedResult,
+    };
+    const tools = [_]tool_dispatch.Tool{tool};
+    const registry = tool_dispatch.Registry{ .tools = tools[0..] };
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = std.testing.allocator,
+        .tool_call_name = "mcp_fs_read",
+        .mcp_ctx = @ptrCast(&seen),
+        .mcp_call_tool = callRecordingBytes,
+        .max_tool_result_bytes = 64 * 1024,
+        .tool_result_dir = null,
+    }, registry, .{ .id = "cap-16k", .name = "mcp_fs_read", .arguments_json = "{}" });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(result_store.stored_text_max_bytes, seen);
 }
 
 fn callRecordingView(

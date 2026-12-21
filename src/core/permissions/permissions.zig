@@ -6,6 +6,7 @@ const command_environment = @import("../execution/command_environment.zig");
 
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const control_file_targets = @import("control_file_targets.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -17,6 +18,7 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const types = @import("../shared/types.zig");
+const tool_names = @import("../mcp/tool_names.zig");
 
 pub const PermissionMode = types.PermissionMode;
 pub const ToolPermissionDecision = types.ToolPermissionDecision;
@@ -64,14 +66,6 @@ pub const PermissionEngine = struct {
         self.rules.deinit(alloc);
         self.rules = next_rules;
     }
-
-    pub fn configuredRuleDecision(self: PermissionEngine, alloc: std.mem.Allocator, workspace_root: []const u8, tool_name: []const u8, target_path: []const u8, target_kind: PermissionTargetKind) !RuleDecision {
-        return ruleDecisionFor(alloc, self.rules, workspace_root, tool_name, target_path, target_kind);
-    }
-
-    pub fn formatPermissionsText(self: PermissionEngine, alloc: std.mem.Allocator, workspace_root: []const u8) ![]u8 {
-        return formatPermissionsStatus(alloc, workspace_root, self.mode, self.grants.items, self.rules);
-    }
 };
 
 pub const RuleDecision = types.RuleDecision;
@@ -94,7 +88,7 @@ pub fn isWebSearchToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, web_search_permission);
 }
 
-pub fn isWebFetchToolName(tool_name: []const u8) bool {
+fn isWebFetchToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, web_fetch_permission);
 }
 
@@ -121,8 +115,7 @@ pub fn permissionDecisionFromIndex(index: u8) ToolPermissionDecision {
 
 pub fn clearAllowedTools(alloc: std.mem.Allocator, grants: *std.ArrayList(types.PermissionGrant)) void {
     for (grants.items) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        types.freePermissionGrant(alloc, grant);
     }
     grants.clearRetainingCapacity();
 }
@@ -334,7 +327,13 @@ pub fn missingPathTargetForCallInScope(
         call.name,
         path_arg,
         .create,
-    );
+    ) catch |err| {
+        // A file under a path part that is not a folder is gone as surely as
+        // a deleted one, so it is judged by its own path too.
+        const absolute = std.mem.trim(u8, path_arg, " \t\r\n");
+        if (err != error.NotDir or !allowsExternalPath(call.name) or !std.Io.Dir.path.isAbsolute(absolute)) return err;
+        return pathing.resolveBelowNonFolder(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{absolute}));
+    };
 }
 
 /// Returns a normalized scope-checked identity for an existing-path request
@@ -402,9 +401,10 @@ const FileTargetPolicyDecision = union(enum) {
 };
 
 /// Whether `target`, a canonical path from the resolver, is the hooks trust file of the profile fx uses. The
-/// folder is resolved the way a target is, so a symlinked parent cannot hide the file. A process with no home
-/// folder has no trust file, so nothing is refused. Names compare without case, because on macOS a name that
-/// differs only in case can be the same file.
+/// folder is resolved the way a target is, so a symlinked parent cannot hide the file, and so is the file itself, so a
+/// trust file that is a symlink is the file it points to (`control_file_targets.classify` names the other control
+/// files the same two ways). A process with no home folder has no trust file, so nothing is refused. Names compare
+/// without case, because on macOS a name that differs only in case can be the same file.
 fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     const home = io_mod.homeDir() orelse return false;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -418,12 +418,19 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     // not name the file a target resolves to through a symlink, so the write
     // would pass. Any other failure, such as no parent that exists, compares
     // the folder as written.
-    const resolved_folder = pathing.resolveAbsoluteCreateTargetPath(arena, folder, 0) catch |err| switch (err) {
+    const resolved_folder = pathing.resolveAbsoluteCreateTargetPath(arena, folder) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => folder,
     };
     const resolved = try std.Io.Dir.path.join(arena, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
-    return std.ascii.eqlIgnoreCase(target, resolved);
+    if (std.ascii.eqlIgnoreCase(target, resolved)) return true;
+    // A trust file fx cannot resolve, such as behind a folder it may not search, could be any file:
+    // `control_file_targets.classify` makes every target `unchecked` then, so the change needs the person.
+    const resolved_file = pathing.resolveAbsoluteCreateTargetPath(arena, trust_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.ascii.eqlIgnoreCase(target, resolved_file);
 }
 
 /// The control dir's root (`--control-dir`), absolute, or empty when it is
@@ -439,23 +446,34 @@ pub fn protectControlRoot(absolute_root: []const u8) error{NameTooLong}!void {
     control_root_len = absolute_root.len;
 }
 
-/// Whether `target`, a canonical path from the resolver, is the control root or
-/// inside it. The root resolves the way a target does, so a symlinked parent
-/// cannot hide it, and names compare without case, as `namesHooksTrustFile`
-/// does.
-fn insideControlRoot(alloc: std.mem.Allocator, target: []const u8) !bool {
-    if (control_root_len == 0) return false;
+/// Where a file tool's target is against the control root.
+const ControlRootPlace = enum {
+    outside,
+    inside,
+    /// fx cannot resolve the root, such as behind a folder it may not search: a link on its path could lead anywhere,
+    /// so any target could be inside it.
+    unchecked,
+};
+
+/// Where `target`, a canonical path from the resolver, is against the control root. The root resolves the way a
+/// target does, so a symlinked parent cannot hide it, and names compare without case, as `namesHooksTrustFile` does.
+/// A root fx cannot resolve is `unchecked`, so no file tool writes until it can (`RULES.md` R4.2).
+fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPlace {
+    if (control_root_len == 0) return .outside;
     const root = control_root_buf[0..control_root_len];
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena_state.allocator(), root, 0) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => root,
+    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena_state.allocator(), root) catch |err| resolved: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        // No folder can be there, so the controller reads nothing there either; the root as written still counts.
+        if (pathing.nothingCanBeThere(err)) break :resolved root;
+        return .unchecked;
     };
     const trimmed = std.mem.trimEnd(u8, resolved, "/");
-    if (target.len < trimmed.len) return false;
-    if (!std.ascii.eqlIgnoreCase(target[0..trimmed.len], trimmed)) return false;
-    return target.len == trimmed.len or target[trimmed.len] == '/';
+    if (target.len < trimmed.len) return .outside;
+    if (!std.ascii.eqlIgnoreCase(target[0..trimmed.len], trimmed)) return .outside;
+    if (target.len == trimmed.len or target[trimmed.len] == '/') return .inside;
+    return .outside;
 }
 
 pub fn prepareFileMutationTargets(
@@ -491,9 +509,16 @@ pub fn prepareFileMutationTargets(
     if (try namesHooksTrustFile(alloc, bounded.canonical_target_path)) {
         return .{ .target_resolution_failure = .hooks_trust_file };
     }
-    if (try insideControlRoot(alloc, bounded.canonical_target_path)) {
-        return .{ .target_resolution_failure = .control_dir };
+    switch (try controlRootPlace(alloc, bounded.canonical_target_path)) {
+        .outside => {},
+        .inside => return .{ .target_resolution_failure = .control_dir },
+        .unchecked => return .{ .target_resolution_failure = .control_dir_unchecked },
     }
+    // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`). The path
+    // as the agent wrote it counts too, before its symlinks resolve, since it resolved once already above.
+    var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const written = pathing.fileTargetWrittenPath(workspace_root, input.path(), &written_path_scratch) catch null;
+    const control_file = try control_file_targets.classify(alloc, workspace_root, written, bounded.canonical_target_path);
     const component_count = bounded.relative_components.len;
     const traversal_count = component_count - 1;
     const worst_case_item_count = @max(component_count, 2);
@@ -518,16 +543,18 @@ pub fn prepareFileMutationTargets(
     const item_count = assembleFileTargetDrafts(bounded, walk, traversal, &draft_scratch);
     const drafts = draft_scratch[0..item_count];
 
-    return .{ .prepared = try ownedResolvedFileTargets(
+    var prepared = try ownedResolvedFileTargets(
         alloc,
         bounded,
         walk.anchor_identity,
         traversal,
         drafts,
-    ) };
+    );
+    prepared.control_file = control_file;
+    return .{ .prepared = prepared };
 }
 
-pub fn evaluatePreparedFileMutationTargets(
+fn evaluatePreparedFileMutationTargets(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     kind: file_mutation_contract.Kind,
@@ -1098,7 +1125,7 @@ fn ownedPermissionCallTargets(
     return .{ .items = items };
 }
 
-pub fn resolveFileToolPath(
+fn resolveFileToolPath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     tool_name: []const u8,
@@ -1177,6 +1204,231 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
         .prepared => |value| value,
     };
     defer beside.deinit(alloc);
+}
+
+test "a hooks trust file that is a symlink is refused at the file it points to" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/dotfiles");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/dotfiles/trust-real.json", .data = "{}" });
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const real = try std.Io.Dir.path.join(alloc, &.{ top, "home/dotfiles/trust-real.json" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io_mod.getIo(), real, "home/.fx/hooks-trust.json", .{});
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput("home/dotfiles/trust-real.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => return error.TestExpectedRefusal,
+    }
+    var beside = switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput("home/dotfiles/notes.json"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer beside.deinit(alloc);
+    try std.testing.expectEqual(file_mutation_contract.ControlFile.none, beside.control_file);
+}
+
+test "a dangling relative hooks trust file under a symlinked home is refused at the file the system would make" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // The home folder is a symlink to `users/me`, so the link's `../..` leads from `users/me/.fx` to `users`.
+    try tmp.dir.createDirPath(io, "users/me/.fx");
+    try tmp.dir.symLink(io, "users/me", "home-link", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../trust-real.json", "users/me/.fx/hooks-trust.json", .{});
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home-link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput("users/trust-real.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => |value| {
+            var prepared = value;
+            prepared.deinit(alloc);
+            return error.TestExpectedRefusal;
+        },
+    }
+}
+
+test "a dangling hooks trust file whose target passes a symlinked folder before .. is refused at the file the system would make" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // `home/.fx/sub` links into the workspace, so the system reads `sub/..` as the workspace, not as `home/.fx`.
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace/deep");
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const deep = try std.Io.Dir.path.join(alloc, &.{ top, "workspace/deep" });
+    defer alloc.free(deep);
+    try tmp.dir.symLink(io, deep, "home/.fx/sub", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "sub/../trust-real.json", "home/.fx/hooks-trust.json", .{});
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home" });
+    defer alloc.free(home);
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ top, "workspace" });
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("trust-real.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => |value| {
+            var prepared = value;
+            prepared.deinit(alloc);
+            return error.TestExpectedRefusal;
+        },
+    }
+}
+
+test "while fx cannot resolve the control dir, no file tool writes, and once it can, a file beside it is written" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // The control dir is reached through `locked/link`; with `locked` unsearchable, fx cannot tell where it is.
+    try tmp.dir.createDirPath(io, "workspace/real/ctrl");
+    try tmp.dir.createDirPath(io, "locked");
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const real = try std.Io.Dir.path.join(alloc, &.{ top, "workspace/real" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io, real, "locked/link", .{ .is_directory = true });
+    const root = try std.Io.Dir.path.join(alloc, &.{ top, "locked/link/ctrl" });
+    defer alloc.free(root);
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ top, "workspace" });
+    defer alloc.free(workspace);
+    try protectControlRoot(root);
+    defer control_root_len = 0;
+
+    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o000), .{});
+    var locked = true;
+    // A folder left locked fails only the temporary folder's cleanup, which reports it.
+    defer if (locked) tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{}) catch {};
+    // A process that searches every folder anyway, as root does, resolves the root; there is nothing to fail then.
+    if (tmp.dir.openDir(io, "locked/link", .{})) |opened| {
+        var dir = opened;
+        dir.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+    for ([_][]const u8{ "notes.txt", "real/ctrl/sess-1/inbox/cmd-1.json" }) |path| {
+        switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
+            .target_resolution_failure => |failure| std.testing.expectEqual(
+                file_mutation_contract.FileTargetResolutionFailure.control_dir_unchecked,
+                failure,
+            ) catch |err| {
+                std.debug.print("path {s}\n", .{path});
+                return err;
+            },
+            .prepared => |value| {
+                var prepared = value;
+                prepared.deinit(alloc);
+                std.debug.print("path {s}\n", .{path});
+                return error.TestExpectedRefusal;
+            },
+        }
+    }
+
+    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{});
+    locked = false;
+    var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("notes.txt"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer beside.deinit(alloc);
+}
+
+test "a control dir below a plain file can hold nothing, so it stops no write" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "plain", .data = "x" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const root = try std.Io.Dir.path.join(alloc, &.{ workspace, "plain/ctrl" });
+    defer alloc.free(root);
+    try protectControlRoot(root);
+    defer control_root_len = 0;
+
+    var prepared = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("notes.txt"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer prepared.deinit(alloc);
+}
+
+test "fx's control files are marked as file-mutation targets, missing or not, and a plain file is not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/agents/reviewer");
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo/.fx");
+    // The home folder is reached through a symlink, so a target must resolve through it to be named.
+    try tmp.dir.symLink(io_mod.getIo(), "home", "home-link", .{ .is_directory = true });
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home-link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const Case = struct { path: []const u8, control: file_mutation_contract.ControlFile };
+    const cases = [_]Case{
+        .{ .path = "home/.fx/mcp.json", .control = .person_only },
+        .{ .path = "home/.fx/MCP.json", .control = .person_only },
+        .{ .path = "home/.fx/hooks.json", .control = .person_only },
+        .{ .path = "home/.fx/sandbox/config.json", .control = .person_only },
+        .{ .path = "home/.fx/agents/reviewer/profile.json", .control = .person_only },
+        .{ .path = "home/.fx/agents/new/prompt.md", .control = .person_only },
+        .{ .path = "home/.fx/settings.json", .control = .settings },
+        .{ .path = "repo/.fx/hooks.json", .control = .person_only },
+        .{ .path = "home/.fx/notes.txt", .control = .none },
+        .{ .path = "home/.fx/agents/reviewer/notes.md", .control = .none },
+        .{ .path = "repo/hooks.json", .control = .none },
+    };
+    for (cases) |case| {
+        var prepared = switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput(case.path))) {
+            .target_resolution_failure => return error.TestUnexpectedResult,
+            .prepared => |value| value,
+        };
+        defer prepared.deinit(alloc);
+        std.testing.expectEqual(case.control, prepared.control_file) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+    }
 }
 
 test "no file tool writes inside the control dir, and a file beside it is written" {
@@ -1304,6 +1556,174 @@ pub fn mcpRules(mode: types.PermissionMode, rules: types.PermissionRuleSet) type
     return if (mode == .yolo) .{} else rules;
 }
 
+/// One MCP tool as the rules see it: the alias the model calls it by, and
+/// its permission name `mcp_<server>_<tool>`. Only one tool ever has an
+/// alias (`src/core/mcp/tool_names.zig`), so an allow is keyed on it; the
+/// permission name can be several tools', so it can only deny or ask.
+pub const McpNames = struct {
+    alias: []const u8,
+    permission: []const u8,
+
+    pub fn of(permission: types.McpPermission, alias: []const u8) McpNames {
+        return .{
+            .alias = if (permission.alias.len > 0) permission.alias else alias,
+            .permission = permission.name,
+        };
+    }
+};
+
+/// What `rules` decide for one MCP tool, the one matcher every rule check of
+/// an MCP tool uses. `select` is the permission an open is decided as,
+/// `mcp_select_tool`, whose target is the tool; null for a call, which the
+/// rules name by the tool itself. A deny or ask applies when it matches
+/// either name. An allow applies only as `mcpAllowStands` says; otherwise
+/// it asks. The last rule that applies decides, as for every other tool.
+pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, names: McpNames) RuleDecision {
+    var decided: RuleDecision = .none;
+    for (rules.rules) |rule| {
+        const on_alias = mcpRuleMatches(rule, select, names.alias);
+        const on_permission = mcpRuleMatches(rule, select, names.permission);
+        if (!on_alias and !on_permission and !mcpRuleNamesOlderAlias(rule, select, names)) continue;
+        // A call names the tool in the rule's name; an open, in its pattern.
+        const exact = !hasWildcard(if (select != null) rule.pattern else rule.permission);
+        decided = switch (rule.action) {
+            .deny => .deny,
+            .ask => .ask,
+            .allow => if (mcpAllowStands(on_alias, on_permission, exact)) .allow else .ask,
+        };
+    }
+    return decided;
+}
+
+/// Whether an allow stands for an MCP tool, the one rule every MCP allow
+/// keeps: rules, saved session rules, and hook matchers. It must match the
+/// tool's alias, which names one tool. An allow written to match many names
+/// (`exact` false: a wildcard, or a hook matcher that is not a list of names)
+/// must match the permission name too, since a hashed alias keeps only the
+/// start of its plain name and can read like another server's tool.
+pub fn mcpAllowStands(on_alias: bool, on_permission: bool, exact: bool) bool {
+    return on_alias and (exact or on_permission);
+}
+
+fn hasWildcard(pattern: []const u8) bool {
+    return std.mem.findAny(u8, pattern, "*?") != null;
+}
+
+fn mcpRuleMatches(rule: types.PermissionRule, select: ?[]const u8, name: []const u8) bool {
+    const keyed = select orelse name;
+    return wildcard.match(rule.permission, keyed) and permissionPatternMatchesTarget(rule.pattern, name);
+}
+
+/// Whether a deny or ask names the tool by an alias an fx before hashed
+/// aliases gave it, cut short or numbered (`tool_names.olderFxAliasOf`), as
+/// one exact name: in the rule's name for a call, in its pattern for an open.
+/// Such a rule keeps holding the tool after an upgrade; an allow never counts.
+fn mcpRuleNamesOlderAlias(rule: types.PermissionRule, select: ?[]const u8, names: McpNames) bool {
+    if (rule.action == .allow) return false;
+    if (select) |permission| {
+        return wildcard.match(rule.permission, permission) and !hasWildcard(rule.pattern) and
+            tool_names.olderFxAliasOf(rule.pattern, names.permission);
+    }
+    return !hasWildcard(rule.permission) and tool_names.olderFxAliasOf(rule.permission, names.permission) and
+        permissionPatternMatchesTarget(rule.pattern, rule.permission);
+}
+
+/// Whether the rules take an MCP tool away: the last rule that names it by
+/// either name for every target denies, and no later rule that names it
+/// allows or asks, in the order `mcpRuleDecision` reads them.
+pub fn mcpRulesHide(rules: types.PermissionRuleSet, names: McpNames) bool {
+    var last_global_deny: ?usize = null;
+    for (rules.rules, 0..) |rule, index| {
+        if (!mcpRuleNamesTool(rule, names) or !isGlobalTargetPattern(rule.pattern)) continue;
+        last_global_deny = if (rule.action == .deny) index else null;
+    }
+    const deny_index = last_global_deny orelse return false;
+    for (rules.rules[deny_index + 1 ..]) |rule| {
+        if (mcpRuleNamesTool(rule, names) and rule.action != .deny) return false;
+    }
+    return true;
+}
+
+fn mcpRuleNamesTool(rule: types.PermissionRule, names: McpNames) bool {
+    return wildcard.match(rule.permission, names.alias) or wildcard.match(rule.permission, names.permission) or
+        mcpRuleNamesOlderAlias(rule, null, names);
+}
+
+/// The target an MCP tool's session grant keeps: its exact identity, so the
+/// grant covers that tool and no other with the same name. A host with no
+/// catalog has only the alias, which names one tool too.
+pub fn mcpGrantTarget(permission: types.McpPermission, alias: []const u8) []const u8 {
+    return if (permission.identity.len > 0) permission.identity else alias;
+}
+
+/// The grant in `grants` for exactly this tool name and identity target; no
+/// pattern in either is read as a wildcard, since a server or tool name can
+/// hold any byte.
+pub fn mcpGrantMatch(grants: []const types.PermissionGrant, tool_name: []const u8, target: []const u8) ?types.PermissionGrant {
+    for (grants) |grant| {
+        if (std.mem.eql(u8, grant.tool_name, tool_name) and std.mem.eql(u8, grant.target_path, target)) return grant;
+    }
+    return null;
+}
+
+test "an MCP rule denies or asks by either name and allows only by the alias" {
+    // `read.page` on `files`: a hashed alias, and the permission name `read_page` has too.
+    const hashed: McpNames = .{ .alias = "mcp_files_read_page_1ab767d02ee36b6a", .permission = "mcp_files_read_page" };
+    // `read_page` beside it: its plain alias is its permission name.
+    const plain: McpNames = .{ .alias = "mcp_files_read_page", .permission = "mcp_files_read_page" };
+    const rule = struct {
+        fn of(permission: []const u8, pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+            return .{ .permission = @constCast(permission), .pattern = @constCast(pattern), .action = action };
+        }
+    }.of;
+    const decide = struct {
+        fn run(list: []const types.PermissionRule, select: ?[]const u8, names: McpNames) RuleDecision {
+            return mcpRuleDecision(.{ .rules = @constCast(list) }, select, names);
+        }
+    }.run;
+    // A deny by the alias or by the permission name beside a broad allow.
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_*", "*", .allow), rule(hashed.alias, "*", .deny) }, null, hashed));
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_files_*", "*", .allow), rule("mcp_files_read_page", "*", .deny) }, null, hashed));
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{ rule("mcp_files_*", "*", .allow), rule("mcp_files_read_page", "*", .ask) }, null, hashed));
+    // An allow by an alias runs the tool that has it, plain or hashed.
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule(hashed.alias, "*", .allow)}, null, hashed));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, plain));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_*", "*", .allow)}, null, hashed));
+    // An allow that matches only the permission name asks.
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, hashed));
+    const long: McpNames = .{ .alias = "mcp_prefix-repro-server-whose-name-is-long-enou_c4f370ec0522d66d", .permission = "mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_send_message" };
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule(long.permission, "*", .allow)}, null, long));
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_*", "*", .allow)}, null, long));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_prefix-*", "*", .allow)}, null, long));
+    // A wildcard that matches the alias but not the permission name asks (W1): T's hashed alias reads like S's tool.
+    const server_s = "tttttttttttttttttttt-long-server-name-for-t";
+    const w1: McpNames = .{ .alias = "mcp_" ++ server_s ++ "_039eb2aa06e6c0cf", .permission = "mcp_" ++ server_s ++ "he-gate-check-xyz_send_message" };
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_" ++ server_s ++ "_*", "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule(w1.alias, "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_*", "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_*", "*", .allow), rule("mcp_" ++ server_s ++ "_*", "*", .deny) }, null, w1));
+    try std.testing.expect(mcpAllowStands(true, false, true) and !mcpAllowStands(true, false, false) and !mcpAllowStands(false, true, true) and mcpAllowStands(true, true, false));
+    // Opens are decided as mcp_select_tool with either name as the target.
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, "mcp_select_tool", hashed));
+    try std.testing.expectEqual(RuleDecision.none, decide(&.{rule("mcp_files_read_page", "*", .deny)}, "mcp_select_tool", hashed));
+    // The last rule that applies decides.
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{ rule("mcp_files_*", "*", .deny), rule(hashed.alias, "*", .allow) }, null, hashed));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{ rule("mcp_*", "*", .deny), rule("mcp_files_read_page", "*", .allow) }, null, plain));
+    try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{rule(hashed.alias, "*", .deny)}) }, hashed));
+    try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{rule("mcp_files_read_page", "*", .deny)}) }, hashed));
+    // A later allow by the alias keeps the tool, as it decides the call.
+    try std.testing.expect(!mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{ rule("mcp_*", "*", .deny), rule(hashed.alias, "*", .allow) }) }, hashed));
+    try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{ rule(hashed.alias, "*", .allow), rule("mcp_*", "*", .deny) }) }, hashed));
+}
+
+test "an MCP grant matches only its exact name and identity, with no wildcard" {
+    const grants = [_]types.PermissionGrant{.{ .tool_name = @constCast("mcp_a_b_c"), .target_path = @constCast("3:a_bc"), .shell_epoch = 0 }};
+    try std.testing.expect(mcpGrantMatch(&grants, "mcp_a_b_c", "3:a_bc") != null);
+    try std.testing.expect(mcpGrantMatch(&grants, "mcp_a_b_c", "1:ab_c") == null);
+    const star = [_]types.PermissionGrant{.{ .tool_name = @constCast("mcp_s_x"), .target_path = @constCast("1:s*"), .shell_epoch = 0 }};
+    try std.testing.expect(mcpGrantMatch(&star, "mcp_s_x", "1:sx") == null);
+}
+
 pub fn rulesDenyAllTargetsForPermission(rules: types.PermissionRuleSet, permission: []const u8) bool {
     return rulesDenyAllTargetsForPermissionAndTool(rules, permission, null);
 }
@@ -1318,7 +1738,7 @@ pub fn rulesDenyAllTargetsForTool(rules: types.PermissionRuleSet, tool_name: []c
 /// does, keyed by `shell`. fx leaves such a tool out of the tools it sends
 /// and refuses a call of it all the same, by name or through toolbox, even
 /// when the call's own permission, such as `bash` for a shell run, has no
-/// rule (FXC-2496). Only a deny counts, so no allow gets wider.
+/// rule. Only a deny counts, so no allow gets wider.
 pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
     if (rulesDenyAllTargetsForTool(rules, tool_name)) return true;
     return std.mem.eql(u8, tool_name, "monitor") and rulesDenyAllTargetsForTool(rules, "shell");
@@ -1354,23 +1774,38 @@ pub fn sessionGrantAllowed(grants: []const types.PermissionGrant, tool_name: []c
     return sessionGrantMatch(grants, tool_name, target_path) != null;
 }
 
+/// The grant domain of one reminder (`tool_admission.reminderGrantToolName`).
+/// It matches exactly, as command grants do, but no shell refresh retires it.
+pub const reminder_grant_prefix = "monitor:reminder:";
+
+/// Whether a session grant permission name belongs to a shell command or a
+/// command monitor (`bash`, `monitor:stream`, `monitor:scheduled:<every>`).
+/// Each lives in its own tool-name domain so grants never cross between single
+/// runs, streams, and schedules while all sharing exact-command + shell-epoch
+/// enforcement.
+fn isCommandGrantPermission(permission: []const u8) bool {
+    return std.mem.eql(u8, permission, "bash") or
+        std.mem.eql(u8, permission, "monitor:stream") or
+        std.mem.startsWith(u8, permission, "monitor:scheduled:");
+}
+
 /// Whether a remembered grant applies in shell approval epoch `shell_epoch`.
-/// Only a bash grant depends on the epoch: a shell refresh retires it. Every
-/// other grant applies in any epoch.
-pub fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
-    if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), "bash")) return true;
+/// Command grants (`bash` and monitor command scopes) depend on the epoch: a
+/// shell refresh retires them. Every other grant applies in any epoch.
+fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
+    if (!isCommandGrantPermission(permissionNameForTool(grant.tool_name))) return true;
     return grant.shell_epoch == shell_epoch;
 }
 
-/// Moves a bash grant to a newer shell approval epoch. A record from an older
+/// Moves a command grant to a newer shell approval epoch. A record from an older
 /// epoch never moves a live grant back, so a late write cannot revive a retired
 /// approval. Other grants apply in every epoch and keep theirs.
 pub fn advanceGrantShellEpoch(grant: *types.PermissionGrant, shell_epoch: u64) void {
-    if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), "bash")) return;
+    if (!isCommandGrantPermission(permissionNameForTool(grant.tool_name))) return;
     if (shell_epoch > grant.shell_epoch) grant.shell_epoch = shell_epoch;
 }
 
-/// The remembered grant that authorizes `target_path`, or null. A bash grant
+/// The remembered grant that authorizes `target_path`, or null. A command grant
 /// matches only in the shell approval epoch it was made in: a refresh retires it.
 pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []const u8, target_path: []const u8) ?types.PermissionGrant {
     const permission = permissionNameForTool(tool_name);
@@ -1387,11 +1822,17 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
     }
 
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
+    const exact = isCommandGrantPermission(permission) or std.mem.startsWith(u8, permission, reminder_grant_prefix);
     for (grants) |grant| {
-        if (!permissionPatternMatchesTool(grant.tool_name, permission, tool_name)) continue;
-        if (std.mem.eql(u8, permission, "bash")) {
+        if (exact) {
+            // Command, monitor command, and reminder grants match exact permission
+            // domain and exact target identity, never wildcards or other monitor kinds.
+            if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), permission)) continue;
             if (!std.mem.eql(u8, grant.target_path, pattern)) continue;
-        } else if (!permissionPatternMatchesTarget(grant.target_path, pattern)) continue;
+        } else {
+            if (!permissionPatternMatchesTool(grant.tool_name, permission, tool_name)) continue;
+            if (!permissionPatternMatchesTarget(grant.target_path, pattern)) continue;
+        }
         if (!grantAppliesInShellEpoch(grant, shell_epoch)) continue;
         return grant;
     }
@@ -1413,10 +1854,10 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
         grants.deinit(alloc);
     }
 
-    if (std.mem.eql(u8, permission, "bash")) {
+    if (isCommandGrantPermission(permission)) {
         const command = patternForSessionGrantMatch(tool_name, target_path);
 
-        try appendOwnedGrant(alloc, &grants, "bash", command, shell_epoch);
+        try appendOwnedGrant(alloc, &grants, permission, command, shell_epoch);
         return grants.toOwnedSlice(alloc);
     }
 
@@ -1445,7 +1886,7 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
     return grants.toOwnedSlice(alloc);
 }
 
-pub const FileGrantOfferError = error{
+const FileGrantOfferError = error{
     OutOfMemory,
     UnsupportedFileGrantOffer,
     ScopeProjectionTooLarge,
@@ -1566,8 +2007,7 @@ fn appendNormalizedFileGrant(
         }
         if (directoryTreePatternContains(pattern, current.target_path)) {
             const removed = grants.orderedRemove(index);
-            alloc.free(removed.tool_name);
-            alloc.free(removed.target_path);
+            types.freePermissionGrant(alloc, removed);
             continue;
         }
         index += 1;
@@ -1605,20 +2045,14 @@ fn appendOwnedGrant(
     pattern: []const u8,
     shell_epoch: u64,
 ) !void {
-    const owned_permission = try alloc.dupe(u8, permission_name);
-    errdefer alloc.free(owned_permission);
-
-    const owned_pattern = try alloc.dupe(u8, pattern);
-    errdefer alloc.free(owned_pattern);
-
-    try grants.append(alloc, .{
-        .tool_name = owned_permission,
-        .target_path = owned_pattern,
+    try types.appendPermissionGrantCopy(alloc, grants, .{
+        .tool_name = @constCast(permission_name),
+        .target_path = @constCast(pattern),
         .shell_epoch = shell_epoch,
     });
 }
 
-pub fn formatPermissionsStatus(
+fn formatPermissionsStatus(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     mode: types.PermissionMode,
@@ -1637,7 +2071,7 @@ pub fn formatPermissionsStatus(
 
 /// Reports whether a remembered session grant still applies. A shell refresh
 /// retires the shell command grants made before it.
-pub fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
+fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
     return grantAppliesInShellEpoch(grant, shell_snapshot.processOwner().approvalEpoch());
 }
 
@@ -1672,7 +2106,7 @@ pub fn permissionNameForTool(tool_name: []const u8) []const u8 {
 }
 
 /// Returns the persistent rule pattern for a session grant. Caller owns the returned slice.
-pub fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
+fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
     const permission = permissionNameForTool(permission_name);
     if (isWebSearchToolName(permission)) return alloc.dupe(u8, "*");
     if (std.mem.eql(u8, permission, web_fetch_permission)) return canonicalWebFetchDomainPattern(alloc, pattern);
@@ -1728,7 +2162,7 @@ fn patternForRuleMatch(alloc: std.mem.Allocator, workspace_root: []const u8, too
 
 pub fn patternForSessionGrantMatch(tool_name: []const u8, target_path: []const u8) []const u8 {
     const permission = permissionNameForTool(tool_name);
-    if (std.mem.eql(u8, permission, "bash")) {
+    if (isCommandGrantPermission(permission)) {
         if (command_environment.isExplicitPermissionCommandIdentity(target_path)) {
             return target_path;
         }
@@ -2146,14 +2580,6 @@ fn expectGrant(grant: types.PermissionGrant, permission: []const u8, pattern: []
     try std.testing.expectEqualStrings(pattern, grant.target_path);
 }
 
-fn freeGrants(alloc: std.mem.Allocator, grants: []types.PermissionGrant) void {
-    for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
-    }
-    alloc.free(grants);
-}
-
 fn checkAllowToolForSessionAllocFailures(alloc: std.mem.Allocator) !void {
     var grants: std.ArrayList(types.PermissionGrant) = .empty;
     defer {
@@ -2166,10 +2592,10 @@ fn checkAllowToolForSessionAllocFailures(alloc: std.mem.Allocator) !void {
 
 fn checkSuggestedSessionGrantsAllocFailures(alloc: std.mem.Allocator) !void {
     const command_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, command_grants);
+    defer types.freePermissionGrantSlice(alloc, command_grants);
 
     const path_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, path_grants);
+    defer types.freePermissionGrantSlice(alloc, path_grants);
 }
 
 test "PermissionEngine stores deduplicates clears replaces and deinitializes owned state" {
@@ -2718,7 +3144,7 @@ test "out of memory while saving a grant's pattern relative to the workspace is 
 
 fn checkExternalGrantAllocationFailures(alloc: std.mem.Allocator, external_path: []const u8, expected_pattern: []const u8) !void {
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", external_path, .path_existing, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
     try std.testing.expectEqual(@as(usize, 1), grants.len);
     try std.testing.expectEqualStrings("read", grants[0].tool_name);
     try std.testing.expectEqualStrings(expected_pattern, grants[0].target_path);
@@ -2737,6 +3163,48 @@ test "out of memory while naming an outside path's folder for a grant is returne
     // A file's grant covers its folder, and a folder's grant covers the folder itself.
     try testing_allocator.expectEachAllocationFailureReturned(checkExternalGrantAllocationFailures, .{ external_file, expected_pattern });
     try testing_allocator.expectEachAllocationFailureReturned(checkExternalGrantAllocationFailures, .{ base, expected_pattern });
+}
+
+test "a deny or ask written with an alias an older fx cut short or numbered still holds its tool, and never allows it" {
+    const long = "mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool-names_send_message";
+    const names: McpNames = .{ .alias = "mcp_a-server-name-long-enough-that-an-older-fx-cut_0123456789abcdef", .permission = long };
+    const Case = struct { rules: []const types.PermissionRule, decision: RuleDecision, hidden: bool };
+    const cases = [_]Case{
+        // A broad allow, then an exact deny of the cut alias.
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .deny } }, .decision = .deny, .hidden = true },
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .ask } }, .decision = .ask, .hidden = false },
+        // A numbered alias fits the tool whose name it began with.
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..62] ++ "_2"), .pattern = @constCast("*"), .action = .deny } }, .decision = .deny, .hidden = true },
+        // An older alias never allows: such an allow counts for nothing, and a broad allow still decides.
+        .{ .rules = &.{.{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .allow }}, .decision = .none, .hidden = false },
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .allow } }, .decision = .allow, .hidden = false },
+        // A wildcard is no older alias: it matches the names it matches.
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast("mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool_?"), .pattern = @constCast("*"), .action = .deny } }, .decision = .allow, .hidden = false },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const rules: types.PermissionRuleSet = .{ .rules = @constCast(case.rules) };
+        try std.testing.expectEqual(case.decision, mcpRuleDecision(rules, null, names));
+        try std.testing.expectEqual(case.hidden, mcpRulesHide(rules, names));
+    }
+    // An open is decided as mcp_select_tool, with the tool in the pattern.
+    var open_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast(long[0..64]), .action = .deny },
+    };
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", names));
+}
+
+test "a deny of an older name holds its tool whatever other servers list, beside a broader allow" {
+    // docs and docs_prod overlap, so docs_prod's `delete` has a hashed alias. Whatever docs lists, such as a
+    // `prod_delete_2` whose permission name is `mcp_docs_prod_delete_2`, the rule decides from this tool's own names.
+    const delete: McpNames = .{ .alias = "mcp_docs_prod_delete_0123456789abcdef", .permission = "mcp_docs_prod_delete" };
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_docs_prod_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_docs_prod_delete_2"), .pattern = @constCast("*"), .action = .deny },
+    };
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &rules }, null, delete));
+    try std.testing.expect(mcpRulesHide(.{ .rules = &rules }, delete));
 }
 
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {
@@ -2988,7 +3456,7 @@ test "web_fetch exact matcher never calls generic url wildcard matcher" {
     try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, rules, "/tmp/workspace", "web_fetch", target, .none));
 }
 
-// #2153 and spec A2: a configured rule matches the command with its placement stripped
+// A configured rule matches the command with its placement stripped
 // (patternForRuleMatch), so a configured allow or deny applies to local and remote runs alike.
 // A remote run therefore never escapes a configured deny.
 test "a configured allow or deny for make matches a remote make as well as a local one" {
@@ -3286,7 +3754,7 @@ test "suggestedSessionGrants returns exact command suggestions with stripped cwd
     const alloc = std.testing.allocator;
 
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, 1), grants.len);
     try expectGrant(grants[0], "bash", "git status --short");
@@ -3296,7 +3764,7 @@ test "suggestedSessionGrants returns exact broad workspace path suggestions" {
     const alloc = std.testing.allocator;
 
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, path_always_permissions.len), grants.len);
     for (path_always_permissions, 0..) |permission, i| {
@@ -3314,7 +3782,7 @@ test "suggestedSessionGrants uses registered path metadata for provider tools" {
         .path_optional_existing,
         shell_snapshot.processOwner().approvalEpoch(),
     );
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, path_always_permissions.len), grants.len);
     for (path_always_permissions, 0..) |permission, i| {
@@ -3329,7 +3797,7 @@ test "suggestedSessionGrants uses registered path metadata for provider tools" {
         .none,
         shell_snapshot.processOwner().approvalEpoch(),
     );
-    defer freeGrants(alloc, unknown);
+    defer types.freePermissionGrantSlice(alloc, unknown);
     try std.testing.expectEqual(@as(usize, 1), unknown.len);
     try expectGrant(unknown[0], "unknown_tool", "/tmp/workspace/src");
 }
@@ -3338,7 +3806,7 @@ test "suggestedSessionGrants returns external directory tree read grant" {
     const alloc = std.testing.allocator;
 
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", "/tmp/external/hosts", .path_existing, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, 1), grants.len);
     try expectGrant(grants[0], "read", "/tmp/external/**");
@@ -3522,25 +3990,15 @@ test "generic session matcher retains wildcard tree semantics" {
 test "formatPermissionsStatus adapts core grants and rules without taking field ownership" {
     const alloc = std.testing.allocator;
 
-    var grants = [_]types.PermissionGrant{.{
+    var grants = [_]types.PermissionGrant{try types.dupePermissionGrant(alloc, .{
         .shell_epoch = 0,
-        .tool_name = try alloc.dupe(u8, "edit"),
-        .target_path = try alloc.dupe(u8, "/tmp/workspace/src/main.zig"),
-    }};
-    defer {
-        alloc.free(grants[0].tool_name);
-        alloc.free(grants[0].target_path);
-    }
+        .tool_name = @constCast("edit"),
+        .target_path = @constCast("/tmp/workspace/src/main.zig"),
+    })};
+    defer types.freePermissionGrant(alloc, grants[0]);
 
-    var rules = types.PermissionRuleSet{
-        .rules = try alloc.alloc(types.PermissionRule, 1),
-    };
+    var rules = try ownedRuleSet(alloc, "edit", "src/*", .allow);
     defer rules.deinit(alloc);
-    rules.rules[0] = .{
-        .permission = try alloc.dupe(u8, "edit"),
-        .pattern = try alloc.dupe(u8, "src/*"),
-        .action = .allow,
-    };
 
     const text = try formatPermissionsStatus(alloc, "/tmp/workspace", .ask, grants[0..], rules);
     defer alloc.free(text);

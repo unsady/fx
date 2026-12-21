@@ -207,8 +207,8 @@ print('{{"ok": true}}')
 
 class McpToolsReadyTests(unittest.TestCase):
     def test_owner_pids_for_waits_for_ps_with_a_deadline(self) -> None:
-        # The deep review of #5017: ps ran with no timeout, so a ps that hung
-        # hung the benchmark. A timeout is raised, never read as "no owner".
+        # ps runs with a timeout, so a ps that hangs cannot hang the
+        # benchmark. A timeout is raised, never read as "no owner".
         from unittest import mock
 
         listed = subprocess.CompletedProcess(["ps"], 0, stdout="", stderr="")
@@ -666,6 +666,115 @@ class McpToolsReadyTests(unittest.TestCase):
                         owner.kill()
                         owner.wait()
 
+    def test_the_fixture_thread_is_joined_before_its_socket_closes(self) -> None:
+        # The serve_forever thread is kept, so it is joined before the socket
+        # closes.
+        import http.server
+        import threading
+        from unittest import mock
+
+        real_serve = http.server.ThreadingHTTPServer.serve_forever
+        real_join = threading.Thread.join
+        real_close = http.server.ThreadingHTTPServer.server_close
+        serving_threads: list[threading.Thread] = []
+        joined: list[threading.Thread] = []
+        unjoined_at_close: list[threading.Thread] = []
+
+        def recording_serve(server, *args, **kwargs):
+            serving_threads.append(threading.current_thread())
+            return real_serve(server, *args, **kwargs)
+
+        def recording_join(thread, *args, **kwargs):
+            real_join(thread, *args, **kwargs)
+            joined.append(thread)
+
+        def checking_close(server):
+            unjoined_at_close.extend(thread for thread in serving_threads if thread not in joined)
+            real_close(server)
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_base = root / "runs"
+            run_base.mkdir()
+            fake_fx = root / "fake_fx.py"
+            write_fake_fx_script(fake_fx)
+            fixture = root / "noop.mjs"
+            fixture.write_text("")
+            with (
+                mock.patch.object(http.server.ThreadingHTTPServer, "serve_forever", recording_serve),
+                mock.patch.object(threading.Thread, "join", recording_join),
+                mock.patch.object(http.server.ThreadingHTTPServer, "server_close", checking_close),
+            ):
+                mcp_tools_ready.run_one(str(fake_fx), 1, fixture, sys.executable, base_dir=run_base)
+        self.assertEqual(len(serving_threads), 1)
+        self.assertEqual(unjoined_at_close, [])
+        self.assertFalse(serving_threads[0].is_alive())
+
+    def test_two_requests_at_once_get_different_steps(self) -> None:
+        # Handler threads read and grow `arrivals` under a lock, so two
+        # requests never both take step 0. The tracer
+        # holds the first request that reaches `arrivals.append` until the
+        # other request reaches the lock or `arrivals.append` too.
+        import linecache
+        import threading
+
+        hold_deadline_s = 10.0
+        arrived = threading.Condition()
+        arrived_threads: set[int] = set()
+        holder: int | None = None
+
+        def hold_at_the_append(frame, event, arg):
+            nonlocal holder
+            if event != "line":
+                return hold_at_the_append
+            line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            at_append = line.startswith("arrivals.append")
+            if not (at_append or line.startswith("with lock")):
+                return hold_at_the_append
+            with arrived:
+                arrived_threads.add(threading.get_ident())
+                arrived.notify_all()
+                if at_append and holder is None:
+                    holder = threading.get_ident()
+                    arrived.wait_for(lambda: len(arrived_threads) >= 2, timeout=hold_deadline_s)
+            return hold_at_the_append
+
+        def trace_do_post(frame, event, arg):
+            if event == "call" and frame.f_code.co_name == "do_POST" and frame.f_code.co_filename == mcp_tools_ready.__file__:
+                return hold_at_the_append
+            return None
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_base = root / "runs"
+            run_base.mkdir()
+            replies = root / "replies.json"
+            fake_fx = root / "fake_fx.py"
+            fake_fx.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, threading, urllib.request\n"
+                "chat = os.environ['FX_TEST_GATEWAY_CHAT_URL']\n"
+                "replies = []\n"
+                "def post():\n"
+                "    request = urllib.request.Request(chat, data=b'{\"mcp_s0_echo\": true}', method='POST')\n"
+                "    replies.append(urllib.request.urlopen(request).read().decode())\n"
+                "posts = [threading.Thread(target=post) for _ in range(2)]\n"
+                "for thread in posts: thread.start()\n"
+                "for thread in posts: thread.join()\n"
+                f"open({str(replies)!r}, 'w').write(json.dumps(replies))\n"
+            )
+            fake_fx.chmod(0o755)
+            fixture = root / "noop.mjs"
+            fixture.write_text("")
+            threading.settrace(trace_do_post)
+            try:
+                mcp_tools_ready.run_one(str(fake_fx), 0, fixture, sys.executable, base_dir=run_base)
+            finally:
+                threading.settrace(None)
+            bodies = json.loads(replies.read_text())
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(sorted("tool-call" in body for body in bodies), [False, True])
+
     def test_run_one_rejects_a_missing_base_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -685,7 +794,8 @@ def exited_unreaped_child() -> subprocess.Popen:
     deadline = time.monotonic() + 10
     while process_state.process_state(child.pid) != "Z" and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert process_state.process_state(child.pid) == "Z", "the child did not become a zombie"
+    if process_state.process_state(child.pid) != "Z":
+        raise AssertionError("the child did not become a zombie")
     return child
 
 
@@ -707,9 +817,9 @@ def first_signal_check_passes():
 
 
 class PollProcessGoneTests(unittest.TestCase):
-    # The deep review of #5000: os.kill(pid, 0) alone took a zombie for a
-    # running process, so under a subreaper that reaps late the poll waited
-    # out its deadline for a grandchild that had exited.
+    # os.kill(pid, 0) alone takes a zombie for a running process, so under a
+    # subreaper that reaps late the poll would wait out its deadline for a
+    # grandchild that has exited.
 
     def test_a_child_that_exited_and_is_not_reaped_is_gone(self) -> None:
         child = exited_unreaped_child()

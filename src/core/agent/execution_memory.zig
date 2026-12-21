@@ -7,6 +7,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -63,6 +65,7 @@ pub fn makePersistedToolResult(
         .subagent_started = if (memory) |info| info.subagent_started else false,
         .opened_record = opened_record,
         .display_output = display_output,
+        .view_cap_bytes = if (memory) |info| info.view_cap_bytes else null,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
@@ -109,14 +112,14 @@ test "completed tool exchange retains provider replay with its assistant" {
     try std.testing.expect(stored.parts_json.ptr != state.parts_json.ptr);
 }
 
-pub fn buildNormalMessageExecutionMemory(
+fn buildNormalMessageExecutionMemory(
     alloc: Allocator,
     messages: []const message.Message,
 ) !types.ExecutionMemory {
     return buildNormalExecutionMemory(MessageAdapter, alloc, messages);
 }
 
-pub fn dupeCompletedPersistedToolCalls(
+fn dupeCompletedPersistedToolCalls(
     alloc: Allocator,
     calls: []const ToolCall,
     results: []const types.PersistedToolResult,
@@ -145,12 +148,12 @@ pub fn dupeCompletedPersistedToolCalls(
     return copy.toOwnedSlice(alloc);
 }
 
-/// Display-only projection: masks secret-shaped spans and returns an owned
-/// copy. Persisted history must use verbatim copies instead.
+/// Display-only projection: masks secret-shaped spans, whole or ended by a
+/// cut marker, and each URL whose host holds a key
+/// (`url_reader.hideUrlsWithKeyHosts`), and returns an owned copy. Persisted
+/// history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, text);
-    if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
-    return @constCast(masked);
+    return url_reader.maskForDisplayOwned(alloc, text);
 }
 
 fn dupeCommittedFilePresentation(
@@ -186,6 +189,7 @@ fn dupeCommittedFilePresentation(
     errdefer if (after_content) |content| alloc.free(content);
     const lifecycle_id: ?types.ToolLifecycleId = if (presentation.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try durableIdentifier(alloc, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -213,7 +217,7 @@ fn dupeCommittedFilePresentation(
     };
 }
 
-pub fn appendFileEvidenceForTool(
+fn appendFileEvidenceForTool(
     alloc: Allocator,
     files: *std.ArrayList(types.FileEvidence),
     call: ToolCall,
@@ -223,13 +227,17 @@ pub fn appendFileEvidenceForTool(
     const action = fileEvidenceActionForTool(call.name);
     if (action == .unknown) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
+    // The arguments parse in scratch: `alloc` is often the turn's arena,
+    // which frees nothing until the turn ends, and the evidence copies what
+    // it keeps.
+    var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), call.arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const object = parsed.value.object;
+    if (parsed != .object) return;
+    const object = parsed.object;
 
     const path = switch (action) {
         .search => non_empty_string_field(object, "path") orelse
@@ -253,7 +261,7 @@ pub fn appendFileEvidenceForTool(
     owns_evidence = false;
 }
 
-pub fn markStaleFileEvidence(files: []types.FileEvidence) void {
+fn markStaleFileEvidence(files: []types.FileEvidence) void {
     for (files, 0..) |file, i| {
         if (file.status != .success or !isMutationFileAction(file.action)) continue;
         var prior_index: usize = 0;
@@ -557,7 +565,7 @@ fn findResultIndexBySourceCallId(
     return null;
 }
 
-pub fn freeTransientToolExecutionStep(
+fn freeTransientToolExecutionStep(
     alloc: Allocator,
     step: types.ToolExecutionStep,
 ) void {
@@ -632,7 +640,7 @@ fn appendPersistedPermissionFeedback(
     result.permission_feedback = appended;
 }
 
-pub fn freeTransientFileEvidence(
+fn freeTransientFileEvidence(
     alloc: Allocator,
     file: types.FileEvidence,
 ) void {
@@ -664,47 +672,147 @@ pub fn dupePersistedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
     };
 }
 
+/// What a masked write of a call's arguments can fail with.
+const RedactWriteError = Allocator.Error || std.Io.Writer.Error;
+
 const ArgumentRedactionPolicy = struct {
     web_fetch: bool = false,
+};
+
+const FetchRun = toolbox.FetchRun;
+
+/// A call's arguments as read once for display: parsed unless too deep to
+/// walk, or, for a toolbox call, parsed at any depth, since its top level
+/// names its run and the parse needs no recursion. `hold` is what they hold
+/// of a URL that web_fetch reads (`toolbox.fetchUrlHold`).
+const ReadArguments = struct {
+    parsed: ?std.json.Parsed(std.json.Value),
+    too_deep: bool,
+    hold: toolbox.FetchUrlHold,
+
+    fn init(alloc: Allocator, tool_name: []const u8, arguments_json: []const u8) Allocator.Error!ReadArguments {
+        const too_deep = json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth);
+        const parsed: ?std.json.Parsed(std.json.Value) = if (too_deep and !toolbox.namesToolbox(tool_name))
+            null
+        else
+            std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+        return .{
+            .parsed = parsed,
+            .too_deep = too_deep,
+            .hold = toolbox.fetchUrlHold(tool_name, if (parsed) |value| value.value else null, too_deep),
+        };
+    }
+
+    fn deinit(self: *ReadArguments) void {
+        if (self.parsed) |*parsed| parsed.deinit();
+    }
 };
 
 /// Client-facing display projection of tool-call arguments: a call's start
 /// for every host, and ACP replay. Persisted history keeps arguments
 /// verbatim; only display surfaces mask. Each string is masked on its own,
-/// so valid JSON stays valid. Text deeper than any JSON fx writes
-/// (`json_depth.stringify_max_depth`), or that does not parse, is masked as
-/// text (`maskUnreadArguments`), so the walk stays shallow.
+/// so valid JSON stays valid. Arguments that may hold a URL that web_fetch
+/// reads where no reader can tell it show none of it (`unread_fetch_arguments`).
+/// Other text deeper than any JSON fx writes (`json_depth.stringify_max_depth`),
+/// or that does not parse, is masked as text, so the walk stays shallow.
 pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
 ) Allocator.Error![]u8 {
-    const policy = ArgumentRedactionPolicy{
-        .web_fetch = std.mem.eql(u8, tool_name, "web_fetch"),
-    };
-    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return maskUnreadArguments(alloc, policy, arguments_json);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return maskUnreadArguments(alloc, policy, arguments_json),
-    };
-    defer parsed.deinit();
-    if (policy.web_fetch and parsed.value != .object) return maskUnreadArguments(alloc, policy, arguments_json);
+    var read = try ReadArguments.init(alloc, tool_name, arguments_json);
+    defer read.deinit();
+    return redactReadArguments(alloc, arguments_json, read);
+}
+
+/// `redactToolArgumentsJson` for a call whose arguments can hold a URL that
+/// web_fetch reads (`toolbox.fetchUrlHold`): a web_fetch call, a toolbox
+/// call that runs web_fetch or toolbox, carried or refused, and a toolbox
+/// call whose arguments no reader can tell a run in. Null for any other
+/// call, whose arguments a host may show as written. The arguments are read
+/// once. The caller owns the result.
+pub fn redactFetchArgumentsJson(
+    alloc: Allocator,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!?[]u8 {
+    if (!toolbox.namesTool(tool_name, "web_fetch") and !toolbox.namesToolbox(tool_name)) return null;
+    var read = try ReadArguments.init(alloc, tool_name, arguments_json);
+    defer read.deinit();
+    if (read.hold == .none) return null;
+    return try redactReadArguments(alloc, arguments_json, read);
+}
+
+fn redactReadArguments(alloc: Allocator, arguments_json: []const u8, read: ReadArguments) Allocator.Error![]u8 {
+    if (read.hold == .unread) return alloc.dupe(u8, unread_fetch_arguments);
+    if (read.too_deep) return maskTextForDisplay(alloc, arguments_json);
+    const parsed = read.parsed orelse return maskTextForDisplay(alloc, arguments_json);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
+    writeHeldArguments(alloc, &out.writer, read.hold, parsed.value) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
 }
 
-/// Arguments that are not a JSON value fx writes, or for web_fetch not an
-/// object. No reader can tell a web_fetch call's URL in them, so none of
-/// them shows: they show as one JSON string, as `url_reader` shows a URL it
-/// cannot read. Other text is masked as text.
-fn maskUnreadArguments(alloc: Allocator, policy: ArgumentRedactionPolicy, arguments_json: []const u8) Allocator.Error![]u8 {
-    if (policy.web_fetch) return alloc.dupe(u8, "\"" ++ url_reader.unreadable_text ++ "\"");
-    return maskTextForDisplay(alloc, arguments_json);
+/// A call's parsed arguments, no deeper than `json_depth.stringify_max_depth`,
+/// masked for display by what they hold of a fetch's URL.
+fn writeHeldArguments(alloc: Allocator, writer: *std.Io.Writer, hold: toolbox.FetchUrlHold, value: std.json.Value) RedactWriteError!void {
+    switch (hold) {
+        .none => try writeRedactedJsonValue(alloc, writer, value, .{}, false),
+        .fetch => try writeRedactedJsonValue(alloc, writer, value, .{ .web_fetch = true }, false),
+        .run => |run| try writeFetchRun(alloc, writer, value.object, run),
+        .unread => try writer.writeAll(unread_fetch_arguments),
+    }
+}
+
+/// What arguments that may hold a URL that web_fetch reads show when no
+/// reader can tell it in them: one JSON string, as `url_reader` shows a URL
+/// it cannot read.
+const unread_fetch_arguments = "\"" ++ url_reader.unreadable_text ++ "\"";
+
+/// A toolbox run of `run`, with its `arguments` shown as a direct call of
+/// `run` shows them, and a `url` anywhere else as a fetch's. Arguments
+/// written as JSON text stay text. A run of toolbox goes one parsed level
+/// deeper, within the depth `redactToolArgumentsJson` checked, or into
+/// shorter JSON text, so the walk ends.
+fn writeFetchRun(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap, run: FetchRun) RedactWriteError!void {
+    try writer.writeByte('{');
+    var iter = object.iterator();
+    var first = true;
+    while (iter.next()) |entry| {
+        if (!first) try writer.writeByte(',');
+        first = false;
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+        try text_utils.writeJsonCompact(key, writer);
+        try writer.writeByte(':');
+        if (std.mem.eql(u8, key, "arguments")) {
+            try writeFetchRunArguments(alloc, writer, value, run);
+        } else {
+            try writeRedactedEntryValue(alloc, writer, key, value, .{ .web_fetch = true });
+        }
+    }
+    try writer.writeByte('}');
+}
+
+fn writeFetchRunArguments(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Value, run: FetchRun) RedactWriteError!void {
+    const run_name = @tagName(run);
+    switch (value) {
+        .object => try writeHeldArguments(alloc, writer, toolbox.fetchUrlHold(run_name, value, false), value),
+        .string => |text| {
+            const shown = try redactToolArgumentsJson(alloc, run_name, text);
+            defer alloc.free(shown);
+            if (std.mem.eql(u8, shown, unread_fetch_arguments)) {
+                try text_utils.writeJsonCompact(url_reader.unreadable_text, writer);
+            } else try text_utils.writeJsonCompact(shown, writer);
+        },
+        else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
+    }
 }
 
 fn writeRedactedJsonValue(
@@ -713,7 +821,7 @@ fn writeRedactedJsonValue(
     value: std.json.Value,
     policy: ArgumentRedactionPolicy,
     redact_value: bool,
-) !void {
+) RedactWriteError!void {
     if (redact_value) {
         try text_utils.writeJsonCompact("[REDACTED]", writer);
         return;
@@ -729,30 +837,7 @@ fn writeRedactedJsonValue(
                 first = false;
                 try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                if (policy.web_fetch and std.mem.eql(u8, entry.key_ptr.*, "url")) {
-                    // The display rule is the whole mask here: a second
-                    // `maskSecrets` pass would cut a URL's tail after a
-                    // `key=` it sees (FXC-2944), so ACP, `fx ask` and
-                    // libfx show what `url_reader.writeDisplay` shows. A
-                    // `url` that is not a string holds no URL a reader
-                    // reads, so none of it shows.
-                    switch (entry.value_ptr.*) {
-                        .string => |url| {
-                            const display_url = try url_reader.displayAlloc(alloc, url);
-                            defer alloc.free(display_url);
-                            try text_utils.writeJsonCompact(display_url, writer);
-                        },
-                        else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
-                    }
-                } else {
-                    try writeRedactedJsonValue(
-                        alloc,
-                        writer,
-                        entry.value_ptr.*,
-                        policy,
-                        shouldRedactArgumentValue(entry.key_ptr.*),
-                    );
-                }
+                try writeRedactedEntryValue(alloc, writer, entry.key_ptr.*, entry.value_ptr.*, policy);
             }
             try writer.writeByte('}');
         },
@@ -769,19 +854,55 @@ fn writeRedactedJsonValue(
     }
 }
 
+/// The value of one object entry, masked by its key and `policy`.
+fn writeRedactedEntryValue(
+    alloc: Allocator,
+    writer: *std.Io.Writer,
+    key: []const u8,
+    value: std.json.Value,
+    policy: ArgumentRedactionPolicy,
+) RedactWriteError!void {
+    if (!policy.web_fetch or !std.mem.eql(u8, key, "url")) {
+        return writeRedactedJsonValue(alloc, writer, value, policy, shouldRedactArgumentValue(key, value));
+    }
+    // The display rule is the whole mask here: a second `maskSecrets` pass
+    // would cut a URL's tail after a `key=` it sees, so ACP,
+    // `fx ask` and libfx show what `url_reader.writeDisplay` shows. A `url`
+    // that is not a string holds no URL a reader reads, so none of it shows.
+    switch (value) {
+        .string => |url| {
+            const display_url = try url_reader.displayAlloc(alloc, url);
+            defer alloc.free(display_url);
+            try text_utils.writeJsonCompact(display_url, writer);
+        },
+        else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
+    }
+}
+
 fn writeMaskedJsonString(
     alloc: Allocator,
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = try text_utils.maskSecrets(alloc, text);
-    defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
+    const masked = try url_reader.maskForDisplayOwned(alloc, text);
+    defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }
 
-fn shouldRedactArgumentValue(key: []const u8) bool {
+/// Whether an argument's value hides by its key: a credential name fx lists,
+/// such as `authorization` or `cookie`, or a key that fx's one key rule names
+/// with any separator (`text_utils.hasSecretKeyPart`, R1.8), such as
+/// `api_token` or `AWS_SECRET_ACCESS_KEY`. Under the key rule a flag or null
+/// holds no secret and the number of a count (`text_utils.isCountKey`)
+/// stays, as `fx ask --json` shows them.
+fn shouldRedactArgumentValue(key: []const u8, value: std.json.Value) bool {
     if (isCredentialArgumentKey(key)) return true;
-    return false;
+    if (!text_utils.hasSecretKeyPart(key)) return false;
+    return switch (value) {
+        .bool, .null => false,
+        .integer, .float, .number_string => !text_utils.isCountKey(key),
+        .string, .array, .object => true,
+    };
 }
 
 fn isCredentialArgumentKey(key: []const u8) bool {
@@ -876,9 +997,10 @@ pub fn isMutationFileAction(action: types.FileEvidenceAction) bool {
 }
 
 fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, value);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const masked = try text_utils.maskSecretsCutShort(arena_state.allocator(), value);
     if (masked.ptr == value.ptr) return alloc.dupe(u8, value);
-    defer alloc.free(@constCast(masked));
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
@@ -963,6 +1085,18 @@ test "execution memory removes token-shaped call ids from JSON" {
     try std.testing.expect(std.mem.find(u8, json.written(), secret_id) == null);
 }
 
+test "a durable tool call id that holds a key, whole or ended by a cut marker, is replaced" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "call ghp_SplitValue123456...", "call sk-proj-abc\u{2026}", "sk-abcdefghijklmnopqrstuvwxyz123456" }) |id| {
+        const result = try makePersistedToolResult(alloc, id, "web_fetch", .success, "ok", null);
+        defer freeTransientPersistedToolResult(alloc, result);
+        try std.testing.expect(std.mem.startsWith(u8, result.tool_call_id, "redacted-"));
+    }
+    const plain = try makePersistedToolResult(alloc, "call_abc123...", "web_fetch", .success, "ok", null);
+    defer freeTransientPersistedToolResult(alloc, plain);
+    try std.testing.expectEqualStrings("call_abc123...", plain.tool_call_id);
+}
+
 test "durable execution memory persists token-shaped values verbatim" {
     const alloc = std.testing.allocator;
     const arguments_json =
@@ -1016,6 +1150,56 @@ test "durable execution memory persists token-shaped values verbatim" {
     );
 }
 
+test "display masking and masked arguments hide a key that a cut marker ends" {
+    const alloc = std.testing.allocator;
+    const shown = try maskTextForDisplay(alloc, "Running ghp_SplitValue123456...");
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("Running [redacted]...", shown);
+
+    const arguments = try redactToolArgumentsJson(alloc, "toolbox", "{\"run\":\"ghp_SplitValue123456...\",\"q\":\"\\u001b(0sk-proj-abc...\"}");
+    defer alloc.free(arguments);
+    try std.testing.expect(std.mem.find(u8, arguments, "SplitValue") == null);
+    try std.testing.expect(std.mem.find(u8, arguments, "sk-proj") == null);
+}
+
+test "display masking hides a URL whose host holds a key that a dot starts, and shows a host that only starts like one" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "Opening Fixture to https://api.sk-proj-abc\u{2026}/v1: done",
+        "Opening Fixture to https://api.ghp_SplitValue123456.../v1: done",
+        "Opening Fixture to https://AKIAIOSFODNN7EXAMPLE.example.com/v1: done",
+    }) |text| {
+        const shown = try maskTextForDisplay(alloc, text);
+        defer alloc.free(shown);
+        // A URL runs to whitespace, so its `:` goes with it.
+        try std.testing.expectEqualStrings("Opening Fixture to [redacted URL] done", shown);
+    }
+    // A URL in another URL's path, or the authority after a `//` in its
+    // path, hides by the same rule.
+    for ([_][]const u8{
+        "Searching https://example.com/p/https://api.sk-proj-abc.../x now",
+        "Searching https://example.com/p/https://AKIAIOSFODNN7EXAMPLE.example.com/x now",
+        "Searching https://example.com//AKIAIOSFODNN7EXAMPLE.example.com/x now",
+        "Searching https://example.com//api.sk-proj-abc.../x now",
+        "Searching https://example.com/p/https://aizasydfake0fake1fake2fake3fake4fake56.example.com/x now",
+        "Searching https://example.com/p/https://YA29.a0AfBfake....example.com/x now",
+    }) |text| {
+        const shown = try maskTextForDisplay(alloc, text);
+        defer alloc.free(shown);
+        for ([_][]const u8{ "sk-proj", "IOSFODNN7", "fake0fake1", "a0AfBfake" }) |secret| {
+            if (std.mem.find(u8, shown, secret) != null) {
+                std.debug.print("\nshown: {s}\n", .{shown});
+                return error.SecretShown;
+            }
+        }
+        try std.testing.expect(std.mem.startsWith(u8, shown, "Searching https://example.com/"));
+        try std.testing.expect(std.mem.endsWith(u8, shown, " now"));
+    }
+    const benign = try maskTextForDisplay(alloc, "Fetching https://sk-docs.example.com/v1");
+    defer alloc.free(benign);
+    try std.testing.expectEqualStrings("Fetching https://sk-docs.example.com/v1", benign);
+}
+
 test "display masking preserves benign secret-like words" {
     const alloc = std.testing.allocator;
     const input =
@@ -1028,6 +1212,18 @@ test "display masking preserves benign secret-like words" {
     defer alloc.free(masked);
 
     try std.testing.expectEqualStrings(input, masked);
+}
+
+test "redactToolArgumentsJson hides values under every key that fx's key rule names, but flags and counts" {
+    const alloc = std.testing.allocator;
+    const shown = try redactToolArgumentsJson(alloc, "shell",
+        \\{"api_token":"opaque-1","x-api-key":"opaque-2","AWS_SECRET_ACCESS_KEY":"opaque-3","github_token":["opaque-4"],"database_url":"postgres://u:p@h/o5","max_tokens":5,"has_token":true,"tokens_used":null,"command":"ls"}
+    );
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+    try std.testing.expectEqualStrings(
+        \\{"api_token":"[REDACTED]","x-api-key":"[REDACTED]","AWS_SECRET_ACCESS_KEY":"[REDACTED]","github_token":"[REDACTED]","database_url":"[REDACTED]","max_tokens":5,"has_token":true,"tokens_used":null,"command":"ls"}
+    , shown);
 }
 
 test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
@@ -1076,6 +1272,185 @@ test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeD
         try std.testing.expectEqualStrings(shown, parsed.value.object.get("url").?.string);
         try std.testing.expect(std.mem.find(u8, redacted, "tok_test_123") == null);
     }
+}
+
+test "redactToolArgumentsJson hides a web_fetch URL whose host holds a key in any of its labels, a dotted Google token included" {
+    // ACP's rawInput and the Ctrl+O detail show this projection as it is.
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x",
+        "https://api.sk-proj-abc.../x",
+        "https://AKIAIOSFODNN7EXAMPLE.example.com/x",
+    }) |url| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(url, .{})});
+        defer alloc.free(arguments);
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", arguments);
+        defer alloc.free(redacted);
+        try std.testing.expectEqualStrings("{\"url\":\"" ++ url_reader.unreadable_text ++ "\"}", redacted);
+    }
+}
+
+test "redactToolArgumentsJson shows a toolbox run of web_fetch as a direct fetch, even a run toolbox refuses" {
+    const alloc = std.testing.allocator;
+    const url = "http://alice:hunter2@example.com/a";
+    const shown_url = try url_reader.displayAlloc(alloc, url);
+    defer alloc.free(shown_url);
+    const Case = struct { raw: []const u8, shown: []const u8 };
+    const object_shown = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{{\"url\":{f}}},\"note\":1}}", .{std.json.fmt(shown_url, .{})});
+    defer alloc.free(object_shown);
+    const text_arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(shown_url, .{})});
+    defer alloc.free(text_arguments);
+    const text_shown = try alloc.print("{{\"run\":\" web_fetch \",\"arguments\":{f}}}", .{std.json.fmt(text_arguments, .{})});
+    defer alloc.free(text_shown);
+    const cases = [_]Case{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        .{ .raw = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"},\"note\":1}", .shown = object_shown },
+        .{ .raw = "{\"run\":\" web_fetch \",\"arguments\":\"{\\\"url\\\":\\\"" ++ url ++ "\\\"}\"}", .shown = text_shown },
+        .{ .raw = "{\"run\":\"web_fetch\",\"arguments\":[\"" ++ url ++ "\"]}", .shown = "{\"run\":\"web_fetch\",\"arguments\":\"[redacted URL]\"}" },
+        .{ .raw = "{\"run\":\"web_fetch\",\"arguments\":\"" ++ url ++ "\"}", .shown = "{\"run\":\"web_fetch\",\"arguments\":\"[redacted URL]\"}" },
+    };
+    for (cases) |case| {
+        const redacted = try redactToolArgumentsJson(alloc, "toolbox", case.raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ case.raw, redacted });
+        try std.testing.expectEqualStrings(case.shown, redacted);
+    }
+    // A run of another tool keeps the generic mask.
+    const other = try redactToolArgumentsJson(alloc, "toolbox", "{\"run\":\"read_file\",\"arguments\":{\"url\":[1]}}");
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("{\"run\":\"read_file\",\"arguments\":{\"url\":[1]}}", other);
+}
+
+test "redactToolArgumentsJson shows a url outside a toolbox fetch run's arguments as a direct fetch's" {
+    const alloc = std.testing.allocator;
+    const url = "http://alice:hunter2@example.com/a";
+    const shown = "http://[redacted]@example.com/a";
+    const Case = struct { raw: []const u8, shown: []const u8 };
+    // The model left out the `arguments` wrapper, so toolbox refuses the run,
+    // yet the URL it wrote is the fetch's.
+    const cases = [_]Case{
+        .{ .raw = "{\"run\":\"web_fetch\",\"url\":\"" ++ url ++ "\"}", .shown = "{\"run\":\"web_fetch\",\"url\":\"" ++ shown ++ "\"}" },
+        .{ .raw = "{\"run\":\"web_fetch\",\"extra\":{\"url\":\"" ++ url ++ "\"},\"note\":1}", .shown = "{\"run\":\"web_fetch\",\"extra\":{\"url\":\"" ++ shown ++ "\"},\"note\":1}" },
+        .{ .raw = "{\"run\":\"web_fetch\",\"url\":[\"" ++ url ++ "\"]}", .shown = "{\"run\":\"web_fetch\",\"url\":\"[redacted URL]\"}" },
+    };
+    for (cases) |case| {
+        const redacted = try redactToolArgumentsJson(alloc, "toolbox", case.raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ case.raw, redacted });
+        try std.testing.expectEqualStrings(case.shown, redacted);
+    }
+}
+
+test "redactToolArgumentsJson masks a fetch whose name has spaces around it, as toolbox carries such a run" {
+    const alloc = std.testing.allocator;
+    const url = "http://alice:hunter2@example.com/a";
+    const Case = struct { tool_name: []const u8, raw: []const u8, shown: []const u8 };
+    // `toolbox.carriedCall` keeps the spaces of the run's name, so a host
+    // that shows the carried call hands this name in.
+    const cases = [_]Case{
+        .{ .tool_name = " web_fetch ", .raw = "{\"url\":\"" ++ url ++ "\"}", .shown = "{\"url\":\"http://[redacted]@example.com/a\"}" },
+        .{ .tool_name = "\tweb_fetch\n", .raw = "[\"" ++ url ++ "\"]", .shown = "\"[redacted URL]\"" },
+        .{ .tool_name = " toolbox ", .raw = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"}}", .shown = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://[redacted]@example.com/a\"}}" },
+    };
+    for (cases) |case| {
+        const redacted = try redactToolArgumentsJson(alloc, case.tool_name, case.raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("{s}: {s}\nshown: {s}\n", .{ case.tool_name, case.raw, redacted });
+        try std.testing.expectEqualStrings(case.shown, redacted);
+    }
+}
+
+test "redactToolArgumentsJson shows a toolbox run of toolbox that carries web_fetch as a direct fetch" {
+    const alloc = std.testing.allocator;
+    const url = "http://alice:hunter2@example.com/a";
+    const inner = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"}}";
+    const inner_shown = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://[redacted]@example.com/a\"}}";
+    const Case = struct { raw: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = "{\"run\":\"toolbox\",\"arguments\":" ++ inner ++ "}", .shown = "{\"run\":\"toolbox\",\"arguments\":" ++ inner_shown ++ "}" },
+        .{ .raw = "{\"run\":\"toolbox\",\"arguments\":" ++ inner ++ ",\"note\":1}", .shown = "{\"run\":\"toolbox\",\"arguments\":" ++ inner_shown ++ ",\"note\":1}" },
+        .{ .raw = "{\"run\":\" toolbox \",\"arguments\":{\"run\":\"toolbox\",\"arguments\":" ++ inner ++ "}}", .shown = "{\"run\":\" toolbox \",\"arguments\":{\"run\":\"toolbox\",\"arguments\":" ++ inner_shown ++ "}}" },
+        // Arguments written as JSON text stay text.
+        .{ .raw = "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"" ++ url ++ "\\\"}}\"}", .shown = "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"http://[redacted]@example.com/a\\\"}}\"}" },
+    };
+    for (cases) |case| {
+        const redacted = try redactToolArgumentsJson(alloc, "toolbox", case.raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ case.raw, redacted });
+        try std.testing.expectEqualStrings(case.shown, redacted);
+    }
+}
+
+/// `levels` objects, each the value of the one around it, round a string
+/// that holds a fetch URL whose `/` are escaped, as JSON text may write them.
+/// `quote` and `slash` are `"` and `\/` as written in JSON text, or as
+/// written in a JSON string that holds that text.
+inline fn deepUrlObjectsForTest(comptime levels: usize, comptime quote: []const u8, comptime slash: []const u8) []const u8 {
+    return comptime text_utils.repeat("{" ++ quote ++ "a" ++ quote ++ ":", levels) ++
+        quote ++ "https:" ++ slash ++ slash ++ "u:tok_test_DEEP@example.com" ++ quote ++
+        text_utils.repeat("}", levels);
+}
+
+test "redactToolArgumentsJson shows none of a toolbox call's arguments that no reader can tell a run in, at any depth of toolbox runs" {
+    const alloc = std.testing.allocator;
+    const past = json_depth.stringify_max_depth + 4;
+    // Each holds a fetch URL that `maskSecrets` alone does not hide: `/`
+    // escaped, a user with no password, or a token in the port.
+    const unread = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https:\\/\\/alice:tok_test_U1@example.com\\/a\"}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_U2@example.com/a\"}",
+        "[\"https://tok_test_U3@example.com/a\"]",
+        "\"https://user:pw@host:tok_test_U4/x\"",
+        // Too deep to walk, and no run that cannot fetch.
+        deepUrlObjectsForTest(past, "\"", "\\/"),
+        "{\"run\":\"web_fetch\",\"arguments\":" ++ deepUrlObjectsForTest(past, "\"", "\\/") ++ "}",
+    };
+    for (unread) |raw| {
+        errdefer std.debug.print("arguments: {s}\n", .{raw});
+        const direct = try redactToolArgumentsJson(alloc, "toolbox", raw);
+        defer alloc.free(direct);
+        try std.testing.expectEqualStrings("\"[redacted URL]\"", direct);
+        const fetch = (try redactFetchArgumentsJson(alloc, "toolbox", raw)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(fetch);
+        try std.testing.expectEqualStrings("\"[redacted URL]\"", fetch);
+    }
+    // The same text as the arguments of a toolbox run of toolbox.
+    const nested = [_][]const u8{
+        "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"https:\\\\/\\\\/alice:tok_test_N1@example.com\\\\/a\\\"}\"}",
+        "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"https://tok_test_N2@example.com/a\\\"}\"}",
+        "{\"run\":\"toolbox\",\"arguments\":\"[\\\"https://tok_test_N3@example.com/a\\\"]\"}",
+        "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"https://user:pw@host:tok_test_N4/x\\\"}\"}",
+        "{\"run\":\"toolbox\",\"arguments\":\"" ++ deepUrlObjectsForTest(past, "\\\"", "\\\\/") ++ "\"}",
+    };
+    for (nested) |raw| {
+        errdefer std.debug.print("arguments: {s}\n", .{raw});
+        const redacted = try redactToolArgumentsJson(alloc, "toolbox", raw);
+        defer alloc.free(redacted);
+        try std.testing.expectEqualStrings("{\"run\":\"toolbox\",\"arguments\":\"[redacted URL]\"}", redacted);
+    }
+    // A run that cannot fetch shows as written, masked as text when too
+    // deep to walk, and so does a toolbox open.
+    const deep_read = "{\"run\":\"read_file\",\"arguments\":" ++ deepUrlObjectsForTest(past, "\"", "\\/") ++ "}";
+    const read = try redactToolArgumentsJson(alloc, "toolbox", deep_read);
+    defer alloc.free(read);
+    const read_text = try maskTextForDisplay(alloc, deep_read);
+    defer alloc.free(read_text);
+    try std.testing.expectEqualStrings(read_text, read);
+    try std.testing.expect(try redactFetchArgumentsJson(alloc, "toolbox", deep_read) == null);
+    try std.testing.expect(try redactFetchArgumentsJson(alloc, "toolbox", "{\"open\":\"zig\"}") == null);
+    try std.testing.expect(try redactFetchArgumentsJson(alloc, "read_file", "{\"path\":\"a.txt\"") == null);
+}
+
+test "redactFetchArgumentsJson reads a call's arguments once, as redactToolArgumentsJson does" {
+    const raw = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"},\"note\":1}";
+    var masked: std.testing.FailingAllocator = .init(testing_allocator.no_resize, .{});
+    const direct = try redactToolArgumentsJson(masked.allocator(), "toolbox", raw);
+    defer masked.allocator().free(direct);
+    var fetched: std.testing.FailingAllocator = .init(testing_allocator.no_resize, .{});
+    const fetch = (try redactFetchArgumentsJson(fetched.allocator(), "toolbox", raw)) orelse return error.TestUnexpectedResult;
+    defer fetched.allocator().free(fetch);
+    try std.testing.expectEqualStrings(direct, fetch);
+    try std.testing.expectEqual(masked.allocations, fetched.allocations);
 }
 
 test "redactToolArgumentsJson shows none of a web_fetch call's arguments that do not parse, since no reader can read its URL from them" {
@@ -1159,19 +1534,29 @@ test "redactToolArgumentsJson redacts credential keys without hiding benign meta
     );
 }
 
-test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+test "redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
     const arguments_json =
         \\{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456","count":7}
     ;
+    // A toolbox run of web_fetch, with a URL outside its arguments too.
+    const toolbox_arguments_json =
+        \\{"run":"web_fetch","arguments":{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456"},"url":"http://alice:hunter2@example.com/a"}
+    ;
     const Sweep = struct {
         fn run(alloc: Allocator, raw: []const u8) !void {
-            const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+            try runTool(alloc, "web_fetch", raw);
+        }
+
+        fn runTool(alloc: Allocator, tool_name: []const u8, raw: []const u8) !void {
+            const redacted = try redactToolArgumentsJson(alloc, tool_name, raw);
             defer alloc.free(redacted);
             try std.testing.expect(std.mem.find(u8, redacted, "secret-value-123456") == null);
+            try std.testing.expect(std.mem.find(u8, redacted, "hunter2") == null);
             try std.testing.expect(std.mem.find(u8, redacted, "[REDACTED]") != null);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{arguments_json});
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.runTool, .{ "toolbox", toolbox_arguments_json });
 
     const SingleFail = struct {
         backing: Allocator,
@@ -1267,7 +1652,8 @@ fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
     var storage: [256 * 1024]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&storage);
     const alloc = fba.allocator();
-    const tool_name = if (input.len > 0 and input[0] & 1 == 1) "web_fetch" else "shell";
+    const first: u8 = if (input.len > 0) input[0] else 0;
+    const tool_name = if (first & 1 == 1) "web_fetch" else if (first & 2 == 2) "toolbox" else "shell";
     const redacted = redactToolArgumentsJson(alloc, tool_name, input) catch return;
     if (json_depth.exceedsDepth(input, json_depth.stringify_max_depth)) return;
     if (!(std.json.validate(alloc, input) catch return)) return;
@@ -1281,6 +1667,8 @@ test "redactToolArgumentsJson keeps fuzzed arguments valid JSON" {
             "{\"command\":\"send 925 \\\"(for example API_KEY=\\\\\\\"...\\\\\\\") now\\\" | tail -1;\"}",
             "{\"url\":\"https://user:pass@example.com/?token=abc\",\"token\":\"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
             "[[[[\"password=hunter2\"]]]]",
+            "\n{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"http://user:pass@example.com/\\\"}\",\"note\":1}",
+            "\n{\"run\":\"toolbox\",\"arguments\":{\"run\":\" web_fetch \",\"arguments\":\"{\\\"url\\\":[1]}\"},\"url\":\"http://user:pass@example.com/\"}",
         }) ++ @import("fuzz_corpus").tool_arguments_redaction.*),
     });
 }
@@ -1289,7 +1677,7 @@ test "every saved input of the tool_arguments_redaction fuzz target starts with 
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_arguments_redaction, fuzz_redaction_input_bytes);
 }
 
-test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
+test "appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
     const call = ToolCall{
         .id = "c1",
         .name = "read_file",
@@ -1576,6 +1964,40 @@ test "read evidence trusts typed model coverage instead of output text" {
     try std.testing.expect(!files.items[1].model_view_covers_full_file);
     try std.testing.expect(files.items[2].model_view_covers_full_file);
     try std.testing.expect(!files.items[3].model_view_covers_full_file);
+}
+
+test "a search's fallback root, from its directory or its query, outlives the scratch its arguments parse in" {
+    const alloc = std.testing.allocator;
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    defer {
+        for (files.items) |file| freeTransientFileEvidence(alloc, file);
+        files.deinit(alloc);
+    }
+    const calls = [_]ToolCall{
+        .{ .id = "call_directory", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\",\"directory\":\"src\\/lib\"}" },
+        .{ .id = "call_query", .name = "grep_files", .arguments_json = "{\"query\":\"needle\"}" },
+    };
+    for (calls) |call| try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("src/lib", files.items[0].path);
+    try std.testing.expectEqualStrings("needle", files.items[1].path);
+}
+
+test "file evidence parses a call's arguments in scratch, so the evidence helper keeps only the evidence" {
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const alloc = turn.allocator();
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    // A write whose 64 KB of content the evidence does not keep.
+    const call = ToolCall{
+        .id = "call_write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"" ++ text_utils.repeat("line of the file\\n", 4_000) ++ "\"}",
+    };
+    try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("notes.txt", files.items[0].path);
+    try std.testing.expect(turn.requested_bytes < 1024);
 }
 
 test "normal execution memory attaches marked permission feedback to its tool result" {

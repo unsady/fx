@@ -4,6 +4,7 @@ const testing_fifo = @import("testing_fifo.zig");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
 const os_errors = @import("os_errors.zig");
+const input_loop_guard = @import("input_loop_guard.zig");
 const profile_paths = @import("profile_paths.zig");
 
 pub const RawEnviron = [*:null]const ?[*:0]const u8;
@@ -29,15 +30,26 @@ var global_raw_environ: ?RawEnviron = null;
 // each use and no pointer to it is kept.
 var global_libc_environ: bool = false;
 
+/// The `async_limit` of every process Io: the native binary's and the Node
+/// addon's. std's default, one less than the CPU count, lets only that many
+/// `io.async` calls run on workers, and runs each one past it inline on its
+/// caller. `HostName.connect` starts one `io.async` for each address, so with
+/// a low limit it tries a host's addresses one at a time and waits on an
+/// unreachable address instead of returning the reachable one; on 2 CPUs it
+/// does so with nothing else running. fx's own `io.concurrent` tasks count
+/// against the same limit.
+pub const process_async_limit: std.Io.Limit = .unlimited;
+
 pub fn setIo(zio: std.Io) void {
     real_io = processIo(zio);
 }
 
-/// `zio` with fx's process spawn on Darwin and fx's TCP connect, and with the
+/// `zio` with fx's process spawn on Darwin and fx's TCP connect, with the
 /// errno kept for `/trace` when a network read, write, receive, send, or DNS
-/// lookup returns `error.Unexpected`.
+/// lookup returns `error.Unexpected`, and with each task and group wait
+/// reported to the input loop guard.
 fn processIo(zio: std.Io) std.Io {
-    return os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio)));
+    return input_loop_guard.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio))));
 }
 
 /// Tests only: `getIo` returns `zio`, as given, until `restoreIoForTest`
@@ -232,7 +244,8 @@ test "every thread on the first fallback getIo call gets the same complete vtabl
     }
 }
 
-test "process I/O connects TCP through net_connect, checks network errors, and keeps every other entry" {
+test "process I/O connects TCP through net_connect, checks network errors, reports task waits, and keeps every other entry" {
+    @setEvalBranchQuota(10_000);
     const original = std.testing.io;
     const selected = processIo(original);
     const spawn_selected = process_io_for(builtin.target.os.tag, original);
@@ -246,6 +259,12 @@ test "process I/O connects TCP through net_connect, checks network errors, and k
             std.mem.eql(u8, field_name, "netLookup"))
         {
             try std.testing.expectEqual(replaced, @field(selected.vtable, field_name) != @field(original.vtable, field_name));
+        } else if (comptime std.mem.eql(u8, field_name, "await") or
+            std.mem.eql(u8, field_name, "cancel") or
+            std.mem.eql(u8, field_name, "groupAwait") or
+            std.mem.eql(u8, field_name, "groupCancel"))
+        {
+            try std.testing.expect(@field(selected.vtable, field_name) != @field(original.vtable, field_name));
         } else {
             try std.testing.expectEqual(@field(spawn_selected.vtable, field_name), @field(selected.vtable, field_name));
         }
@@ -374,11 +393,11 @@ test "openExistingRegularFileWithPolicy returns NotDir when parent or ancestor i
     try std.testing.expectEqual(std.meta.Tag(FileRead).unreadable, std.meta.activeTag(readRegularFile(alloc, ancestor_blocked, 64)));
 }
 
-/// Stats `path` relative to `base`, returning `error.NotDir` on macOS and
-/// other POSIX targets when a parent or ancestor is not a directory. Zig
-/// 0.17's Linux `statFile` (`statx`) already returns `error.NotDir`, whereas
-/// its POSIX `fstatat` path maps `ENOTDIR` to `error.FileNotFound`. Calling
-/// `fstatat` directly on those targets avoids a second syscall on misses.
+/// Stats `path` relative to `base`, returning `error.NotDir` when a parent or
+/// ancestor is not a directory and `error.NameTooLong` when one name is too
+/// long. Zig 0.17's POSIX `fstatat` path maps `ENOTDIR` to
+/// `error.FileNotFound`, and its Linux `statx` path panics in Debug on
+/// `ENAMETOOLONG`, so fx makes those calls itself on those targets.
 pub fn statFile(
     base: std.Io.Dir,
     path: []const u8,
@@ -394,23 +413,69 @@ pub fn statFileWithIo(
     path: []const u8,
     options: std.Io.Dir.StatFileOptions,
 ) std.Io.Dir.StatFileError!std.Io.File.Stat {
-    if (comptime builtin.target.os.tag != .linux and
-        builtin.target.os.tag != .windows and
+    if (comptime builtin.target.os.tag == .linux) {
+        const statx = try linuxStatx(io, base.handle, path, options.follow_symlinks);
+        return std.Io.Threaded.statFromLinux(&statx);
+    }
+    if (comptime builtin.target.os.tag != .windows and
         builtin.target.os.tag != .wasi and
         builtin.target.os.tag != .freestanding and
         builtin.link_libc)
     {
-        return posixStatFile(io, base.handle, path, options.follow_symlinks);
+        const st = try posixStat(io, base.handle, path, options.follow_symlinks);
+        return std.Io.Threaded.statFromPosix(&st);
     }
     return base.statFile(io, path, options);
 }
 
-fn posixStatFile(
+/// Test only: answers the cancel check of `linuxStatx` and `posixStat` for `path` first, so a test that plans a
+/// cancel or a failure at a stat reaches it where the stat skips the Io's own `dirStatFile`.
+pub var stat_check_for_test: if (builtin.is_test) ?*const fn (path: []const u8) std.Io.Dir.StatFileError!void else void = if (builtin.is_test) null else {};
+
+/// Linux's own stat of `path` relative to `dir_fd`, with the device that Zig's `File.Stat` leaves out.
+/// Zig 0.17's Linux `statFile` takes ENAMETOOLONG for a programmer bug, a panic in Debug and
+/// `error.Unexpected` otherwise, but a path shorter than PATH_MAX can still hold one name
+/// longer than the 255 bytes Linux allows.
+pub fn linuxStatx(
     io: std.Io,
     dir_fd: std.posix.fd_t,
     path: []const u8,
     follow_symlinks: bool,
-) std.Io.Dir.StatFileError!std.Io.File.Stat {
+) std.Io.Dir.StatFileError!std.os.linux.Statx {
+    if (comptime builtin.is_test) if (stat_check_for_test) |check| try check(path);
+    try io.checkCancel();
+    const linux = std.os.linux;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_z = try std.Io.Threaded.pathToPosix(path, &buf);
+    const flags: u32 = linux.AT.NO_AUTOMOUNT | @as(u32, if (!follow_symlinks) linux.AT.SYMLINK_NOFOLLOW else 0);
+    while (true) {
+        var statx = std.mem.zeroes(linux.Statx);
+        switch (linux.errno(linux.statx(dir_fd, path_z, flags, std.Io.Threaded.linux_statx_request, &statx))) {
+            .SUCCESS => return statx,
+            .INTR => {
+                try io.checkCancel();
+                continue;
+            },
+            .NOMEM => return error.SystemResources,
+            .ACCES => return error.AccessDenied,
+            .NAMETOOLONG => return error.NameTooLong,
+            .LOOP => return error.SymLinkLoop,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .INVAL, .BADF, .FAULT => return error.Unexpected,
+            else => |e| return std.posix.unexpectedErrno(e),
+        }
+    }
+}
+
+/// The POSIX stat of `path` relative to `dir_fd`, with the device that Zig's `File.Stat` leaves out.
+pub fn posixStat(
+    io: std.Io,
+    dir_fd: std.posix.fd_t,
+    path: []const u8,
+    follow_symlinks: bool,
+) std.Io.Dir.StatFileError!std.posix.Stat {
+    if (comptime builtin.is_test) if (stat_check_for_test) |check| try check(path);
     try io.checkCancel();
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     const path_z = try std.Io.Threaded.pathToPosix(path, &buf);
@@ -419,7 +484,7 @@ fn posixStatFile(
     while (true) {
         var st: std.posix.Stat = std.mem.zeroes(std.posix.Stat);
         switch (std.posix.errno(fstatat_sym(dir_fd, path_z, &st, flags))) {
-            .SUCCESS => return std.Io.Threaded.statFromPosix(&st),
+            .SUCCESS => return st,
             .INTR => {
                 try io.checkCancel();
                 continue;
@@ -611,6 +676,18 @@ test "statFile enforces the exact PATH_MAX boundary with short components" {
     defer alloc.free(too_long);
     try std.testing.expectEqual(@as(usize, std.posix.PATH_MAX), too_long.len);
     try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, too_long, .{}));
+}
+
+test "statFile returns NameTooLong for one name past 255 bytes in a short path" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(getIo(), "dir", .default_dir);
+
+    // Linux and macOS allow 255 bytes in one name, far fewer than PATH_MAX in a path.
+    const long_name: [260]u8 = @splat('a');
+    try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, &long_name, .{}));
+    try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, "dir/" ++ long_name, .{ .follow_symlinks = false }));
 }
 
 /// Opens an existing regular file without following the final symlink and
@@ -1019,7 +1096,7 @@ test "append open follows a symlink to a regular file, but not under no_follow" 
     try std.testing.expectEqualStrings("through link", bytes);
 }
 
-test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a reader" {
+test "openAppendNoFollow refuses a FIFO at once and never waits for a reader" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -1042,7 +1119,7 @@ test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a 
     try std.testing.expectError(error.DurablePathUnsafe, opened);
 }
 
-test "FXC-2689: openAppendNoFollow creates a missing file with mode 0600 and appends to it" {
+test "openAppendNoFollow creates a missing file with mode 0600 and appends to it" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -1210,7 +1287,7 @@ pub fn setEnvironMap(m: *const std.process.Environ.Map) void {
     global_libc_environ = false;
 }
 
-pub fn setEnvironBlock(block: std.process.Environ.Block) void {
+fn setEnvironBlock(block: std.process.Environ.Block) void {
     global_environ = null;
     global_environ_block = block;
     global_raw_environ = null;
@@ -1406,6 +1483,15 @@ pub fn readFileToEnd(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: us
     return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err);
 }
 
+/// `readFileToEnd`, except that a read a cancel ended fails with `error.Canceled`, not `error.ReadFailed`.
+pub fn readFileToEndPassingCancel(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![]u8 {
+    var reader_err: ?anyerror = null;
+    return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err) catch |err| {
+        if (err == error.ReadFailed) if (reader_err) |read_err| if (read_err == error.Canceled) return error.Canceled;
+        return err;
+    };
+}
+
 /// `readFileToEnd`, and on `error.ReadFailed` it stores the file reader's own
 /// error in `reader_err`. A failed read reports only `ReadFailed`, so a caller
 /// that tells a revoked terminal from a read error needs the stored one.
@@ -1418,6 +1504,9 @@ pub fn readFileToEndWithReaderErr(
     const zio = getIo();
     var read_buf: [read_chunk_bytes]u8 = undefined;
     var r = file.reader(zio, &read_buf);
+    // The reader's buffer, `read_buf`, keeps file bytes past the last step, and a file can hold a
+    // secret, such as a saved login. A test hook may give the reader a buffer of its own to look at.
+    defer std.crypto.secureZero(u8, r.interface.buffer);
     if (comptime builtin.is_test) {
         if (test_after_reader_init) |hook| hook(&r);
     }
@@ -1444,7 +1533,7 @@ pub fn readFileToEndWithReaderErr(
     return content.toOwnedSlice(alloc);
 }
 
-pub fn readFileToEndZ(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![:0]u8 {
+fn readFileToEndZ(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![:0]u8 {
     const data = try readFileToEnd(alloc, file, max_bytes);
     errdefer alloc.free(data);
     const result = try alloc.realloc(data, data.len + 1);
@@ -1492,10 +1581,64 @@ pub noinline fn nanoTimestamp() i128 {
     return @intCast(ts.nanoseconds);
 }
 
+/// A file time in milliseconds on the real clock, held at the ends of `i64`.
+/// A file system can report any time, also one whose milliseconds do not fit
+/// an `i64`, so a time far in the past stays the oldest and one far in the
+/// future stays the newest when files are sorted by it (R3.1).
+pub fn fileTimeMs(time: std.Io.Timestamp) i64 {
+    const ms = @divFloor(time.nanoseconds, std.time.ns_per_ms);
+    return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
+test "a file time holds at the ends of i64 on both sides" {
+    const at = struct {
+        fn ns(value: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = value };
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 0), fileTimeMs(at.ns(0)));
+    try std.testing.expectEqual(@as(i64, 1_800_000_000_000), fileTimeMs(at.ns(1_800_000_000_000 * std.time.ns_per_ms + 999_999)));
+    try std.testing.expectEqual(@as(i64, -1), fileTimeMs(at.ns(-1)));
+    const far_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    try std.testing.expectEqual(std.math.maxInt(i64), fileTimeMs(at.ns(far_ns)));
+    try std.testing.expectEqual(std.math.minInt(i64), fileTimeMs(at.ns(-far_ns)));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileTimeMs(at.ns(std.math.maxInt(i96))));
+    try std.testing.expectEqual(std.math.minInt(i64), fileTimeMs(at.ns(std.math.minInt(i96))));
+}
+
 /// The deadline `duration_ms` after `now_ms`, held at the largest time
 /// instead of overflowing.
 pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
     return std.math.add(i64, now_ms, duration_ms) catch std.math.maxInt(i64);
+}
+
+/// How long before `now_ms`, on the real clock, a file was last changed at
+/// `modified`, in milliseconds, held at the ends of `i64`. A file system can
+/// report any time, also one whose milliseconds do not fit an `i64`, so the
+/// difference is taken in nanoseconds, where it always fits (R3.1). A time
+/// after `now_ms` gives a negative age.
+pub fn fileAgeMs(now_ms: i64, modified: std.Io.Timestamp) i64 {
+    const age_ns = @as(i128, now_ms) * std.time.ns_per_ms - modified.nanoseconds;
+    const age_ms = @divFloor(age_ns, std.time.ns_per_ms);
+    return std.math.cast(i64, age_ms) orelse if (age_ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
+test "a file's age holds at the ends of i64 for any time the file system gives" {
+    const now_ms: i64 = 1_800_000_000_000;
+    const at = struct {
+        fn ns(value: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = value };
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 0), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, 60_000), fileAgeMs(now_ms, at.ns(@as(i96, now_ms - 60_000) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, -1), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms + 1)));
+    try std.testing.expectEqual(now_ms, fileAgeMs(now_ms, at.ns(0)));
+    const far_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(now_ms, at.ns(far_ns)));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(now_ms, at.ns(-far_ns)));
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(std.math.minInt(i64), at.ns(std.math.maxInt(i96))));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(std.math.maxInt(i64), at.ns(std.math.minInt(i96))));
 }
 
 /// Milliseconds on the awake clock, which every process on the machine shares
@@ -1609,7 +1752,8 @@ fn verifyPrivateRegularFile(file: std.Io.File) !void {
     if (stat.permissions.toMode() & 0o777 != 0o600) return error.PrivateStatePermissionsUnsupported;
 }
 
-fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
+/// Refuses a folder that is not a real folder only its owner can enter (0700).
+pub fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(getIo());
     if (stat.kind != .directory) return error.DurablePathUnsafe;
     if (stat.permissions.toMode() & 0o777 != 0o700) return error.PrivateStatePermissionsUnsupported;
@@ -1966,7 +2110,37 @@ fn acquireTimedAdvisoryLockFile(
         };
         if (locked) return .{ .file = file };
         if (ops.now_ms(ops.ctx) >= deadline) return error.LockBusy;
+        if (builtin.is_test) noteLockSleep();
         ops.sleep_ms(ops.ctx, @min(@as(u64, 10), deadline_ms));
+    }
+}
+
+/// Test only: how many times a timed lock wait went to sleep because another holder had the lock.
+var lock_sleeps: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteLockSleep() void {
+    _ = lock_sleeps.fetchAdd(1, .acq_rel);
+    getIo().futexWake(u32, &lock_sleeps.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many times a timed lock wait went to sleep, for `lockSleptSince`.
+pub fn lockSleeps() u32 {
+    if (!builtin.is_test) @compileError("lockSleeps is for tests");
+    return lock_sleeps.load(.acquire);
+}
+
+/// Test only: waits until a timed lock wait went to sleep after `lockSleeps` was `count`, at most `limit_ms`; whether
+/// one did.
+pub fn lockSleptSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("lockSleptSince is for tests");
+    const deadline = milliTimestamp() + limit_ms;
+    while (true) {
+        const now = lock_sleeps.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        getIo().futexWaitTimeout(u32, &lock_sleeps.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
     }
 }
 
@@ -2149,8 +2323,8 @@ fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.p
 /// yet, as TCSAFLUSH does, without TCSAFLUSH's wait for the output already
 /// written to reach the terminal. A terminal that reads nothing, such as a
 /// stalled window or a slow link, holds that wait for as long as it reads
-/// nothing on macOS, whose pty queues the output, and with it fx's exit
-/// (FXC-3566). The output stays queued, in order, for when it reads again.
+/// nothing on macOS, whose pty queues the output, and with it fx's exit.
+/// The output stays queued, in order, for when it reads again.
 /// Every change of fx's own terminal mode that drops unread input goes
 /// through here.
 pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.TermiosSetError!void {
@@ -2163,6 +2337,18 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
 /// The queue selector of `tcflush(3)` that drops received input not read yet.
 const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
 extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
+
+/// Drops the input that waits on the terminal `fd`, unread, and returns
+/// whether the terminal took the drop. Only fx ask's exit uses it, for the
+/// rest of a paste that must not reach the shell.
+/// Async-signal-safe: one ioctl or tcflush(3).
+pub fn dropQueuedInput(fd: std.posix.fd_t) bool {
+    while (true) switch (dropUnreadInputErrno(fd)) {
+        .SUCCESS => return true,
+        .INTR => continue,
+        else => return false,
+    };
+}
 
 fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
@@ -2891,7 +3077,7 @@ test "copyFileAtomic copies through temp file and cleans up" {
     }
 }
 
-test "FXC-2533: copyFileAtomic refuses a FIFO source at once instead of waiting for a writer" {
+test "copyFileAtomic refuses a FIFO source at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3284,7 +3470,7 @@ test "timed advisory lock reports unsupported without unlocked fallback" {
     );
 }
 
-test "FXC-2317: readFileToEnd reads a file that grows between size check and data read without panicking" {
+test "readFileToEnd reads a file that grows between size check and data read without panicking" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3337,7 +3523,59 @@ test "FXC-2317: readFileToEnd reads a file that grows between size check and dat
     try std.testing.expectEqual(@as(?anyerror, null), HookState.err);
 }
 
-test "FXC-2317: readFileToEnd reads from offset 0 after writing through the same handle" {
+/// Tests only: the file reader's own buffer is a stack array that no test can see once
+/// `readFileToEnd` returns, so this hook gives the reader this one instead.
+const SeenReadBuffer = struct {
+    var buffer: [read_chunk_bytes]u8 = undefined;
+
+    /// Starts each read with an empty buffer, so one read's bytes never count against the next.
+    fn swap(r: *std.Io.File.Reader) void {
+        @memset(&buffer, 0);
+        r.interface.buffer = &buffer;
+    }
+
+    fn holds(needle: []const u8) bool {
+        return std.mem.find(u8, &buffer, needle) != null;
+    }
+};
+
+// A read fills the caller's slice first and the reader's buffer with the rest of what the file
+// gives, so the needle lands in the buffer only when it starts past the slice.
+const read_buffer_needle = "SECRET_MARK_read_buffer";
+const read_buffer_filler: [read_chunk_bytes]u8 = @splat('x');
+
+test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (R4.8)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(tmp.dir, "login.json", "8 bytes " ++ read_buffer_needle ++ "\n");
+    test_after_reader_init = SeenReadBuffer.swap;
+    defer test_after_reader_init = null;
+
+    // The one step asks for 8 bytes, so the needle after them goes to the reader's buffer.
+    var file = try tmp.dir.openFile(getIo(), "login.json", .{});
+    defer file.close(getIo());
+    try std.testing.expectError(error.StreamTooLong, readFileToEnd(std.testing.allocator, &file, 8));
+    try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
+}
+
+test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (R4.8)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The first step takes the filler, so the needle after it goes to the reader's buffer.
+    const content = read_buffer_filler ++ read_buffer_needle ++ "\n";
+    try writeTempFile(tmp.dir, "login.json", content);
+    test_after_reader_init = SeenReadBuffer.swap;
+    defer test_after_reader_init = null;
+
+    var file = try tmp.dir.openFile(getIo(), "login.json", .{});
+    defer file.close(getIo());
+    const data = try readFileToEnd(std.testing.allocator, &file, 1024 * 1024);
+    defer std.testing.allocator.free(data);
+    try std.testing.expectEqualStrings(content, data);
+    try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
+}
+
+test "readFileToEnd reads from offset 0 after writing through the same handle" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3351,7 +3589,7 @@ test "FXC-2317: readFileToEnd reads from offset 0 after writing through the same
     try std.testing.expectEqualStrings("hello", data);
 }
 
-test "FXC-2317: readFileToEnd preserves appendRemaining max_bytes boundary at 0, cap, and cap+1" {
+test "readFileToEnd preserves appendRemaining max_bytes boundary at 0, cap, and cap+1" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3367,7 +3605,7 @@ test "FXC-2317: readFileToEnd preserves appendRemaining max_bytes boundary at 0,
     try std.testing.expectEqualStrings("0123456789", ok);
 }
 
-test "FXC-2317: readFileToEnd reads a Linux /proc file whose reported size is 0" {
+test "readFileToEnd reads a Linux /proc file whose reported size is 0" {
     if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var file = try std.Io.Dir.openFileAbsolute(getIo(), "/proc/self/status", .{});
@@ -3379,7 +3617,7 @@ test "FXC-2317: readFileToEnd reads a Linux /proc file whose reported size is 0"
     try std.testing.expect(std.mem.startsWith(u8, data, "Name:"));
 }
 
-test "FXC-2444: readFileToEnd reads files of 8191, 8192 and 8193 bytes whole" {
+test "readFileToEnd reads files of 8191, 8192 and 8193 bytes whole" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3399,7 +3637,7 @@ test "FXC-2444: readFileToEnd reads files of 8191, 8192 and 8193 bytes whole" {
     }
 }
 
-test "FXC-2444: readFileToEnd reads a file of about three blocks" {
+test "readFileToEnd reads a file of about three blocks" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3412,7 +3650,7 @@ test "FXC-2444: readFileToEnd reads a file of about three blocks" {
     try std.testing.expectEqualSlices(u8, bytes, data);
 }
 
-test "FXC-2444: readFileToEnd returns an empty file under a positive cap" {
+test "readFileToEnd returns an empty file under a positive cap" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3422,7 +3660,7 @@ test "FXC-2444: readFileToEnd returns an empty file under a positive cap" {
     try std.testing.expectEqual(@as(usize, 0), data.len);
 }
 
-test "FXC-2444: readFileToEnd reads an unseekable pipe after its write end closes" {
+test "readFileToEnd reads an unseekable pipe after its write end closes" {
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
@@ -3436,7 +3674,7 @@ test "FXC-2444: readFileToEnd reads an unseekable pipe after its write end close
     try std.testing.expectEqualSlices(u8, &payload, data);
 }
 
-test "FXC-2444: readFileToEnd makes no second reservation after a short read" {
+test "readFileToEnd makes no second reservation after a short read" {
     const testing_allocator = @import("testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3494,4 +3732,38 @@ pub fn reserveClosedStandardStreams() void {
             _ = std.c.close(held);
         }
     }
+}
+
+test "an async call on a process Io runs on a worker while fx's own tasks hold every CPU" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = process_async_limit });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // As many held tasks as the CPU count, past std's default limit of one
+    // less, as fx's helper tasks can be while a request connects.
+    var release: std.Io.Event = .unset;
+    const Hold = struct {
+        fn run(gate: *std.Io.Event, held_io: std.Io) void {
+            gate.wait(held_io) catch {};
+        }
+    };
+    var held: [64]std.Io.Future(void) = undefined;
+    const count = @min(std.Thread.getCpuCount() catch 1, held.len);
+    var started: usize = 0;
+    defer {
+        release.set(io);
+        for (held[0..started]) |*future| future.await(io);
+    }
+    while (started < count) : (started += 1) {
+        held[started] = try io.concurrent(Hold.run, .{ &release, io });
+    }
+
+    const Probe = struct {
+        fn run() std.Thread.Id {
+            return std.Thread.getCurrentId();
+        }
+    };
+    var probe = io.async(Probe.run, .{});
+    try std.testing.expect(probe.await(io) != std.Thread.getCurrentId());
 }

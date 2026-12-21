@@ -17,7 +17,7 @@ pub const HookKind = enum {
     }
 };
 
-pub const HookDefinition = struct {
+const HookDefinition = struct {
     kind: HookKind,
     lifecycle_event: []const u8,
     agent_loop_point: []const u8,
@@ -52,7 +52,7 @@ pub const attention_required = HookDefinition{
     .purpose = "lets handlers observe when a foreground turn is waiting for user attention",
 };
 
-pub const all_hooks = [_]HookDefinition{
+const all_hooks = [_]HookDefinition{
     pre_tool_use,
     stop,
     post_turn_end,
@@ -187,6 +187,9 @@ pub const PostTurnEndInput = struct {
     invocation: Invocation,
     outcome: types.TurnPresentationOutcome,
     provider_disposition: ?types.ProviderCompletionDisposition = null,
+    /// Every message the turn answered was a monitor's event, none the
+    /// person's or another agent's.
+    monitor_events_only: bool = false,
 };
 
 pub const PostTurnEndHandler = struct {

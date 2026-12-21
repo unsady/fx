@@ -18,7 +18,7 @@ const Allocator = std.mem.Allocator;
 /// The largest arguments text the layer reads. Larger calls are left as sent.
 pub const max_argument_bytes: usize = 1024 * 1024;
 /// Deeper arguments are left as sent, so a parse never costs many times its bytes.
-pub const max_argument_depth: usize = 64;
+const max_argument_depth: usize = 64;
 
 pub const Expected = enum {
     string,
@@ -92,7 +92,7 @@ pub const ToolRules = struct {
     repair_fn: ?*const fn (context: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 = null,
 };
 
-pub const Repaired = struct {
+const Repaired = struct {
     arguments_json: []const u8,
     applied: []const Applied,
 };
@@ -164,10 +164,22 @@ fn accepts(
     arguments_json: []const u8,
     object: std.json.ObjectMap,
 ) Allocator.Error!bool {
+    // A tool reads a path as any string, so its own check passes a path
+    // that is a link to itself; the contract says what a path is.
+    if (!pathsHold(contract, object)) return false;
     if (rules.accepts_fn) |check| return check(rules.context, arena, arguments_json);
     var problems: std.ArrayList(Problem) = .empty;
     try findProblems(arena, contract, rules, object, &problems);
     return problems.items.len == 0;
+}
+
+fn pathsHold(contract: Contract, object: std.json.ObjectMap) bool {
+    for (contract.fields) |field| {
+        if (field.expected != .path) continue;
+        const value = object.get(field.name) orelse continue;
+        if (value == .string and !holds(value, .path)) return false;
+    }
+    return true;
 }
 
 fn findProblems(
@@ -204,8 +216,16 @@ fn holds(value: std.json.Value, expected: Expected) bool {
         .number => value == .integer or value == .float or value == .number_string,
         .boolean => value == .bool,
         .object => value == .object,
-        .array, .string_array => value == .array,
+        .array => value == .array,
+        .string_array => value == .array and allStrings(value.array.items),
     };
+}
+
+fn allStrings(items: []const std.json.Value) bool {
+    for (items) |item| {
+        if (item != .string) return false;
+    }
+    return true;
 }
 
 fn isIntegerText(text: []const u8) bool {
@@ -244,6 +264,17 @@ fn repairAt(arena: Allocator, object: *std.json.ObjectMap, problem: Problem) All
         }
     }
     return null;
+}
+
+/// Moves `alias` to `field` when the call has no `field`, for a tool's
+/// `repair_fn`, and returns `alias`, the field it changed. A call that sends
+/// both is left as sent: which one it meant would be a guess.
+pub fn moveAlias(arena: Allocator, object: *std.json.ObjectMap, alias: []const u8, field: []const u8) Allocator.Error!?[]const u8 {
+    if (object.contains(field)) return null;
+    const value = object.get(alias) orelse return null;
+    _ = object.orderedRemove(alias);
+    try object.put(arena, field, value);
+    return alias;
 }
 
 /// A null, or text a model writes to mean no value.
@@ -288,6 +319,7 @@ pub fn textAsType(arena: Allocator, text: []const u8, expected: Expected) Alloca
             };
             const wanted: std.meta.Tag(std.json.Value) = if (expected == .object) .object else .array;
             if (std.meta.activeTag(decoded) != wanted) return null;
+            if (expected == .string_array and !allStrings(decoded.array.items)) return null;
             return decoded;
         },
     }
@@ -377,6 +409,11 @@ test "each repair applies only at the field the check named" {
     try expectOutcome("{\"path\":\"a\",\"other\":null}", "{\"path\":\"a\"}", &.{.null_for_optional});
 }
 
+test "a string array holds only strings" {
+    try expectOutcome("{\"path\":\"a\",\"patterns\":[1]}", null, &.{});
+    try expectOutcome("{\"path\":\"a\",\"patterns\":\"[0]\"}", "{\"path\":\"a\",\"patterns\":[\"[0]\"]}", &.{.bare_string_for_array});
+}
+
 test "an array written as JSON text is parsed before a bare string is wrapped" {
     try expectOutcome("{\"path\":\"a\",\"patterns\":\"[\\\"a\\\",\\\"b\\\"]\"}", "{\"path\":\"a\",\"patterns\":[\"a\",\"b\"]}", &.{.text_as_type});
 }
@@ -416,6 +453,25 @@ test "a tool's own check decides validity, and its own repair runs after the sha
     try std.testing.expectEqual(Kind.tool_rule, outcome.repaired.applied[0].kind);
     // A repair the tool's check still refuses leaves the call as sent.
     try std.testing.expect(try validateThenRepair(arena, contract, rules, "{\"action\":\"pwd\"}") == .invalid);
+}
+
+test "moveAlias renames an alias only when the call lacks its field" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const contract: Contract = .{ .closed = true, .fields = &.{ .{ .name = "path", .expected = .path, .required = true }, .{ .name = "count", .expected = .integer } } };
+    const Alias = struct {
+        fn repair(_: ?*const anyopaque, repair_arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+            return moveAlias(repair_arena, object, "limit", "count");
+        }
+    };
+    const rules: ToolRules = .{ .repair_fn = Alias.repair };
+    const moved = try validateThenRepair(arena, contract, rules, "{\"limit\":\"2\",\"path\":\"a\"}");
+    try std.testing.expectEqualStrings("{\"path\":\"a\",\"count\":2}", moved.repaired.arguments_json);
+    try std.testing.expectEqual(Kind.tool_rule, moved.repaired.applied[0].kind);
+    try std.testing.expectEqualStrings("limit", moved.repaired.applied[0].field);
+    try std.testing.expect(try validateThenRepair(arena, contract, rules, "{\"path\":\"a\",\"count\":1,\"limit\":2}") == .invalid);
+    try std.testing.expect(try validateThenRepair(arena, contract, rules, "{\"path\":\"a\",\"limt\":2}") == .invalid);
 }
 
 /// The most bytes of arguments text that `fuzzValidateThenRepair` reads.

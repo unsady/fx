@@ -126,10 +126,63 @@ const crcTable = (() => {
 })();
 
 /// CRC32C, the checksum every log line ends with.
-function crc32c(bytes: Uint8Array): number {
+export function crc32c(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
+}
+
+/// Ends `head`, a log line's text before its checksum, with its CRC32C.
+function sealLogHead(head: string): string {
+  return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+}
+
+/// `line` as one log line of fx's: its JSON, sealed with its CRC32C.
+export function sealLogLine(line: object): string {
+  return sealLogHead(JSON.stringify(line).slice(0, -1));
+}
+
+/// Writes `count` saved sessions straight into `home`'s store, each with one
+/// turn, titled `${titlePrefix}${i}`, in `workspaceOf(i)`, and newer as `i`
+/// grows, with the index line fx would write for each, as fx saves them.
+export function writeListedSessions(home: string, count: number, workspaceOf: (i: number) => string, titlePrefix: string): void {
+  const store = storeRoot(home);
+  mkdirSync(join(store, ".tmp"), { recursive: true, mode: 0o700 });
+  const firstUpdatedMs = 1_790_000_000_000;
+  const ts = firstUpdatedMs;
+  const middle = [
+    `{"v":1,"seq":2,"ts":${ts},"kind":"set","key":"prefs","value":{"provider":"gateway","model":"openai/gpt-5","effort":"auto","fast_mode":false}`,
+    `{"v":1,"seq":3,"ts":${ts},"kind":"set","key":"permissions","value":{"schema_version":2,"next_generation":1,"rules":[]}`,
+    `{"v":1,"seq":4,"ts":${ts},"kind":"set","key":"language","value":"und-Latn"`,
+    `{"v":1,"seq":5,"ts":${ts},"kind":"turn_started","turn":1`,
+    `{"v":1,"seq":6,"ts":${ts},"kind":"item","turn":1,"type":"user","data":{"text":"listed","images":[],"work_id":null}`,
+    `{"v":1,"seq":7,"ts":${ts},"kind":"item","turn":1,"type":"assistant","data":{"text":"done","provider_replay":null,"standalone_response":false}`,
+    `{"v":1,"seq":8,"ts":${ts},"kind":"item","turn":1,"type":"turn_end","data":{"files":[],"turn_summary":{"started_at_ms":${ts},"completed_at_ms":${ts},"thinking_duration_ms":0,"turn_duration_ms":0,"token_progress":{"input_tokens":1,"output_tokens":1,"input_exact":false,"output_exact":true}}}`,
+    `{"v":1,"seq":9,"ts":${ts},"kind":"turn_committed","turn":1`,
+  ].map(sealLogHead).join("");
+  const closed = sealLogHead(`{"v":1,"seq":11,"ts":${ts},"kind":"closed"`);
+  const index: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const id = `l${String(i).padStart(11, "0")}`;
+    const workspace = JSON.stringify(workspaceOf(i));
+    const updatedMs = firstUpdatedMs + i * 1000;
+    const folder = join(store, id);
+    mkdirSync(join(folder, "blobs"), { recursive: true, mode: 0o700 });
+    const log = join(folder, "log.jsonl");
+    const first = sealLogHead(`{"v":1,"seq":1,"ts":${ts},"kind":"session_created","id":"${id}","workspace":${workspace},"role":"root","host":"app"`);
+    const title = sealLogHead(`{"v":1,"seq":10,"ts":${ts},"kind":"set","key":"title","value":"${titlePrefix}${i}"`);
+    writeFileSync(log, first + middle + title + closed, { mode: 0o600 });
+    writeFileSync(join(folder, "lock"), "", { mode: 0o600 });
+    // Whole seconds, so the stamp the index keeps reads back the same.
+    const mtimeS = Math.floor(updatedMs / 1000);
+    utimesSync(log, mtimeS, mtimeS);
+    index.push(sealLogHead(
+      `{"op":"put","id":"${id}","role":"root","host":"app","workspace":${workspace},"origin":${workspace},` +
+        `"title":"${titlePrefix}${i}","language":"und-Latn","created":${updatedMs - 1},"updated":${updatedMs},"turns":1,` +
+        `"opened":[${updatedMs},0,0,0,0],"log":${statSync(log).size},"log_mtime":${mtimeS * 1000},"updated_key":"message","turns_key":"ended"`,
+    ));
+  }
+  writeFileSync(join(store, "index.jsonl"), index.join(""), { mode: 0o600 });
 }
 
 /// Writes session `id`'s log again with `edit` applied to each line's text
@@ -144,7 +197,7 @@ export function rewriteLogLines(home: string, id: string, edit: (head: string) =
     const before = text.slice(0, text.lastIndexOf(marker));
     const head = edit(before);
     expect(Buffer.byteLength(head)).toBe(Buffer.byteLength(before));
-    return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+    return sealLogHead(head);
   });
   writeFileSync(path, sealed.join(""));
 }
@@ -180,10 +233,7 @@ export function rebuildLog(home: string, id: string, edit: (line: any) => any | 
     const edited = edit(line);
     return edited === null ? [] : Array.isArray(edited) ? edited : [edited];
   });
-  const sealed = kept.map((line, index) => {
-    const head = JSON.stringify({ ...line, seq: index + 1 }).slice(0, -1);
-    return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
-  });
+  const sealed = kept.map((line, index) => sealLogLine({ ...line, seq: index + 1 }));
   writeFileSync(path, sealed.join(""));
 }
 
@@ -266,9 +316,10 @@ export async function waitForRootTurnCommitted(home: string, after = 0, timeoutM
 export function holdChildAnswer(home: string, waitMs?: number) {
   let committedBefore = 0;
   // A wait that fails is kept and answered with an error response, so fx sees
-  // a failed request and `runFx` ends it normally; the test throws the kept
-  // error after the run. Thrown out of the gateway's handler, it would fail
-  // the test at once and leave fx running.
+  // a failed request and the run ends; the test throws the kept error after
+  // it. Thrown out of the gateway's handler, it would fail the test at once
+  // and leave fx running. The status is 400, which fx does not send again: it
+  // sends a 500 again until `runFx`'s bound ends the run.
   let failed: unknown;
   return {
     /// Before the message that starts a child: it waits for a turn past the
@@ -286,11 +337,67 @@ export function holdChildAnswer(home: string, waitMs?: number) {
           failed = error;
         }
       }
-      return new Response("the parent's turn was not saved", { status: 500 });
+      return new Response("the parent's turn was not saved", { status: 400 });
     },
     /// After the run: throws a wait that failed.
     check() {
       if (failed !== undefined) throw failed;
+    },
+  };
+}
+
+/// `holdChildAnswer` for a test whose child's report must start main's next
+/// turn, with the checks that show the hold held. Main's turn
+/// that sent a message ends only once the child has asked to answer it, so
+/// an answer that does not wait for that turn's save always comes too early,
+/// not only when main happens to be slow; and `check` fails unless each
+/// answer went out after main had saved the turn that sent its message.
+export function holdChildAnswerInOrder(home: string, waitMs?: number) {
+  const hold = holdChildAnswer(home, waitMs);
+  // Main's saved turns when it sent each message, and when each answer went out.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // One for each answer, in the order the child asks to give them.
+  const asked: { promise: Promise<void>; resolve: () => void }[] = [];
+  const askedFor = (index: number) => (asked[index] ??= Promise.withResolvers<void>());
+  let answers = 0;
+  return {
+    /// In main's request that sends a child a message.
+    message() {
+      committedAtMessage.push(committedRootTurns(home));
+      hold.mark();
+    },
+    /// In the child's request that gives its answer: undefined once main has
+    /// saved the turn that sent the message, an error response when it never does.
+    async answer(): Promise<Response | undefined> {
+      askedFor(answers++).resolve();
+      const refused = await hold.wait();
+      if (refused) return refused;
+      committedAtAnswer.push(committedRootTurns(home));
+      return undefined;
+    },
+    /// In the last request of main's turn that sent messages: waits until the
+    /// child has asked to answer each message sent so far.
+    async childAsked(): Promise<void> {
+      if (committedAtMessage.length > 0) await askedFor(committedAtMessage.length - 1).promise;
+    },
+    /// Throws a wait that failed, for a `finally` that must name a failed
+    /// hold rather than the pane timeout it leads to.
+    checkWait() {
+      hold.check();
+    },
+    /// After a run: throws a wait that failed, and fails unless `messages`
+    /// messages went out so far, each answered after main had saved the turn
+    /// that sent it.
+    check(messages: number) {
+      hold.check();
+      if (committedAtMessage.length !== messages || committedAtAnswer.length !== messages) {
+        throw new Error(`${committedAtMessage.length} messages and ${committedAtAnswer.length} answers went out, not ${messages} of each`);
+      }
+      committedAtAnswer.forEach((answered, index) => {
+        const sent = committedAtMessage[index]!;
+        if (answered <= sent) throw new Error(`answer ${index + 1} went out with ${answered} saved turns, before main saved the turn that sent its message (${sent} then)`);
+      });
     },
   };
 }
@@ -399,4 +506,36 @@ const SLOW_CONVERSION_NOTICE = "fx ask: Converting this session from the previou
 /// slow-conversion notice it may start with.
 export function withoutConversionNotice(stderr: string): string {
   return stderr.startsWith(SLOW_CONVERSION_NOTICE) ? stderr.slice(SLOW_CONVERSION_NOTICE.length) : stderr;
+}
+
+/// The session log's open accepted inputs: each `input_accepted` text with neither an `input_delivered` nor an
+/// `input_withdrawn` line for its id, in log order.
+export function openAcceptedTexts(home: string, id: string): string[] {
+  const lines = parseCompleteJsonlLines<{ kind: string; id?: number; text?: string }>(
+    readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"),
+  );
+  const settled = new Set(lines.filter((line) => line.kind === "input_delivered" || line.kind === "input_withdrawn").map((line) => line.id));
+  return lines.filter((line) => line.kind === "input_accepted" && !settled.has(line.id)).map((line) => line.text ?? "");
+}
+
+/// How many `input_accepted`, `input_delivered`, and `input_withdrawn` lines the session log holds for each accepted text.
+export function acceptedLineCounts(home: string, id: string): Record<string, { accepted: number; delivered: number; withdrawn: number }> {
+  const lines = parseCompleteJsonlLines<{ kind: string; id?: number; text?: string }>(
+    readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"),
+  );
+  const textOf = new Map<number | undefined, string>();
+  const counts: Record<string, { accepted: number; delivered: number; withdrawn: number }> = {};
+  for (const line of lines) {
+    if (line.kind === "input_accepted") {
+      const text = line.text ?? "";
+      textOf.set(line.id, text);
+      counts[text] ??= { accepted: 0, delivered: 0, withdrawn: 0 };
+      counts[text].accepted += 1;
+    } else if (line.kind === "input_delivered" || line.kind === "input_withdrawn") {
+      const text = textOf.get(line.id);
+      if (text === undefined) continue;
+      counts[text]![line.kind === "input_delivered" ? "delivered" : "withdrawn"] += 1;
+    }
+  }
+  return counts;
 }

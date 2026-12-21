@@ -9,8 +9,10 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
+from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -24,8 +26,12 @@ from scripts.pgso.pipeline import (
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
+    run_with_outliner_suffix_fallback,
     verify_candidate,
+    zeroext_i16_evidence,
 )
+from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
     EvidenceRecorder,
     REQUIRED_EVIDENCE,
@@ -37,7 +43,18 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
+from scripts.pgso.runner import (
+    BUILD_WORKERS_ENV,
+    build_workers,
+    cancellation_guard,
+    entry_text,
+    error_with_notes,
+    json_result,
+    run_build_steps,
+    run_checked,
+    show,
+    show_result,
+)
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -115,6 +132,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m scripts.pgso",
         description="Build and qualify fx PGSO candidates",
+        epilog=(
+            f"Set {BUILD_WORKERS_ENV}=N (default 1) to run independent build steps "
+            "(such as control + bitcode and heavy benchmark pairs) concurrently."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     descriptions = {
@@ -172,9 +193,9 @@ def _git_output(
     log_name: str,
 ) -> str:
     result = run_checked(
-        ("git", *arguments),
+        git_command(repo_root, *arguments),
         cwd=repo_root,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=paths.logs / log_name,
         require_empty_stderr=True,
@@ -290,6 +311,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
     stage = "validate"
     try:
         recorder.stage(stage, "running")
+        workers = build_workers()
         toolchain = Toolchain.discover(
             arguments.zig,
             arguments.llvm_bin,
@@ -335,7 +357,29 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         )
         stage = "control"
         recorder.stage(stage, "running")
-        control = build_control(toolchain, spec, paths)
+        if workers > 1:
+            bitcode_failure: BaseException | None = None
+
+            def run_bitcode_step() -> str:
+                nonlocal bitcode_failure
+                try:
+                    return emit_bitcode(toolchain, spec, paths)
+                except BaseException as error:
+                    bitcode_failure = error
+                    raise
+
+            try:
+                control, bitcode_sha256 = run_build_steps(
+                    (lambda: build_control(toolchain, spec, paths), run_bitcode_step),
+                    workers=workers,
+                )
+            except BaseException as error:
+                # Both steps can fail. Name the one whose error the runner raised.
+                if error is bitcode_failure:
+                    stage = "bitcode"
+                raise
+        else:
+            control = build_control(toolchain, spec, paths)
         control_identity = toolchain.platform.read_control_identity(
             toolchain,
             control,
@@ -356,7 +400,8 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
 
         stage = "bitcode"
         recorder.stage(stage, "running")
-        bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
+        if workers == 1:
+            bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
         identity = BuildIdentity(
             source_sha=source_sha,
             target=toolchain.target,
@@ -483,31 +528,53 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             instrumented_binary=paths.instrumented_binary,
             repo_root=REPO_ROOT,
         )
-        apply_profile(
-            toolchain,
-            paths,
-            bitcode_sha256,
-            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
-            no_outline_functions=paths.startup_order if startup_scenarios else None,
-            no_merge_functions=no_merge_functions,
-            cold_rodata_exclude_functions=cold_rodata_exclude,
-        )
-        link_candidate(toolchain, paths)
+        def build_and_verify_fx(enable_cold_pre_minsize: bool) -> tuple[object, str]:
+            extra_kwargs: dict[str, object] = (
+                {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+            )
+            apply_profile(
+                toolchain,
+                paths,
+                bitcode_sha256,
+                opt_size_functions=paths.startup_exempt if startup_scenarios else None,
+                no_outline_functions=paths.startup_order if startup_scenarios else None,
+                no_merge_functions=no_merge_functions,
+                cold_rodata_exclude_functions=cold_rodata_exclude,
+                **extra_kwargs,
+            )
+            def link_and_verify(enable_outliner_suffix: bool):
+                if enable_outliner_suffix:
+                    link_candidate(toolchain, paths)
+                else:
+                    link_candidate(toolchain, paths, enable_outliner_suffix=False)
+                verified = verify_candidate(
+                    toolchain,
+                    paths,
+                    control_identity,
+                )
+                if not verified.artifact.preferred_headroom_met:
+                    raise PgsoError(
+                        "candidate meets the hard size ceiling but lacks "
+                        "0.250 MiB preferred adoption headroom"
+                    )
+                return verified
+
+            verified = run_with_outliner_suffix_fallback(paths, link_and_verify)
+            ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
+            for linked in linked_benchmarks.values():
+                verify_supplement_functions(
+                    ir_text,
+                    linked.supplement.function_names,
+                    production_module="fx",
+                )
+            return verified, ir_text
+
+        candidate, production_ir = run_with_cold_pre_minsize_fallback(paths, build_and_verify_fx)
         linked_benchmarks = relink_profile_linked_benchmarks(
             toolchain,
             paths,
             linked_benchmarks,
         )
-        candidate = verify_candidate(
-            toolchain,
-            paths,
-            control_identity,
-        )
-        if not candidate.artifact.preferred_headroom_met:
-            raise PgsoError(
-                "candidate meets the hard size ceiling but lacks "
-                "0.250 MiB preferred adoption headroom"
-            )
         artifacts = {
             "control": {
                 "path": str(control),
@@ -525,10 +592,14 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             "linker": json.loads(
                 read_text(paths.logs / "candidate-layout.json", "candidate layout")
             ),
+            "zeroext_i16": zeroext_i16_evidence(paths),
+            "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
+                paths.logs, heavy_root=paths.root / "heavy"
+            ),
         }
         supplement_evidence = profile_linked_benchmark_evidence(
             linked_benchmarks,
-            read_text(paths.profile_use_ir, "production profile-use IR", errors="replace"),
+            production_ir,
         )
         profile = {
             "path": str(paths.merged_profile),

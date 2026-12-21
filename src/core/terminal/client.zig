@@ -48,7 +48,7 @@ pub const AdmissionError =
         InvalidCorrelationId,
     };
 
-pub const CompletionKind = enum {
+const CompletionKind = enum {
     response,
     cancelled,
     /// The operation failed before it produced a result.
@@ -279,7 +279,7 @@ const open_backends = struct {
 /// tty command acts after the save. Later starts are refused. Bounded by
 /// each registry's exit grace and join limits. A runtime that frees its
 /// backend meanwhile waits for this to end.
-pub fn closeEveryTerminal() void {
+fn closeEveryTerminal() void {
     const zio = io_mod.getIo();
     open_backends.mutex.lockUncancelable(zio);
     defer open_backends.mutex.unlock(zio);
@@ -458,14 +458,6 @@ pub const Runtime = struct {
         return self.projection.snapshot(alloc);
     }
 
-    pub fn clearTerminalProjection(self: *Runtime) bool {
-        const zio = io_mod.getIo();
-        self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
-        const alloc = self.alloc orelse return false;
-        return self.projection.clear(alloc);
-    }
-
     /// Ends the in-flight mark that a start with `retain_in_flight` left on
     /// `session_id`, once its caller has indexed the terminal or given up.
     /// The backend mutex is held only to read the backend, which `deinit`
@@ -565,6 +557,19 @@ pub const Runtime = struct {
         self.backend_drained = backend.registry.joinDrainingBackendsBefore(
             io_mod.milliTimestamp() + timeout_ms,
         );
+    }
+
+    /// The store of the backend that the first request opened, or null
+    /// before it. Reads the backend under `backend_mutex`, as `endStart`
+    /// does, so a test that learned of a start only from the terminal, such
+    /// as by its launch signal, still sees the store that the request's
+    /// thread made.
+    pub fn storeForTest(self: *Runtime) ?*terminal_store.ProfileStore {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        defer self.backend_mutex.unlock(zio);
+        const backend = self.backend orelse return null;
+        return &backend.store;
     }
 
     pub fn deinit(self: *Runtime) void {
@@ -1641,7 +1646,7 @@ test "in-process registry starts writes to and stops a real terminal" {
         "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\"",
     );
     defer alloc.free(session_id);
-    try std.testing.expect(fixture.runtime.backend != null);
+    try std.testing.expect(fixture.runtime.storeForTest() != null);
 
     try fixture.write(session_id, .acquire, null);
     try fixture.write(session_id, .use, .{ .text = "hello\n" });
@@ -2055,7 +2060,7 @@ test "start in flight: a start keeps its mark for a caller that asks, until the 
             },
             .failure => return error.TestTerminalStartFailed,
         };
-        const store = &fixture.runtime.backend.?.store;
+        const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
         // A caller that did not ask finds the id already visible.
         try std.testing.expectEqual(retain, store.is_starting(session_id));
         fixture.runtime.endStart(session_id);
@@ -2088,7 +2093,7 @@ test "start in flight: a cancelled start ends the mark it kept" {
     try launched.wait(15_000);
     const session_id = try fixture.waitForOnlyRecordedSession(15_000);
     defer alloc.free(session_id);
-    const store = &fixture.runtime.backend.?.store;
+    const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
     try std.testing.expect(store.is_starting(session_id));
 
     try std.testing.expect(fixture.runtime.cancel(correlation_id));
@@ -2118,7 +2123,8 @@ test "start in flight: a start result the executor cannot copy ends the mark it 
     try launched.wait(15_000);
     const session_id = try fixture.waitForOnlyRecordedSession(15_000);
     defer alloc.free(session_id);
-    try std.testing.expect(!fixture.runtime.backend.?.store.is_starting(session_id));
+    const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
+    try std.testing.expect(!store.is_starting(session_id));
 }
 
 test "zsh terminal commands keep words that start with = literal" {
@@ -2375,6 +2381,7 @@ const LauncherWatch = struct {
     var pid: std.atomic.Value(std.posix.pid_t) = .init(0);
     var kept: std.atomic.Value(usize) = .init(0);
     var collected: std.atomic.Value(usize) = .init(0);
+    var exiting_seen: std.Io.Event = .unset;
     var kept_seen: std.Io.Event = .unset;
     var collected_seen: std.Io.Event = .unset;
     var decided: std.Io.Event = .unset;
@@ -2383,6 +2390,7 @@ const LauncherWatch = struct {
         pid.store(0, .release);
         kept.store(0, .release);
         collected.store(0, .release);
+        exiting_seen = .unset;
         kept_seen = .unset;
         collected_seen = .unset;
         decided = .unset;
@@ -2401,6 +2409,7 @@ const LauncherWatch = struct {
         const zio = io_mod.getIo();
         switch (event) {
             .started => pid.store(launcher_pid, .release),
+            .exiting => exiting_seen.set(zio),
             .kept => {
                 _ = kept.fetchAdd(1, .acq_rel);
                 kept_seen.set(zio);
@@ -2450,6 +2459,11 @@ const ExitGate = struct {
     /// has decided what to do with the ended launcher, so the close cannot run
     /// first and hide whether the launcher was kept for it.
     var wait_for_launcher_decision = false;
+    /// Holds the close before it ends the terminal's session until the
+    /// launcher is exiting, and checks that it is not an exited process yet,
+    /// so the close ends the session while macOS still holds the launcher in
+    /// its exit.
+    var wait_for_launcher_exit = false;
 
     fn arm(
         go_signal: ?*GoSignal,
@@ -2465,6 +2479,7 @@ const ExitGate = struct {
         failure = null;
         launcher = null;
         wait_for_launcher_decision = false;
+        wait_for_launcher_exit = false;
         native_session.test_after_exit_record = &afterRecord;
         native_session.test_before_session_end = &beforeSessionEnd;
     }
@@ -2497,11 +2512,38 @@ const ExitGate = struct {
     }
 
     fn beforeSessionEnd(id: []const u8) void {
-        if (!wait_for_launcher_decision) return;
         if (!std.mem.eql(u8, id, session_id[0..session_id_len])) return;
-        LauncherWatch.waitFor(&LauncherWatch.decided, 15_000) catch |err| {
+        if (wait_for_launcher_decision) {
+            LauncherWatch.waitFor(&LauncherWatch.decided, 15_000) catch |err| {
+                failure = err;
+            };
+        }
+        if (wait_for_launcher_exit) holdUntilLauncherExiting();
+    }
+
+    fn holdUntilLauncherExiting() void {
+        LauncherWatch.waitFor(&LauncherWatch.exiting_seen, 15_000) catch |err| {
             failure = err;
+            return;
         };
+        const process = launcher orelse {
+            failure = error.TestLauncherNotRecorded;
+            return;
+        };
+        // Its control channel can end a moment before macOS hides it from the
+        // identity lookup. With its output stopped, it then nearly always
+        // stays hidden and not yet exited until the test starts that output
+        // again; the test runs again when it does not.
+        const deadline = io_mod.milliTimestamp() + 15_000;
+        while (process.isSame() and io_mod.milliTimestamp() < deadline) {
+            // A yield that fails only makes the next look come sooner.
+            std.Thread.yield() catch {};
+        }
+        if (process.isSame()) {
+            failure = error.TestLauncherStillFound;
+        } else if (process_tree.exitedChildIsUncollected(process.pid)) {
+            failure = error.TestLauncherAlreadyExited;
+        }
     }
 
     fn endLauncher() void {
@@ -2528,6 +2570,34 @@ const launched_byte = "printf x > ./" ++ LaunchSignal.name ++ "; ";
 const orphaned_late_command = "read -r _ < ./" ++ GoSignal.name ++
     "; python3 ./late.py ./" ++ LifeSignal.late_child ++
     "; printf x > ./" ++ LaunchSignal.name ++ "; exec sleep 60";
+
+/// `orphaned_late_command`, but the command saves its terminal's name, and
+/// stops the terminal's output and writes a byte to it before it says it
+/// launched, so the byte waits in the PTY when the shell ends.
+const orphaned_late_stopped_command = "tty > ./" ++ terminal_name_file ++
+    "; read -r _ < ./" ++ GoSignal.name ++
+    "; python3 ./late.py ./" ++ LifeSignal.late_child ++
+    "; python3 -c 'import termios; termios.tcflow(1, termios.TCOOFF)'; printf y" ++
+    "; printf x > ./" ++ LaunchSignal.name ++ "; exec sleep 60";
+const terminal_name_file = "terminal.name";
+
+/// Starts the output that `orphaned_late_stopped_command` stopped again. The
+/// exiting launcher waits for that output to drain, so this lets its exit, and
+/// with it the terminal's drain, end. Best effort, as cleanup: a terminal that
+/// is already gone has nothing to start.
+fn startTerminalOutput(fixture: *LiveTerminalFixture) void {
+    if (comptime builtin.target.os.tag != .macos) return;
+    const tiocstart: c_int = 0x2000746e; // _IO('t', 110)
+    // A failure here shows as the drain that does not end.
+    var name_buffer: [64]u8 = undefined;
+    const name = fixture.tmp.dir.readFile(std.testing.io, terminal_name_file, &name_buffer) catch return;
+    var path_buffer: [64]u8 = undefined;
+    const path = std.mem.printSentinel(&path_buffer, "{s}", .{std.mem.trimEnd(u8, name, "\n")}, 0) catch return;
+    const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true });
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    _ = std.c.ioctl(fd, tiocstart, @as(c_int, 0));
+}
 
 fn writeLateScript(fixture: *LiveTerminalFixture) !void {
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "late.py", .data =
@@ -2829,6 +2899,23 @@ test "closing owned terminals for exit ends an orphaned late child when the term
     try expectExitEndsLateChild(.ends_first, .orphaned);
 }
 
+test "closing owned terminals for exit ends an orphaned late child while macOS holds its launcher in its exit" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    // A run whose close missed the launcher's exit proves nothing either way,
+    // so it runs again, a few times at most.
+    const attempts = 5;
+    for (1..attempts + 1) |attempt| {
+        expectExitEndsLateChild(.stopped, .orphaned) catch |err| switch (err) {
+            error.TestLauncherStillFound, error.TestLauncherAlreadyExited => if (attempt < attempts) continue else {
+                std.debug.print("the close missed the launcher's exit in {d} runs, the last with {s}\n", .{ attempts, @errorName(err) });
+                return err;
+            },
+            else => return err,
+        };
+        return;
+    }
+}
+
 test "closing owned terminals for exit ends a late child that a process in a session of its own started after the record" {
     try expectExitEndsLateChild(.drains_first, .outside_session);
 }
@@ -2836,8 +2923,12 @@ test "closing owned terminals for exit ends a late child that a process in a ses
 /// Where the terminal's output ends relative to the late child. macOS ends it
 /// when the shell exits, while the late child still holds the PTY, and Linux
 /// only when the PTY has no holder left. `ends_first` has Linux do what macOS
-/// does.
-const OutputEnds = enum { drains_first, ends_first };
+/// does. `stopped`, on macOS only, has the command stop the terminal's output
+/// with a byte left in it: the launcher's exit then waits for that byte to
+/// drain, hidden from the identity lookup and not yet an exited process, and
+/// the close ends the terminal's session in that time. The test starts the
+/// output again after the close, and waits for the drain that follows.
+const OutputEnds = enum { drains_first, ends_first, stopped };
 
 /// `forked`: the shell starts it in its own process group, and a tree kill
 /// that reads the tree again can find it. `orphaned`: no tree kill can.
@@ -2852,7 +2943,7 @@ fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
     defer fixture.deinit();
     const alloc = std.testing.allocator;
 
-    native_session.test_end_before_drain = output == .ends_first;
+    native_session.test_end_before_drain = output != .drains_first;
     defer native_session.test_end_before_drain = false;
     LauncherWatch.arm();
     defer LauncherWatch.disarm();
@@ -2875,7 +2966,10 @@ fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
         .forked => try fixture.start(late_fork_command),
         .orphaned => blk: {
             try writeLateScript(&fixture);
-            break :blk try fixture.start(orphaned_late_command);
+            break :blk try fixture.start(if (output == .stopped)
+                orphaned_late_stopped_command
+            else
+                orphaned_late_command);
         },
         .outside_session => blk: {
             try writeAwayScript(&fixture);
@@ -2889,15 +2983,30 @@ fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
     ExitGate.arm(&go, &forked, &alive, session_id);
     defer ExitGate.disarm();
     ExitGate.wait_for_launcher_decision = output == .ends_first;
+    ExitGate.wait_for_launcher_exit = output == .stopped;
 
     fixture.runtime.closeOwnedTerminals();
+    // However the test ends, so that no launcher is left in its exit.
+    var output_started = output != .stopped;
+    defer if (!output_started) startTerminalOutput(&fixture);
     // The hook ran after the shell's tree was recorded and waited for the child.
     if (ExitGate.failure) |err| return err;
     const late = TestProcess.init(try readPid(&fixture, "late.pid"));
     // Past the failed assertions, so the test never leaves its child behind.
     defer late.end();
-    if (!fixture.runtime.backend_drained) return error.TestBackendNotDrained;
-    try alive.waitGone(2_000);
+    if (!output_started) {
+        startTerminalOutput(&fixture);
+        output_started = true;
+        fixture.runtime.joinExitDrainForTest(15_000);
+    }
+    if (!fixture.runtime.backend_drained) {
+        std.debug.print("the terminal's backend did not drain within the exit close\n", .{});
+        return error.TestBackendNotDrained;
+    }
+    alive.waitGone(2_000) catch |err| {
+        std.debug.print("the late child still runs after the exit close\n", .{});
+        return err;
+    };
     // The host collected the launcher once, after the close ended its session.
     try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
     if (process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire))) {
@@ -2928,6 +3037,45 @@ test "a launcher is collected as soon as its terminal ends with nothing left in 
     try std.testing.expect(!process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire)));
     try std.testing.expectEqual(@as(usize, 0), LauncherWatch.kept.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
+}
+
+/// Runs the exit close on a thread of its own, so a test can bound its wait.
+const ExitCloseRun = struct {
+    var done: std.Io.Event = .unset;
+
+    fn run(runtime: *Runtime) void {
+        runtime.closeOwnedTerminals();
+        done.set(io_mod.getIo());
+    }
+};
+
+test "closing owned terminals for exit finishes and collects the launcher once when its command ends as the close begins" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    LauncherWatch.arm();
+    defer LauncherWatch.disarm();
+    var go: GoSignal = undefined;
+    try go.init(fixture.home);
+    defer go.deinit();
+    // The command ends by itself once the close has recorded its tree, so the
+    // launcher ends, and its control thread collects it, while the close runs.
+    const session_id = try fixture.start("read -r _ < ./" ++ GoSignal.name ++ "; exit 0");
+    defer alloc.free(session_id);
+    ExitGate.arm(&go, null, null, session_id);
+    defer ExitGate.disarm();
+
+    ExitCloseRun.done = .unset;
+    const thread = try std.Thread.spawn(.{}, ExitCloseRun.run, .{&fixture.runtime});
+    LauncherWatch.waitFor(&ExitCloseRun.done, 15_000) catch @panic("the exit close did not finish within 15 s");
+    thread.join();
+    if (ExitGate.failure) |err| return err;
+    fixture.runtime.joinExitDrainForTest(15_000);
+    try std.testing.expect(fixture.runtime.backend_drained);
+    try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
+    try std.testing.expect(!process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire)));
 }
 
 test "closing a terminal collects the launcher that was kept for its session" {
@@ -2972,6 +3120,126 @@ test "closing a terminal collects the launcher that was kept for its session" {
     try std.testing.expect(closed.view() == .success);
     try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
     try std.testing.expect(!process_tree.exitedChildIsUncollected(launcher_pid));
+}
+
+test "closing owned terminals for exit ends a process left in the session of a terminal that ended before the close" {
+    try expectExitEndsWhatAnEndedTerminalLeft(.off_terminal, .open);
+}
+
+test "closing owned terminals for exit ends a process that holds the terminal of one that ended before the close" {
+    try expectExitEndsWhatAnEndedTerminalLeft(.holds_terminal, .open);
+}
+
+test "closing owned terminals for exit ends a process left in the session of a terminal the shell tool closed" {
+    try expectExitEndsWhatAnEndedTerminalLeft(.off_terminal, .closed);
+}
+
+const LeftProcess = enum { off_terminal, holds_terminal };
+
+/// Whether the terminal is still open at the exit close, or was closed after
+/// its command ended, as the shell tool closes a command that ends within its
+/// wait (`finalizeCompletedTty`).
+const TerminalAtExit = enum { open, closed };
+
+/// The terminal's command leaves a process in its session and ends by itself
+/// before fx exits, so the exit close finds the terminal ended and hangs
+/// nothing up. The host kept the launcher for that process, and the close
+/// must still end it and collect the launcher (`RULES.md` R3.9;
+/// `tests/tla/terminal/TerminalLifecycle.tla` NoHolderAfterCleanExit).
+fn expectExitEndsWhatAnEndedTerminalLeft(left: LeftProcess, at_exit: TerminalAtExit) !void {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    // A process that holds the terminal keeps its output from ending, so the
+    // terminal ends only where the output ends first, as on macOS.
+    native_session.test_end_before_drain = left == .holds_terminal;
+    defer native_session.test_end_before_drain = false;
+    LauncherWatch.arm();
+    defer LauncherWatch.disarm();
+    var alive: LifeSignal = undefined;
+    try alive.init(fixture.home, LifeSignal.late_child);
+    defer alive.deinit();
+
+    // A child in a process group of its own that ignores the hangup, as a
+    // disowned job is, so neither the shell's end nor the launcher's reaches it.
+    try writeLateScript(&fixture);
+    const late_child = "python3 ./late.py ./" ++ LifeSignal.late_child;
+    const session_id = try fixture.start(switch (left) {
+        .off_terminal => late_child ++ " </dev/null >/dev/null 2>&1; exit 0",
+        .holds_terminal => late_child ++ "; exit 0",
+    });
+    defer alloc.free(session_id);
+    try alive.waitStarted(15_000);
+    const late = TestProcess.init(try readPid(&fixture, "late.pid"));
+    defer late.end();
+    // The host keeps the launcher once the terminal has ended. A wait for the
+    // end would end what the terminal left itself.
+    try LauncherWatch.waitFor(&LauncherWatch.kept_seen, 15_000);
+    try std.testing.expectEqual(@as(usize, 0), LauncherWatch.collected.load(.acquire));
+    try std.testing.expect(!fixture.runtime.hasRunningSession());
+    try std.testing.expect(late.isRunning());
+    if (at_exit == .closed) {
+        // The close keeps the launcher while its session holds a process.
+        var closed = try fixture.run(.{ .close = .{
+            .session_id = session_id,
+            .policy = .graceful,
+            .authority = fixture.claim(),
+        } });
+        defer closed.deinit(alloc);
+        try std.testing.expect(closed.view() == .success);
+        try std.testing.expectEqual(@as(usize, 0), LauncherWatch.collected.load(.acquire));
+        try std.testing.expect(late.isRunning());
+    }
+
+    fixture.runtime.closeOwnedTerminals();
+    try alive.waitGone(2_000);
+    fixture.runtime.joinExitDrainForTest(15_000);
+    try std.testing.expect(fixture.runtime.backend_drained);
+    try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
+    try std.testing.expect(!process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire)));
+}
+
+/// Ends the launcher once a start has started the terminal's backend, and
+/// waits for the backend to finish, which closes the terminal's files.
+const BackendEndsFirst = struct {
+    var failure: ?anyerror = null;
+
+    fn hook(launcher_pid: std.posix.pid_t, backend_done: *std.Io.Event) void {
+        std.posix.kill(launcher_pid, std.posix.SIG.KILL) catch |err| {
+            failure = err;
+            return;
+        };
+        LauncherWatch.waitFor(backend_done, 15_000) catch |err| {
+            failure = err;
+        };
+    }
+};
+
+test "a start whose backend ends before it releases the launcher fails without touching the closed terminal" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    BackendEndsFirst.failure = null;
+    native_session.test_after_backend_start = &BackendEndsFirst.hook;
+    defer native_session.test_after_backend_start = null;
+    // With no command, the start types the shell's setup into the terminal.
+    try fixture.preparePersistence();
+    var started = try fixture.run(.{ .start = .{
+        .cwd = fixture.home,
+        .command = null,
+        .shell = .{ .executable = .{ .path = "/bin/bash", .clean_start = true } },
+        .backend = .native,
+        .return_when = .started,
+        .wait_ceiling_ms = 15_000,
+        .persistence = fixture.persistence.?.view(),
+    } });
+    defer started.deinit(alloc);
+    if (BackendEndsFirst.failure) |err| return err;
+    try std.testing.expect(started.view() == .failure);
 }
 
 test "closing owned terminals for exit ends a launcher that still waits to release its command" {

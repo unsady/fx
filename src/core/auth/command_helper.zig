@@ -11,9 +11,10 @@ const bounded_process = @import("../shared/bounded_process.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const process_tree = @import("../execution/process_tree.zig");
 
 pub const max_output_bytes: usize = 16 * 1024;
-pub const max_stderr_bytes: usize = 4 * 1024;
+const max_stderr_bytes: usize = 4 * 1024;
 pub const max_token_bytes: usize = 16 * 1024;
 pub const max_headers: usize = 16;
 pub const max_header_value_bytes: usize = 4 * 1024;
@@ -210,16 +211,11 @@ fn decodeStdout(alloc: std.mem.Allocator, stdout: []const u8) std.mem.Allocator.
     return .{ .ok = output };
 }
 
+/// The message names only the status: the helper's stderr can echo its token,
+/// which has no shape a mask can know, so none of it is shown or traced.
 fn exitFailure(alloc: std.mem.Allocator, status: u8, stderr: []const u8) std.mem.Allocator.Error!Result {
-    debug_trace.logf("command_helper", "helper exited status={d}", .{status});
-    const line = firstLine(stderr);
-    if (line.len == 0) return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
-    return failedWith(alloc, .exited, "the helper exited with status {d}: {f}", .{ status, text_utils.terminalSafe(line) });
-}
-
-fn firstLine(stderr: []const u8) []const u8 {
-    const end = std.mem.findScalar(u8, stderr, '\n') orelse stderr.len;
-    return std.mem.trim(u8, stderr[0..end], " \t\r");
+    debug_trace.logf("command_helper", "helper exited status={d} stderr_bytes={d}", .{ status, stderr.len });
+    return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
 }
 
 /// `std.process.run` returns spawn and pipe-read errors in one set, and some
@@ -387,11 +383,24 @@ test "run returns the token a helper prints" {
     }
 }
 
-test "run reports a non-zero exit with the helper's first stderr line" {
+test "run reports a non-zero exit with the helper's status" {
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "printf 'no session\\n' >&2; exit 3" }, null, null, test_timeout_ms);
     defer result.deinit(std.testing.allocator);
     const message = try expectFailure(&result, .exited);
-    try std.testing.expect(std.mem.find(u8, message, "status 3: no session") != null);
+    try std.testing.expectEqualStrings("the helper exited with status 3", message);
+}
+
+test "run names only the exit status of a failed helper, never a token its stderr echoes" {
+    // A custom connection's token has no shape a mask can know, so no byte of
+    // the helper's stderr reaches the message.
+    for ([_][]const u8{ "fxsentinel-d7-cmderr-001", "vck_fxsentinel0d7cmderr0002" }) |token| {
+        const script = try std.testing.allocator.print("printf 'auth failed for Bearer {s}\\n' >&2; exit 1", .{token});
+        defer std.testing.allocator.free(script);
+        var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", script }, null, null, test_timeout_ms);
+        defer result.deinit(std.testing.allocator);
+        const message = try expectFailure(&result, .exited);
+        try std.testing.expectEqualStrings("the helper exited with status 1", message);
+    }
 }
 
 test "run keeps escape sequences out of a failure message" {
@@ -453,7 +462,7 @@ test "running a helper gives back no block that still holds its output" {
     for ([_]Refusal{
         .{ .script = "printf SECRET_MARK; head -c 20000 /dev/zero", .timeout_ms = test_timeout_ms, .failure = .output_too_large },
         .{ .script = "printf SECRET_MARK; exec sleep 5", .timeout_ms = 200, .failure = .timed_out },
-        // The failure message keeps only the first line of stderr.
+        // The failure message leaves stderr out; its read buffer still goes back wiped.
         .{ .script = "printf 'no session\\nSECRET_MARK\\n' >&2; exit 3", .timeout_ms = test_timeout_ms, .failure = .exited },
     }) |refusal| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -558,7 +567,8 @@ fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]
 }
 
 /// Fails unless the helper's background child is gone within 2 seconds. A
-/// child that was killed but that no parent has reaped yet counts as gone.
+/// child that was killed but that no parent has reaped yet, or that its
+/// parent is reaping now, counts as gone (`process_tree.linuxStateHasExited`).
 fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
     const io = std.testing.io;
     const text = try tmp.dir.readFileAlloc(io, "bg.pid", alloc, .limited(64));
@@ -574,7 +584,7 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
         defer alloc.free(ps.stdout);
         defer alloc.free(ps.stderr);
         const stat = std.mem.trim(u8, ps.stdout, " \n");
-        if (stat.len == 0 or stat[0] == 'Z') return;
+        if (stat.len == 0 or process_tree.linuxStateHasExited(stat[0])) return;
         if (io_mod.milliTimestamp() >= deadline_ms) return error.TestUnexpectedResult;
         // A killed process gives no signal to a process that is not its
         // parent, so this polls `ps` until it is gone.

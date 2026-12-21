@@ -44,7 +44,7 @@ pub const ConversationProgress = struct {
             const standalone = switch (event) {
                 .assistant, .context_checkpoint, .interrupted => true,
                 // A note counts no step, as steering does (D93, D94).
-                .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => assistant.has_replay,
+                .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => assistant.has_replay,
                 else => false,
             };
             if (standalone) {
@@ -163,7 +163,7 @@ const ReplayState = struct {
             .interrupted => self.clearPendingToolCalls(),
             .user, .assistant, .steering, .turn_completed => {},
             // Only a v2 session saves a context note or runtime context (D93, D94).
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
         }
         self.last_seq = seq;
         self.turn_open = turn_open;
@@ -178,7 +178,7 @@ fn nextConversationTurnOpen(open: bool, event: session_event.ConversationEvent) 
         .context_checkpoint => open,
         // v1 logs never hold a context note or runtime context; only a v2
         // session saves them (D93, D94). Every v1 reader below refuses both.
-        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => error.InvalidConversationFrame,
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => error.InvalidConversationFrame,
     };
 }
 
@@ -899,7 +899,7 @@ fn replayConversationHistory(
             .tool_call => |value| try turn.appendToolCall(value),
             .tool_result => |value| try turn.appendToolResult(value),
             .steering => |value| try turn.appendSteering(value.text),
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| {
                 const completed = try turn.finishAssistant(value);
                 checkpoint_turn_open = false;
@@ -991,7 +991,7 @@ const ConversationHistoryReader = struct {
                     try self.builder.appendSteering(value.text);
                     break :blk null;
                 },
-                .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+                .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
                 .turn_completed => |value| try self.builder.finishAssistant(value),
                 .interrupted => |value| try self.builder.finishInterrupted(value),
                 .context_checkpoint => blk: {
@@ -1096,7 +1096,7 @@ fn load_conversation_archive_from_source(
                 try builder.appendSteering(value.text);
                 break :blk null;
             },
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| try builder.finishAssistant(value),
             .interrupted => |value| try builder.finishInterrupted(value),
             .context_checkpoint => |value| blk: {
@@ -1171,7 +1171,7 @@ const ConversationReplayScan = struct {
                     .coverage = checkpoint.covers_through_seq,
                 };
             },
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             else => {},
         }
     }
@@ -1240,6 +1240,7 @@ pub const ConversationTurnBuilder = struct {
     toolbox_noted: ?types.ToolboxNoted = null,
     turn_effort: ?types.ReasoningEffort = null,
     effort_update: ?types.ReasoningEffort = null,
+    sent_rules: ?types.SavedSentRules = null,
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     bridge_calls: std.ArrayList(types.BridgeCallRecord) = .empty,
     /// The call a `cancelled_command` item names: the turn's command that
@@ -1291,6 +1292,7 @@ pub const ConversationTurnBuilder = struct {
         self.context_notes.deinit(self.alloc);
         if (self.runtime_context) |texts| types.freeRuntimeContext(self.alloc, texts);
         if (self.toolbox_menu) |menu| self.alloc.free(menu.text);
+        if (self.sent_rules) |saved| types.freeSavedSentRules(self.alloc, saved);
         for (self.model_calls.items) |record| types.freeModelCallRecordStrings(self.alloc, record);
         self.model_calls.deinit(self.alloc);
         for (self.bridge_calls.items) |record| types.freeBridgeCallRecordStrings(self.alloc, record);
@@ -1351,11 +1353,17 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// Keeps a settled call's record with the turn. A record before the
-    /// turn's user message has no turn to show with and is left out.
+    /// turn's user message has no turn to show with and is left out. Its
+    /// place among the turn's steps and steering is where the log holds it,
+    /// as a steering message's is: the counts it was saved with are the
+    /// saving process's, which a continuation's process counts from its own
+    /// view of the turn (D96).
     pub fn appendModelCall(self: *ConversationTurnBuilder, record: types.ModelCallRecord) !void {
         if (self.user == null) return;
-        const owned = try types.dupeModelCallRecord(self.alloc, record);
+        var owned = try types.dupeModelCallRecord(self.alloc, record);
         errdefer types.freeModelCallRecordStrings(self.alloc, owned);
+        owned.after_tool_step_count = self.steps.items.len;
+        owned.after_steering_count = self.steering.items.len;
         try self.model_calls.append(self.alloc, owned);
     }
 
@@ -1401,7 +1409,8 @@ pub const ConversationTurnBuilder = struct {
             self.runtime_context == null and
             self.toolbox_menu == null and
             self.toolbox_noted == null and
-            self.turn_effort == null;
+            self.turn_effort == null and
+            self.sent_rules == null;
     }
 
     pub fn begin(
@@ -1510,7 +1519,7 @@ pub const ConversationTurnBuilder = struct {
         errdefer types.freeCommittedFilePresentationLines(self.alloc, owned_rows);
         const owned_call_id = try self.alloc.dupe(u8, lifecycle_id.call_id);
         presentation.review_lines = owned_rows;
-        presentation.lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = owned_call_id };
+        presentation.lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .step_id = lifecycle_id.step_id, .call_id = owned_call_id };
         return true;
     }
 
@@ -1540,6 +1549,16 @@ pub const ConversationTurnBuilder = struct {
         if (result.status != .failure or result.display_output != null) return false;
         if (display_output.len == 0 or std.mem.eql(u8, display_output, result.output)) return false;
         result.display_output = try self.alloc.dupe(u8, display_output);
+        return true;
+    }
+
+    /// Attaches the live view cap of a store-truncated tool result once; a
+    /// duplicate or out-of-range item is refused so the first valid cap wins.
+    pub fn attachViewCap(self: *ConversationTurnBuilder, call_id: []const u8, cap_bytes: usize) bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (!result.truncated or result.view_cap_bytes != null) return false;
+        if (cap_bytes <= result_store.summary_preview_bytes or cap_bytes > result_store.stored_text_max_bytes) return false;
+        result.view_cap_bytes = cap_bytes;
         return true;
     }
 
@@ -1605,7 +1624,7 @@ pub const ConversationTurnBuilder = struct {
     /// ahead of its toolbox records and its runtime context (D106).
     pub fn setTurnEffort(self: *ConversationTurnBuilder, effort: types.ReasoningEffort, update: ?types.ReasoningEffort) !void {
         if (!self.holdsOnlyTurnStart() or self.turn_effort != null or self.runtime_context != null or
-            self.toolbox_menu != null or self.toolbox_noted != null)
+            self.toolbox_menu != null or self.toolbox_noted != null or self.sent_rules != null)
         {
             return error.InvalidConversationFrame;
         }
@@ -1626,6 +1645,14 @@ pub const ConversationTurnBuilder = struct {
     pub fn setToolboxMenu(self: *ConversationTurnBuilder, text: []const u8, entries_hash: u64) !void {
         if (!self.holdsOnlyTurnStart() or self.toolbox_menu != null) return error.InvalidConversationFrame;
         self.toolbox_menu = .{ .text = try self.alloc.dupe(u8, text), .entries_hash = entries_hash };
+    }
+
+    /// The rules a turn gathered for the instructions come right after its
+    /// user message, once, after its toolbox records and before its runtime
+    /// context (D93).
+    pub fn setSentRules(self: *ConversationTurnBuilder, value: session_event.ConversationSentRules) !void {
+        if (!self.holdsOnlyTurnStart() or self.sent_rules != null or self.runtime_context != null) return error.InvalidConversationFrame;
+        self.sent_rules = try types.dupeSavedSentRules(self.alloc, value.workspace_root, value.instructions, value.copies, value.compaction_count);
     }
 
     /// What the turn's toolbox change note told comes right after its user
@@ -1779,6 +1806,7 @@ pub const ConversationTurnBuilder = struct {
             .terminal_reason = value.reason,
             .cancellation_origin = value.cancellation_origin,
             .cancel_question = self.takeCancelQuestion(),
+            .steering_handoff = value.steering_handoff and value.reason == .cancelled and tool_call == null,
         } };
     }
 
@@ -1808,6 +1836,8 @@ pub const ConversationTurnBuilder = struct {
         self.turn_effort = null;
         const effort_update = self.effort_update;
         self.effort_update = null;
+        const sent_rules = self.sent_rules;
+        self.sent_rules = null;
         return .{
             .tool_steps = steps,
             .files = files,
@@ -1818,6 +1848,7 @@ pub const ConversationTurnBuilder = struct {
             .toolbox_noted = toolbox_noted,
             .turn_effort = turn_effort,
             .effort_update = effort_update,
+            .sent_rules = sent_rules,
             .turn_summary = turn_summary,
             .model_calls = model_calls,
             .bridge_calls = bridge_calls,
@@ -1947,6 +1978,36 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
     const with_output = try builder.finishInterrupted(.{ .reason = .cancelled, .command_artifact_ref = "fx-command-out.log" });
     defer types.freeHistoryTurn(alloc, with_output);
     try std.testing.expectEqualStrings("fx-command-out.log", with_output.interrupted.cancelled_command.?.command_artifact_handle.?);
+}
+
+test "a note that a cancel asked nothing keeps only for the turn it was noted in" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    // A note before the turn's user message is left out.
+    builder.noteCancelAskedNothing();
+    try builder.begin(.{ .text = "go" });
+    const unnoted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, unnoted);
+    try std.testing.expectEqual(types.CancelQuestion.ask, unnoted.interrupted.cancel_question);
+
+    // The turn's own note keeps.
+    try builder.begin(.{ .text = "go again" });
+    builder.noteCancelAskedNothing();
+    const noted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, noted);
+    try std.testing.expectEqual(types.CancelQuestion.none, noted.interrupted.cancel_question);
+
+    // A turn that finished keeps no note for the next one.
+    try builder.begin(.{ .text = "finish" });
+    builder.noteCancelAskedNothing();
+    try builder.appendAssistant(.{ .text = "done" });
+    const finished = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, finished);
+    try builder.begin(.{ .text = "then stop" });
+    const plain = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, plain);
+    try std.testing.expectEqual(types.CancelQuestion.ask, plain.interrupted.cancel_question);
 }
 
 test "review rows attach once, only to a turn's edit with no full-diff source" {
@@ -2181,6 +2242,7 @@ fn dupeConversationToolResult(
         .subagent_started = value.subagent_started,
         .opened_record = opened_record,
         .display_output = display_output,
+        .view_cap_bytes = value.view_cap_bytes,
     };
 }
 
@@ -2318,7 +2380,7 @@ fn externalizeExecutionResults(
                 result.preview = try result_store.previewText(
                     alloc,
                     result.output,
-                    result_store.preview_bytes,
+                    result_store.summary_preview_bytes,
                 );
             }
         }
@@ -2681,6 +2743,28 @@ test "legacy import file projection cleans up allocation failures" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+test "a call record takes its place among the steps and steering from where the log holds it" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "request" });
+    // Saved by a process that counted from a later view of the turn.
+    try builder.appendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = 7, .after_steering_count = 3 });
+    for ([_][]const u8{ "call-1", "call-2" }) |id| {
+        try builder.appendToolCall(.{ .call_id = id, .tool_name = "read_file", .arguments_json = "{}" });
+        try builder.appendToolResult(.{ .call_id = id, .tool_name = "read_file", .status = .success, .artifact_ref = "result.txt", .stored_bytes = 0, .completeness = .complete });
+    }
+    try builder.appendSteering("human update");
+    try builder.appendModelCall(.{ .at_ms = 2, .provider = "gateway", .model = "m", .after_tool_step_count = 0, .after_steering_count = 0 });
+    const execution = try builder.takeExecution(&.{}, null);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_steering_count);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls[1].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 1), execution.model_calls[1].after_steering_count);
 }
 
 test "legacy steering prefix records retain their original boundary" {

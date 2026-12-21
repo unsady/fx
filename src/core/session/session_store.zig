@@ -68,6 +68,9 @@ fn latestCheckpointHistoryIndex(history: []const session.HistoryTurn) usize {
 }
 
 pub const ResumableSessionContinuation = store_types.ResumableSessionContinuation;
+pub const list_cursor_max_bytes = summary_codec.list_cursor_max_bytes;
+pub const formatListCursor = summary_codec.formatListCursor;
+pub const parseListCursor = summary_codec.parseListCursor;
 pub const ResumableSessionPage = store_types.ResumableSessionPage;
 pub const SessionListScope = store_types.SessionListScope;
 pub const SessionListPage = store_types.SessionListPage;
@@ -1117,7 +1120,7 @@ test "exact legacy read does not create state" {
     );
 }
 
-test "FXC-2762: a FIFO remembered selection is refused at once, and the read never waits for a writer" {
+test "a FIFO remembered selection is refused at once, and the read never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1136,7 +1139,7 @@ test "FXC-2762: a FIFO remembered selection is refused at once, and the read nev
     try std.testing.expectError(error.InvalidRememberedSession, opened);
 }
 
-test "FXC-2762: a regular remembered selection reads back through the regular-file helper" {
+test "a regular remembered selection reads back through the regular-file helper" {
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

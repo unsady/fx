@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const event_frame_max_bytes: usize = context_limits.emergency_ceiling_bytes;
-pub const raw_state_chunk_bytes: usize = 4 * 1024 * 1024;
+const raw_state_chunk_bytes: usize = 4 * 1024 * 1024;
 pub const Identifier = [16]u8;
 pub const Digest = [Sha256.digest_length]u8;
 
@@ -38,10 +38,10 @@ fn supportedConversationSchema(version: u8) bool {
 }
 pub const max_conversation_text_bytes: usize = event_frame_max_bytes;
 pub const max_conversation_identity_bytes: usize = types.ConversationIdentity.max_bytes;
-pub const max_conversation_arguments_bytes: usize = event_frame_max_bytes;
+const max_conversation_arguments_bytes: usize = event_frame_max_bytes;
 pub const max_conversation_preview_bytes: usize = 4 * 1024;
 
-pub const ArtifactCompleteness = enum {
+const ArtifactCompleteness = enum {
     complete,
     partial,
     unknown,
@@ -53,14 +53,14 @@ pub const ConversationText = struct {
 
 /// A context note's item data (D93): its text and the absolute paths of the
 /// instruction files it delivered.
-pub const ConversationContextNote = struct {
+const ConversationContextNote = struct {
     text: []const u8,
     sources: []const types.ContextNoteSource = &.{},
 };
 
 /// A runtime context's item data (D94): the system message texts the turn
 /// captured for the session and sent ahead of the history.
-pub const ConversationRuntimeContext = struct {
+const ConversationRuntimeContext = struct {
     messages: []const []const u8,
 };
 
@@ -68,7 +68,7 @@ pub const ConversationRuntimeContext = struct {
 /// reasoning effort the turn asked for, and the update it sent before its
 /// message, left out for none. Saved for a model that takes effort changes as
 /// messages.
-pub const ConversationTurnEffort = struct {
+const ConversationTurnEffort = struct {
     effort: types.ReasoningEffort,
     update: ?types.ReasoningEffort = null,
 
@@ -96,9 +96,19 @@ pub const ConversationTurnEffort = struct {
 
 /// A toolbox menu's item data (D103): the bytes the turn kept for the
 /// conversation, and the hash of what they list.
-pub const ConversationToolboxMenu = struct {
+const ConversationToolboxMenu = struct {
     text: []const u8,
     entries_hash: u64,
+};
+
+/// A sent rules item's data (D93): the project rules the turn's instructions
+/// held, as it gathered them, and the copy of each rule file the model held
+/// then (`types.SavedSentRules`).
+pub const ConversationSentRules = struct {
+    workspace_root: []const u8,
+    instructions: []const u8,
+    copies: []const types.SavedRuleCopy = &.{},
+    compaction_count: usize = 0,
 };
 
 /// `T` without the fields `omitted` names: every other field, with its type
@@ -228,11 +238,15 @@ pub const ConversationToolResult = struct {
     /// Never in the piece either: a v2 session saves it as a
     /// `tool_display_output` item right after it when it differs from output.
     display_output: ?[]const u8 = null,
+    /// Never in the piece either: a v2 session saves it as a
+    /// `tool_result_view_cap` item right after a truncated `tool_result` whose
+    /// live model view exceeded the 4 KiB saved preview (RULES R3.5).
+    view_cap_bytes: ?usize = null,
 
     /// The fields only their own items carry. The piece never holds one, and
     /// a piece that does is refused as any unknown field, so a name in it
     /// cannot skip its item's checks (`OpenedRecord.validTarget`).
-    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output" };
+    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output", "view_cap_bytes" };
 
     fn isItemField(comptime name: []const u8) bool {
         return isNamed(&item_fields, name);
@@ -296,6 +310,8 @@ pub const ConversationInterruption = struct {
     /// v2 session saves `none` as a `cancel_question` item right before the
     /// piece, which older fx versions skip.
     cancel_question: types.CancelQuestion = .ask,
+    /// Kept as a separate v2 item so older readers can skip it.
+    steering_handoff: bool = false,
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
         const Wire = struct {
@@ -356,7 +372,7 @@ pub const ConversationTurnCompleted = struct {
     turn_summary: ?types.TurnSummary = null,
 };
 
-pub const ConversationCheckpoint = struct {
+const ConversationCheckpoint = struct {
     covers_through_seq: u64,
     summary: []const u8,
 };
@@ -386,6 +402,10 @@ pub const ConversationEvent = union(enum) {
     /// session saves one, as its `turn_effort` item, which an older fx leaves
     /// out (D17, D106).
     turn_effort: ConversationTurnEffort,
+    /// The project rules a turn gathered for the conversation's instructions,
+    /// right after its user message. Only a v2 session saves them, as its
+    /// `sent_rules` item, which an older fx leaves out (D17, D93).
+    sent_rules: ConversationSentRules,
     /// A settled model call, for Ctrl+O and never for the model. Only a v2
     /// session saves one, as its `model_call` item, which an older fx leaves
     /// out (D17).
@@ -399,7 +419,7 @@ pub const ConversationEnvelope = struct {
     event: ConversationEvent,
 };
 
-pub const DecodedConversationFrame = std.json.Parsed(ConversationEnvelope);
+const DecodedConversationFrame = std.json.Parsed(ConversationEnvelope);
 
 pub const PendingToolCall = struct {
     call_id: []const u8,
@@ -407,13 +427,13 @@ pub const PendingToolCall = struct {
     seq: u64,
 };
 
-pub const ConversationStateView = struct {
+const ConversationStateView = struct {
     last_seq: u64 = 0,
     latest_checkpoint_coverage: u64 = 0,
     pending_tool_calls: []const PendingToolCall = &.{},
 };
 
-pub const ConversationTransitionError = error{
+const ConversationTransitionError = error{
     UnsupportedConversationSchema,
     OutOfOrderConversationEvent,
     InvalidConversationEvent,
@@ -474,6 +494,7 @@ pub fn validateConversationTransition(
         .runtime_context => return rejectInvalidConversationEvent("runtime-context-v1"),
         .toolbox_menu, .toolbox_noted => return rejectInvalidConversationEvent("toolbox-v1"),
         .turn_effort => return rejectInvalidConversationEvent("turn-effort-v1"),
+        .sent_rules => return rejectInvalidConversationEvent("sent-rules-v1"),
         .model_call => return rejectInvalidConversationEvent("model-call-v1"),
     }
 }
@@ -492,9 +513,9 @@ const max_model_call_step: usize = 1 << 20;
 /// A call record read from a log fx does not control: every string short,
 /// valid UTF-8 and free of control characters, and its numbers in range.
 /// One rule for writes and reads: no saved record holds text Ctrl+O may not
-/// show, so a write with such a retry cause is refused here. The read path
-/// and the turn's record keeper leave unsafe retry causes out before this
-/// check (`types.withShowableRetryCauses`), so those words never cost a
+/// show, so a write with such failure words is refused here. The read path
+/// and the turn's record keeper leave unsafe failure words out before this
+/// check (`types.withShowableFailureWords`), so those words never cost a
 /// record or its tries.
 fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransitionError!void {
     if (record.at_ms < 0) return rejectInvalidConversationEvent("model-call-time");
@@ -503,7 +524,7 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     }
     if (!types.validModelCallText(record.provider)) return rejectInvalidConversationEvent("model-call-identity");
     if (!types.validModelCallModel(record.model)) return rejectInvalidConversationEvent("model-call-model");
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
     }
 }
@@ -559,6 +580,15 @@ pub fn validateConversationEventShape(event: ConversationEvent, schema_version: 
         .model_call => |value| try validateModelCallRecord(value),
         // Its decoder accepts only an effort label.
         .turn_effort => {},
+        // Rules a turn sent may be empty, and a copy may hold no text.
+        .sent_rules => |value| {
+            if (value.workspace_root.len == 0) return rejectInvalidConversationEvent("sent-rules-workspace");
+            try validateOptionalConversationText(value.instructions);
+            for (value.copies) |copy| {
+                if (copy.path.len == 0) return rejectInvalidConversationEvent("sent-rules-copy-path");
+                if (copy.text) |text| try validateOptionalConversationText(text);
+            }
+        },
         .tool_call => |call| {
             try validateConversationIdentity(call.call_id);
             try validateConversationIdentity(call.tool_name);
@@ -760,7 +790,7 @@ pub fn decodeConversationFrameLeaky(
     // context, toolbox record or turn effort; only a v2 session saves them
     // (D93, D94, D103, D106).
     switch (value.event) {
-        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
         else => {},
     }
     return value;
@@ -836,6 +866,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .cancelled_wait_call_id = cancelledWaitCall(entry),
                 .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
                 .cancel_question = entry.cancel_question,
+                .steering_handoff = entry.steering_handoff,
             } });
         },
         .compacted_summary => return error.ConversationCheckpointRequiresSequence,
@@ -890,11 +921,12 @@ pub fn appendExecutionConversationEvents(
     // Right after the user message, where every save of the turn has them,
     // so a streamed turn keeps the same prefix (D94, D103, D106). The effort
     // comes first: the save before the first request has it, but no runtime
-    // context yet. The toolbox records follow: the turn has them before its
-    // first step captures the runtime context.
+    // context yet. The toolbox records and the sent rules follow: the turn
+    // has them before its first step captures the runtime context.
     if (execution.turn_effort) |effort| try events.append(alloc, .{ .turn_effort = .{ .effort = effort, .update = execution.effort_update } });
     if (execution.toolbox_menu) |menu| try events.append(alloc, .{ .toolbox_menu = .{ .text = menu.text, .entries_hash = menu.entries_hash } });
     if (execution.toolbox_noted) |noted| try events.append(alloc, .{ .toolbox_noted = noted });
+    if (execution.sent_rules) |saved| try events.append(alloc, .{ .sent_rules = .{ .workspace_root = saved.workspace_root, .instructions = saved.instructions, .copies = saved.copies, .compaction_count = saved.compaction_count } });
     if (execution.runtime_context) |texts| try events.append(alloc, .{ .runtime_context = .{ .messages = texts } });
     var note_index: usize = 0;
     try appendContextNoteConversationEvents(alloc, events, execution.context_notes, &note_index, 0);
@@ -962,6 +994,7 @@ pub fn appendExecutionConversationEvents(
                     if (!std.mem.eql(u8, d, result.output)) d else null
                 else
                     null,
+                .view_cap_bytes = if (result.truncated) result.view_cap_bytes else null,
             } });
         }
         const completed_steps = step_index + 1;
@@ -1086,14 +1119,14 @@ pub const Kind = enum {
     state_replacement_committed,
 };
 
-pub const ReplacementReason = enum {
+const ReplacementReason = enum {
     compaction,
     migration,
     recovery,
     log_compaction,
 };
 
-pub const SessionStarted = struct {
+const SessionStarted = struct {
     id: []u8,
     created_at_ms: i64,
     origin_workspace_root: []u8,
@@ -1111,7 +1144,7 @@ pub const SessionStarted = struct {
     }
 };
 
-pub const PreferencesChanged = struct {
+const PreferencesChanged = struct {
     provider: ?model_provider.ProviderId = null,
     model: ?[]u8 = null,
     effort: ?types.ReasoningEffort = null,
@@ -1124,7 +1157,7 @@ pub const PreferencesChanged = struct {
     }
 };
 
-pub const WorkspaceRebound = struct {
+const WorkspaceRebound = struct {
     previous_workspace_root: []u8,
     workspace_root: []u8,
 
@@ -1135,7 +1168,7 @@ pub const WorkspaceRebound = struct {
     }
 };
 
-pub const HistoryTurnCommitted = struct {
+const HistoryTurnCommitted = struct {
     conversation_language: session.ConversationLanguage,
     total_input_tokens: u64,
     total_output_tokens: u64,
@@ -1152,9 +1185,9 @@ pub const HistoryTurnCommitted = struct {
 /// A usage snapshot that sessions saved before `/usage` read provider
 /// reports. Old logs still hold these; they replay as nothing but the
 /// session's last update, and fx no longer writes them.
-pub const UsageCheckpointed = struct {};
+const UsageCheckpointed = struct {};
 
-pub const RecoveryCheckpointSet = struct {
+const RecoveryCheckpointSet = struct {
     checkpoint: session_codec.RecoveryCheckpoint,
 
     fn deinit(self: *RecoveryCheckpointSet, alloc: Allocator) void {
@@ -1163,9 +1196,9 @@ pub const RecoveryCheckpointSet = struct {
     }
 };
 
-pub const RecoveryCheckpointCleared = struct {};
+const RecoveryCheckpointCleared = struct {};
 
-pub const StateReplacementStarted = struct {
+const StateReplacementStarted = struct {
     replacement_id: Identifier,
     reason: ReplacementReason,
     encoded_bytes: u64,
@@ -1173,7 +1206,7 @@ pub const StateReplacementStarted = struct {
     chunk_count: u64,
 };
 
-pub const StateReplacementChunk = struct {
+const StateReplacementChunk = struct {
     replacement_id: Identifier,
     chunk_index: u64,
     raw_bytes: u64,
@@ -1186,7 +1219,7 @@ pub const StateReplacementChunk = struct {
     }
 };
 
-pub const StateReplacementCommitted = struct {
+const StateReplacementCommitted = struct {
     replacement_id: Identifier,
     encoded_bytes: u64,
     sha256: Digest,
@@ -1237,7 +1270,7 @@ pub const Envelope = struct {
     }
 };
 
-pub const SequenceValidator = struct {
+const SequenceValidator = struct {
     generation: ?Identifier = null,
     next_seq: u64 = 1,
 
@@ -1260,14 +1293,14 @@ pub const ReductionStart = struct {
     next_seq: u64 = 1,
 };
 
-pub const ReductionBoundary = struct {
+const ReductionBoundary = struct {
     log_generation: Identifier,
     seq: u64,
     event_id: Identifier,
     byte_offset: u64,
 };
 
-pub const Reduction = struct {
+const Reduction = struct {
     state: session_codec.DurableSessionState,
     truncate_from: ?u64 = null,
     through: ?ReductionBoundary = null,
@@ -1365,7 +1398,7 @@ pub fn reduceJsonl(
 
 /// Applies one contiguous semantic event frame to caller-owned state.
 /// On failure, `state` remains valid and unchanged.
-pub fn applyEventFrame(
+fn applyEventFrame(
     alloc: Allocator,
     state: *session_codec.DurableSessionState,
     frame: []const u8,

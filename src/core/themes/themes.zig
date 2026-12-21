@@ -22,6 +22,7 @@ pub const resolveNamed = source.resolveNamed;
 pub const Check = source.Check;
 pub const check = source.check;
 pub const validThemeName = source.validThemeName;
+pub const max_theme_name_bytes = source.max_theme_name_bytes;
 pub const siblingName = source.siblingName;
 pub const FileCheck = source.FileCheck;
 pub const NameCheck = source.NameCheck;
@@ -209,7 +210,7 @@ pub fn configured(setting: ?[]const u8) Configured {
 }
 
 /// How fx knows whether the terminal is light or dark.
-pub const ModeFrom = enum {
+const ModeFrom = enum {
     /// The theme value is `light` or `dark`, which fixes the mode.
     pin,
     /// `COLORFGBG` names the terminal's background.

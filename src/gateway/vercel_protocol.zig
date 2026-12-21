@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -12,7 +13,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 
 pub const ChatRole = types.ChatRole;
 pub const ChatMessage = types.ChatMessage;
-pub const GatewayCompletion = types.ModelCompletion;
+const GatewayCompletion = types.ModelCompletion;
 pub const ToolCall = types.ToolCall;
 
 pub const StructuredResponseFormat = struct {
@@ -38,7 +39,7 @@ const openai_cache_breakpoint = ",\"providerOptions\":{\"openai\":{\"promptCache
 /// cache reads. A request takes at most four, and fx adds at most two.
 const bedrock_cache_breakpoint = ",\"providerOptions\":{\"bedrock\":{\"cachePoint\":{\"type\":\"default\"}}}";
 
-pub fn roleName(role: ChatRole) []const u8 {
+fn roleName(role: ChatRole) []const u8 {
     return switch (role) {
         .system => "system",
         .user => "user",
@@ -63,7 +64,7 @@ pub fn buildGatewayRequestBody(
     return buildGatewayRequestBodyWithOptions(alloc, tools_json, messages, .{}, .auto);
 }
 
-pub fn buildGatewayRequestBodyWithOptions(
+fn buildGatewayRequestBodyWithOptions(
     alloc: std.mem.Allocator,
     tools_json: []const u8,
     messages: []const ChatMessage,
@@ -280,7 +281,7 @@ pub fn expandPendingToolReviewMessages(
 /// Returns the review messages without the pending assistant call, after the
 /// checks `expandPendingToolReviewMessages` runs. The result borrows
 /// `messages`. The exact action and its call ID still reach the reviewer as
-/// text in the review instruction.
+/// text in the user message.
 pub fn pendingToolReviewContext(
     alloc: std.mem.Allocator,
     messages: []const ChatMessage,
@@ -353,6 +354,12 @@ fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, me
     return end;
 }
 
+/// OpenAI refuses an on-demand compaction request whose output limit is set
+/// below this: "'compaction_trigger' requires 'max_output_tokens' to be at
+/// least 20000 when specified" (AI Gateway, December 2026). A refused
+/// request costs the session its provider block.
+const openai_compaction_min_output_tokens: u32 = 20_000;
+
 fn buildGatewayRequestBodyValidated(
     alloc: std.mem.Allocator,
     tools_json: []const u8,
@@ -397,11 +404,19 @@ fn buildGatewayRequestBodyValidated(
                 try out.writer.writeByte(',');
             }
         };
+        if (message.role == .assistant) if (message.provider_replay) |replay| {
+            const results = tool_result_prefix(messages[i + 1 ..]);
+            try writeReplayMessages(std.heap.c_allocator, &out.writer, message, replay, results, &ids, budget);
+            i += 1 + results.len;
+            continue;
+        };
         if (message.role == .tool) {
             const results = tool_result_prefix(messages[i..]);
-            try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
+            if (options.tool_history_as_text)
+                try writeToolResultsAsText(alloc, &out.writer, results, budget)
+            else
+                try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
             i += results.len;
-            try write_tool_image_user_message(&out.writer, results, budget);
             if (budget) |active| try active.check();
             continue;
         }
@@ -409,17 +424,25 @@ fn buildGatewayRequestBodyValidated(
             if (override.message_index == i) override.images else null
         else
             null;
+        const calls_as_text = options.tool_history_as_text and message.role == .assistant and message.tool_calls.len > 0;
+        const calls_text = if (calls_as_text) try toolCallsAsText(alloc, message) else null;
+        defer if (calls_text) |text| alloc.free(text);
+        var sent = message;
+        if (calls_text) |text| {
+            sent.content = text;
+            sent.tool_calls = &.{};
+        }
         try writeChatMessageJsonInner(
             std.heap.c_allocator,
             &out.writer,
-            message,
+            sent,
             budget,
             verified_images,
             &ids,
-            // A marker belongs only to a request that asks the Gateway to
-            // cache; helpers on provider defaults send none. A context note
-            // never carries one.
-            if (options.prompt_caching and !message.context_note) options.cache_markers else .none,
+            // A marker belongs only to a request that asks for caching
+            // (Gateway auto caching or explicit prefix-only caching); helpers
+            // on provider defaults send none. A context note never carries one.
+            if ((options.prompt_caching or options.explicit_prefix_caching) and !message.context_note) options.cache_markers else .none,
         );
         if (budget) |active| try active.check();
         i += 1;
@@ -435,7 +458,8 @@ fn buildGatewayRequestBodyValidated(
     }
 
     if (max_output_tokens) |value| {
-        try fmt_rt.print(&out.writer, ",\"maxOutputTokens\":{d}", .{value});
+        const sent = if (options.compaction == .openai) @max(value, openai_compaction_min_output_tokens) else value;
+        try fmt_rt.print(&out.writer, ",\"maxOutputTokens\":{d}", .{sent});
     }
 
     if (options.reasoning) |*reasoning| {
@@ -510,7 +534,8 @@ fn validatePendingToolReviewMessages(
     if (pending.role != .assistant or pending.tool_calls.len == 0) return error.InvalidGatewayHistory;
     try validateToolMessageHistory(alloc, messages[0 .. messages.len - 1]);
     try budget.check();
-    try validateAssistantToolCalls(alloc, pending.tool_calls);
+    var index = try validateAssistantToolCalls(alloc, pending.tool_calls);
+    defer index.deinit(alloc);
     try budget.check();
 
     var target_matches: usize = 0;
@@ -521,7 +546,7 @@ fn validatePendingToolReviewMessages(
     if (target_matches != 1) return error.InvalidGatewayHistory;
 }
 
-pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.ResolvedProviderOptions) !void {
+fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.ResolvedProviderOptions) !void {
     const routing = options.provider_order.len > 0;
     if (options.ultrafast and options.provider_strict and routing) {
         var allows_openai = false;
@@ -532,8 +557,10 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
     }
     const gateway_options = options.fast or options.ultrafast or options.prompt_caching or routing;
     const openai_compaction = options.compaction == .openai;
-    const anthropic_options = options.compaction == .anthropic;
-    const openai_options = options.ultrafast or options.skip_cache_writes or openai_compaction;
+    const anthropic_compaction = options.compaction == .anthropic;
+    const anthropic_options = anthropic_compaction or options.progress_updates;
+    const openai_explicit_cache = options.explicit_prefix_caching and options.cache_markers == .openai;
+    const openai_options = options.ultrafast or openai_explicit_cache or openai_compaction;
     if (!gateway_options and !openai_options and !anthropic_options and options.parallel_tool_calls == null) return;
 
     try writer.writeAll(",\"providerOptions\":{");
@@ -567,19 +594,25 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
         if (gateway_options) try writer.writeByte(',');
         try writer.writeAll("\"openai\":{");
         if (options.ultrafast) try writer.writeAll("\"serviceTier\":\"ultrafast\"");
-        if (options.skip_cache_writes) {
+        if (openai_explicit_cache) {
             if (options.ultrafast) try writer.writeByte(',');
             try writer.writeAll("\"promptCacheOptions\":{\"mode\":\"explicit\"}");
         }
         if (openai_compaction) {
-            if (options.ultrafast or options.skip_cache_writes) try writer.writeByte(',');
+            if (options.ultrafast or openai_explicit_cache) try writer.writeByte(',');
             try writer.writeAll("\"compactionTrigger\":true");
         }
         try writer.writeByte('}');
     }
     if (anthropic_options) {
         if (gateway_options or openai_options) try writer.writeByte(',');
-        try writer.writeAll("\"anthropic\":{\"compaction\":{\"type\":\"summarize\"}}");
+        try writer.writeAll("\"anthropic\":{");
+        if (anthropic_compaction) try writer.writeAll("\"compaction\":{\"type\":\"summarize\"}");
+        if (options.progress_updates) {
+            if (anthropic_compaction) try writer.writeByte(',');
+            try writer.writeAll("\"thinking\":{\"type\":\"adaptive\",\"display\":\"updates\"}");
+        }
+        try writer.writeByte('}');
     }
     if (options.parallel_tool_calls) |parallel_tool_calls| {
         if (gateway_options or openai_options or anthropic_options) try writer.writeByte(',');
@@ -598,7 +631,7 @@ test "a compaction request asks the provider for its own compaction block" {
 
     var openai: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer openai.deinit();
-    try writeProviderOptions(&openai.writer, .{ .compaction = .openai, .skip_cache_writes = true, .prompt_caching = true });
+    try writeProviderOptions(&openai.writer, .{ .compaction = .openai, .explicit_prefix_caching = true, .cache_markers = .openai, .prompt_caching = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, openai.written()[",\"providerOptions\":".len..], .{});
     defer parsed.deinit();
     const options = parsed.value.object.get("openai").?.object;
@@ -608,15 +641,60 @@ test "a compaction request asks the provider for its own compaction block" {
     try std.testing.expect(parsed.value.object.get("anthropic") == null);
 }
 
-test "skipping cache writes asks OpenAI for explicit caching with no breakpoints" {
+test "an OpenAI compaction request asks for at least the output limit OpenAI takes, and every other request for its own" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const messages = [_]ChatMessage{.{ .role = .user, .content = "hi" }};
+    const Case = struct { compaction: ?model_capabilities.ProviderCompaction, limit: ?u32, sent: ?[]const u8 };
+    for ([_]Case{
+        .{ .compaction = .openai, .limit = 8192, .sent = "\"maxOutputTokens\":20000" },
+        .{ .compaction = .openai, .limit = 19_999, .sent = "\"maxOutputTokens\":20000" },
+        .{ .compaction = .openai, .limit = 128_000, .sent = "\"maxOutputTokens\":128000" },
+        .{ .compaction = .openai, .limit = null, .sent = null },
+        .{ .compaction = .anthropic, .limit = 8192, .sent = "\"maxOutputTokens\":8192" },
+        .{ .compaction = null, .limit = 8192, .sent = "\"maxOutputTokens\":8192" },
+    }) |case| {
+        const body = try buildGatewayRequestBodyWithOptionsAndOutputLimit(arena, "[]", &messages, .{ .compaction = case.compaction }, .auto, case.limit);
+        if (case.sent) |sent| {
+            try std.testing.expect(std.mem.find(u8, body, sent) != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, body, "maxOutputTokens") == null);
+        }
+    }
+}
+
+test "a request for progress updates asks Anthropic for them beside its other options" {
     var alone: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer alone.deinit();
-    try writeProviderOptions(&alone.writer, .{ .skip_cache_writes = true });
+    try writeProviderOptions(&alone.writer, .{ .progress_updates = true });
+    try std.testing.expectEqualStrings(",\"providerOptions\":{\"anthropic\":{\"thinking\":{\"type\":\"adaptive\",\"display\":\"updates\"}}}", alone.written());
+
+    var compacting: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer compacting.deinit();
+    try writeProviderOptions(&compacting.writer, .{ .progress_updates = true, .compaction = .anthropic, .prompt_caching = true });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, compacting.written()[",\"providerOptions\":".len..], .{});
+    defer parsed.deinit();
+    const anthropic = parsed.value.object.get("anthropic").?.object;
+    try std.testing.expectEqualStrings("summarize", anthropic.get("compaction").?.object.get("type").?.string);
+    try std.testing.expectEqualStrings("updates", anthropic.get("thinking").?.object.get("display").?.string);
+    try std.testing.expect(parsed.value.object.get("gateway") != null);
+}
+
+test "explicit prefix caching asks OpenAI for explicit mode and leaves other families without gateway auto caching" {
+    var alone: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer alone.deinit();
+    try writeProviderOptions(&alone.writer, .{ .explicit_prefix_caching = true, .cache_markers = .openai });
     try std.testing.expectEqualStrings(",\"providerOptions\":{\"openai\":{\"promptCacheOptions\":{\"mode\":\"explicit\"}}}", alone.written());
+
+    var anthropic: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer anthropic.deinit();
+    try writeProviderOptions(&anthropic.writer, .{ .explicit_prefix_caching = true, .cache_markers = .anthropic });
+    try std.testing.expectEqualStrings("", anthropic.written());
 
     var combined: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer combined.deinit();
-    try writeProviderOptions(&combined.writer, .{ .ultrafast = true, .skip_cache_writes = true, .parallel_tool_calls = false });
+    try writeProviderOptions(&combined.writer, .{ .ultrafast = true, .explicit_prefix_caching = true, .cache_markers = .openai, .parallel_tool_calls = false });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, combined.written()[",\"providerOptions\":".len..], .{});
     defer parsed.deinit();
     const openai = parsed.value.object.get("openai").?.object;
@@ -635,7 +713,7 @@ test "Ultrafast serializes only the OpenAI tier and strict OpenAI routing" {
     try std.testing.expectError(error.UltrafastProviderRestricted, writeProviderOptions(&out.writer, .{ .ultrafast = true, .provider_strict = true, .provider_order = &.{"azure"} }));
 }
 
-pub fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const ChatMessage) !void {
+fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const ChatMessage) !void {
     var i: usize = 0;
     while (i < messages.len) {
         const msg = messages[i];
@@ -645,11 +723,12 @@ pub fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const Ch
             continue;
         }
 
-        try validateAssistantToolCalls(alloc, msg.tool_calls);
+        var index = try validateAssistantToolCalls(alloc, msg.tool_calls);
+        defer index.deinit(alloc);
         const seen = try alloc.alloc(bool, msg.tool_calls.len);
         defer alloc.free(seen);
 
-        i = try validateAssistantToolResultBlock(messages, i + 1, msg.tool_calls, seen);
+        i = try validateAssistantToolResultBlock(messages, i + 1, msg.tool_calls, &index, seen);
     }
 }
 
@@ -657,6 +736,7 @@ fn validateAssistantToolResultBlock(
     messages: []const ChatMessage,
     start_index: usize,
     calls: []const ToolCall,
+    index: *const CallIndex,
     seen: []bool,
 ) !usize {
     @memset(seen, false);
@@ -671,7 +751,7 @@ fn validateAssistantToolResultBlock(
         const tool_name = result.tool_name orelse return error.InvalidGatewayHistory;
         if (result.content == null) return error.InvalidGatewayHistory;
 
-        const matched_index = findToolCallIndex(calls, tool_call_id) orelse return error.InvalidGatewayHistory;
+        const matched_index = index.get(tool_call_id) orelse return error.InvalidGatewayHistory;
         if (seen[matched_index]) return error.InvalidGatewayHistory;
         if (!std.mem.eql(u8, calls[matched_index].name, tool_name)) return error.InvalidGatewayHistory;
         seen[matched_index] = true;
@@ -680,8 +760,22 @@ fn validateAssistantToolResultBlock(
     return j;
 }
 
-fn validateAssistantToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall) !void {
+const CallIndex = collections.StringArrayMap(usize);
+
+fn indexToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall) !CallIndex {
+    var index: CallIndex = .empty;
+    errdefer index.deinit(alloc);
+    try index.ensureTotalCapacity(alloc, calls.len);
     for (calls, 0..) |call, i| {
+        const entry = index.getOrPutAssumeCapacity(call.id);
+        if (entry.found_existing) return error.InvalidGatewayHistory;
+        entry.value_ptr.* = i;
+    }
+    return index;
+}
+
+fn validateAssistantToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall) !CallIndex {
+    for (calls) |call| {
         if (call.id.len == 0 or call.name.len == 0 or call.arguments_json.len == 0) return error.InvalidGatewayHistory;
         const integrity = if (call.provenance == .provider_executed)
             try types.ToolArgumentIntegrity.classifySerialized(alloc, call.arguments_json)
@@ -690,11 +784,8 @@ fn validateAssistantToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall)
         if (integrity != .valid) {
             return error.InvalidGatewayHistory;
         }
-        var j = i + 1;
-        while (j < calls.len) : (j += 1) {
-            if (std.mem.eql(u8, call.id, calls[j].id)) return error.InvalidGatewayHistory;
-        }
     }
+    return indexToolCalls(alloc, calls);
 }
 
 test "Gateway request projects nonportable call ids without changing source history" {
@@ -798,6 +889,47 @@ fn write_tool_result_group(
         try write_tool_result_part(alloc, writer, result, ids);
     }
     try writer.writeAll("]}");
+    try write_tool_image_user_message(writer, results, budget);
+}
+
+/// The longest arguments text a call keeps when its history goes as text.
+const max_text_call_arguments_bytes: usize = 2_000;
+
+/// An assistant message's text with each of its tool calls after it, for a
+/// model that takes no tool calls (`ResolvedProviderOptions.tool_history_as_text`).
+/// Caller owns the result.
+fn toolCallsAsText(alloc: std.mem.Allocator, message: ChatMessage) ![]u8 {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    errdefer text.deinit();
+    const writer = &text.writer;
+    if (message.content) |content| if (content.len > 0) try writer.writeAll(content);
+    for (message.tool_calls) |call| {
+        if (text.written().len > 0) try writer.writeByte('\n');
+        var cut = @min(call.arguments_json.len, max_text_call_arguments_bytes);
+        // Back up to a character boundary so the text stays UTF-8.
+        while (cut > 0 and cut < call.arguments_json.len and call.arguments_json[cut] & 0xC0 == 0x80) cut -= 1;
+        const marker = if (cut < call.arguments_json.len) " [arguments cut]" else "";
+        try writer.print("[called {s} {s}{s}]", .{ call.name, call.arguments_json[0..cut], marker });
+    }
+    return text.toOwnedSlice();
+}
+
+/// A run of tool results as one user text message, each named by its tool,
+/// for a model that takes no tool results. Their images follow in the same
+/// user message as for any model (`write_tool_image_user_message`).
+fn writeToolResultsAsText(alloc: std.mem.Allocator, writer: *std.Io.Writer, results: []const ChatMessage, budget: ?BuildBudget) !void {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    for (results, 0..) |result, index| {
+        if (budget) |active| try active.check();
+        if (index > 0) try text.writer.writeAll("\n\n");
+        const output = result.content orelse "";
+        try text.writer.print("[result of {s}]\n{s}", .{ result.tool_name orelse "tool", if (output.len > 0) output else "(no output)" });
+    }
+    try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+    try text_utils.writeJsonCompact(text.written(), writer);
+    try writer.writeAll("}]}");
+    try write_tool_image_user_message(writer, results, budget);
 }
 
 const tool_image_followup_text = "Attached image(s) from the tool result.";
@@ -886,12 +1018,6 @@ fn writeChatMessageJsonInner(
 ) !void {
     try writer.writeAll("{\"role\":");
     try text_utils.writeJsonCompact(roleName(message.role), writer);
-
-    if (message.role == .assistant) if (message.provider_replay) |replay| {
-        try writeReplayContent(scratch_alloc, writer, message, replay, ids, budget);
-        try writer.writeByte('}');
-        return;
-    };
 
     switch (message.role) {
         .system => {
@@ -1000,10 +1126,58 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void 
     try text_utils.writeJsonCompact(value, writer);
 }
 
-/// Borrows unchanged replay, otherwise uses the caller's request arena. Selects
-/// metadata for the assistant unit after core splits a provider-executed reply.
+/// Split at the last search, not the first text. The reply keeps any
+/// reasoning after the search, with offsets relative to its own text.
+pub fn splitTerminalReplay(arena: std.mem.Allocator, replay: types.ProviderReplay, content: []const u8) !?stream_provider.TerminalReplay {
+    if (replay.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, replay.parts_json, .{});
+    if (parsed != .array) return error.InvalidProviderState;
+    const parts = parsed.array.items;
+    var split: usize = 0;
+    var end: usize = 0;
+    var step_end: usize = 0;
+    for (parts, 0..) |part, i| {
+        if (part != .object) return error.InvalidProviderState;
+        const kind = part.object.get("type") orelse return error.InvalidProviderState;
+        if (kind != .string) return error.InvalidProviderState;
+        if (std.mem.eql(u8, kind.string, "tool-call")) {
+            split = i + 1;
+            step_end = end;
+        }
+        if (try replayTextSpan(part)) |span| {
+            if (span.offset > content.len or span.length > content.len - span.offset) return error.InvalidProviderState;
+            if (span.offset != end and !separatesReplayText(content, end, span.offset)) return error.InvalidProviderState;
+            end = span.offset + span.length;
+        }
+    }
+    if (split == 0) return null;
+    if (split == parts.len and step_end == content.len) {
+        return .{ .step = replay, .step_end = step_end, .reply_start = step_end };
+    }
+    var reply_start: ?usize = null;
+    for (parts[split..]) |*part| {
+        const span = try replayTextSpan(part.*) orelse continue;
+        if (reply_start == null) reply_start = span.offset;
+        part.object.getPtr("offset").?.* = .{ .integer = @intCast(span.offset - reply_start.?) };
+    }
+    const start = reply_start orelse return null;
+    var step: std.Io.Writer.Allocating = .init(arena);
+    var reply: std.Io.Writer.Allocating = .init(arena);
+    try text_utils.writeJsonCompact(parts[0..split], &step.writer);
+    try text_utils.writeJsonCompact(parts[split..], &reply.writer);
+    return .{
+        .step = .{ .source = replay.source, .parts_json = step.written() },
+        .reply = .{ .source = replay.source, .parts_json = reply.written() },
+        .step_end = step_end,
+        .reply_start = start,
+    };
+}
+
+/// Borrows unchanged replay; otherwise the caller owns the returned
+/// `parts_json`, allocated with `alloc`. Selects metadata for the assistant
+/// unit after core splits a provider-executed reply.
 pub fn selectReplayParts(
-    arena: std.mem.Allocator,
+    alloc: std.mem.Allocator,
     replay: ?types.ProviderReplay,
     calls: []const ToolCall,
     include_text: bool,
@@ -1012,14 +1186,19 @@ pub fn selectReplayParts(
     const source = replay orelse return null;
     if (source.source.provider != .gateway) return error.InvalidProviderState;
     if (source.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, source.parts_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, source.parts_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidProviderState,
     };
     defer parsed.deinit();
     if (parsed.value != .array) return error.InvalidProviderState;
     var selected: std.ArrayList(std.json.Value) = .empty;
-    defer selected.deinit(arena);
+    defer selected.deinit(alloc);
+    // A rewritten part lives as long as the parts it came from, which
+    // `parsed.deinit` frees even when `alloc` is not an arena.
+    const rewrite_arena = parsed.arena.allocator();
+    // A part rewritten below makes the selection differ even at the same count.
+    var changed = false;
     for (parsed.value.array.items) |part| {
         if (part != .object) return error.InvalidProviderState;
         const kind = part.object.get("type") orelse return error.InvalidProviderState;
@@ -1031,14 +1210,42 @@ pub fn selectReplayParts(
             if (id != .string) return error.InvalidProviderState;
             break :blk findToolCallIndex(calls, id.string) != null;
         } else return error.InvalidProviderState;
-        if (keep) try selected.append(arena, part);
+        const shows_text = std.mem.eql(u8, kind.string, "reasoning") and (try replayTextSpan(part)) != null;
+        if (keep and shows_text and !include_text) {
+            try selected.append(alloc, try withoutTextSpan(rewrite_arena, part));
+            changed = true;
+        } else if (keep) {
+            try selected.append(alloc, part);
+        } else if (shows_text and include_text) {
+            // A progress update without its signed block is the reply's own words.
+            try selected.append(alloc, try textPartFor(rewrite_arena, (try replayTextSpan(part)).?));
+            changed = true;
+        }
     }
     if (selected.items.len == 0) return null;
-    if (selected.items.len == parsed.value.array.items.len) return source;
-    var out: std.Io.Writer.Allocating = .init(arena);
+    if (!changed and selected.items.len == parsed.value.array.items.len) return source;
+    var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try text_utils.writeJsonCompact(selected.items, &out.writer);
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
+}
+
+/// A copy of a reasoning part without the span of text it showed, for a unit
+/// that sends no text. Allocates the copy in `arena`.
+fn withoutTextSpan(arena: std.mem.Allocator, part: std.json.Value) !std.json.Value {
+    var copy = try part.object.clone(arena);
+    _ = copy.orderedRemove("offset");
+    _ = copy.orderedRemove("length");
+    return .{ .object = copy };
+}
+
+/// A text part over `span` of the message's content, in `arena`.
+fn textPartFor(arena: std.mem.Allocator, span: ReplayTextSpan) !std.json.Value {
+    var part: std.json.ObjectMap = .empty;
+    try part.put(arena, "type", .{ .string = "text" });
+    try part.put(arena, "offset", .{ .integer = std.math.cast(i64, span.offset) orelse return error.ProviderStateTooLarge });
+    try part.put(arena, "length", .{ .integer = std.math.cast(i64, span.length) orelse return error.ProviderStateTooLarge });
+    return .{ .object = part };
 }
 
 test "split provider completion retains metadata with each canonical assistant unit" {
@@ -1061,11 +1268,14 @@ test "split provider completion retains metadata with each canonical assistant u
     try std.testing.expectEqualStrings("text", prompt[2].object.get("content").?.array.items[0].object.get("providerOptions").?.object.get("openai").?.object.get("itemId").?.string);
 }
 
-/// The parts hold one provider compaction block and nothing else: an
-/// Anthropic text part marked `compaction` with its signature, or an OpenAI
-/// `openai.compaction` item with its ID. Anything else, such as a reply that
-/// answered instead of compacting, is not a block.
-pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bool {
+/// The parts hold one compaction block of the `expected` provider, whole, and
+/// nothing else, so it goes back to that provider as it came: an Anthropic
+/// text part marked `compaction` with its signature over all of `text`,
+/// which holds more than blanks, or an OpenAI `openai.compaction` item with
+/// its ID and its sealed content. Anything else, such as the other
+/// provider's block or a reply that answered instead of compacting, is not
+/// a block.
+pub fn holdsCompactionBlock(alloc: std.mem.Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
     if (parts_json.len > types.ProviderReplay.max_bytes) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1076,38 +1286,85 @@ pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bo
     const kind = part.object.get("type") orelse return false;
     const options = part.object.get("providerOptions") orelse return false;
     if (kind != .string or options != .object) return false;
-    if (std.mem.eql(u8, kind.string, "text")) {
-        const anthropic = options.object.get("anthropic") orelse return false;
-        if (anthropic != .object) return false;
-        const block_type = anthropic.object.get("type") orelse return false;
-        const signature = anthropic.object.get("signature") orelse return false;
-        return block_type == .string and std.mem.eql(u8, block_type.string, "compaction") and signature == .string and signature.string.len > 0;
+    // A replay refuses any provider's options that are not an object
+    // (`writeReplayMetadata`).
+    for (options.object.values()) |provider_options| if (provider_options != .object) return false;
+    switch (expected) {
+        .anthropic => {
+            if (!std.mem.eql(u8, kind.string, "text")) return false;
+            const span = (replayTextSpan(part) catch return false) orelse return false;
+            if (span.offset != 0 or span.length != text.len) return false;
+            if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return false;
+            const anthropic = options.object.get("anthropic") orelse return false;
+            return isString(anthropic.object.get("type"), "compaction") and nonEmptyString(anthropic.object.get("signature"));
+        },
+        .openai => {
+            if (!std.mem.eql(u8, kind.string, "custom")) return false;
+            if (!isString(part.object.get("kind"), types.ProviderReplay.openai_compaction_kind)) return false;
+            const openai = options.object.get("openai") orelse return false;
+            return nonEmptyString(openai.object.get("itemId")) and nonEmptyString(openai.object.get("encryptedContent"));
+        },
     }
-    if (std.mem.eql(u8, kind.string, "custom")) {
-        const custom_kind = part.object.get("kind") orelse return false;
-        const openai = options.object.get("openai") orelse return false;
-        if (custom_kind != .string or !std.mem.eql(u8, custom_kind.string, types.ProviderReplay.openai_compaction_kind) or openai != .object) return false;
-        const item = openai.object.get("itemId") orelse return false;
-        return item == .string and item.string.len > 0;
-    }
-    return false;
 }
 
+fn isString(value: ?std.json.Value, expected: []const u8) bool {
+    const present = value orelse return false;
+    return present == .string and std.mem.eql(u8, present.string, expected);
+}
+
+fn nonEmptyString(value: ?std.json.Value) bool {
+    const present = value orelse return false;
+    return present == .string and present.string.len > 0;
+}
+
+const anthropic_block_for_test = "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]";
+const openai_block_for_test = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]";
+
 test "only one provider compaction block counts as a block" {
-    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]"));
-    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]"));
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, .anthropic, anthropic_block_for_test, "PLUM"));
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, .openai, openai_block_for_test, ""));
     for ([_][]const u8{
         "[]",
         "not json",
         "[{\"type\":\"text\",\"offset\":0,\"length\":4}]",
         "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"\"}}}]",
         "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
-        "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
-        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\",\"encryptedContent\":\"x\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\",\"encryptedContent\":\"x\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\",\"encryptedContent\":\"x\"}}}]",
     }) |parts| {
         errdefer std.debug.print("failed case: {s}\n", .{parts});
-        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, .anthropic, parts, "PLUM"));
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, .openai, parts, "PLUM"));
     }
+}
+
+test "a compaction block that its own model cannot read back whole is not a block" {
+    const alloc = std.testing.allocator;
+    // The other provider's block.
+    try std.testing.expect(!holdsCompactionBlock(alloc, .openai, anthropic_block_for_test, "PLUM"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, openai_block_for_test, ""));
+    // An OpenAI block whose sealed content is missing, empty, or not text.
+    for ([_][]const u8{
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":null}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"\",\"encryptedContent\":\"x\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"},\"gateway\":\"x\"}}]",
+    }) |parts| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts});
+        try std.testing.expect(!holdsCompactionBlock(alloc, .openai, parts, ""));
+    }
+    // An Anthropic block whose signed text is blank, or that signs only part
+    // of the text, or more than it.
+    for ([_][]const u8{ "", "   ", "\n\t " }) |blank| {
+        const parts = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{blank.len});
+        defer alloc.free(parts);
+        try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, parts, blank));
+    }
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, anthropic_block_for_test, "PLUMS"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, anthropic_block_for_test, "PLU"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, "[{\"type\":\"text\",\"offset\":1,\"length\":3,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]", "PLUM"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, "[{\"type\":\"text\",\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]", "PLUM"));
 }
 
 test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
@@ -1132,35 +1389,32 @@ test "every saved input of the provider_compaction_block fuzz target starts with
 const provider_compaction_block_buffer_bytes = 2048;
 
 /// A reply fx takes for a block goes back to its provider as that block,
-/// with the identity the provider gave it, or fx refuses the parts as it
-/// refuses any bad replay: never a request without the block.
+/// with the identity the provider gave it: never a request without the
+/// block, and never a replay that fx refuses, which would fail every later
+/// request of the session.
 fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var buffer: [provider_compaction_block_buffer_bytes]u8 = undefined;
     const parts = buffer[0..@intCast(smith.slice(&buffer))];
-    if (!holdsCompactionBlock(arena, parts)) return;
+    const text = "summary text";
+    const expected: model_capabilities.ProviderCompaction = for ([_]model_capabilities.ProviderCompaction{ .anthropic, .openai }) |kind| {
+        if (holdsCompactionBlock(arena, kind, parts, if (kind == .anthropic) text else "")) break kind;
+    } else return;
     const block = (try std.json.parseFromSliceLeaky(std.json.Value, arena, parts, .{})).array.items[0].object;
     const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "fixture/model" }, .parts_json = parts };
-    const selected = selectReplayParts(arena, replay, &.{}, true, false) catch |err| switch (err) {
-        error.InvalidProviderState, error.ProviderStateTooLarge => return,
-        else => return err,
-    };
+    const selected = try selectReplayParts(arena, replay, &.{}, true, false);
     const messages = [_]ChatMessage{
-        .{ .role = .assistant, .content = "summary text", .provider_replay = selected },
+        .{ .role = .assistant, .content = if (expected == .anthropic) text else "", .provider_replay = selected },
         .{ .role = .user, .content = "next" },
     };
-    const body = buildGatewayRequestBody(arena, "[]", &messages) catch |err| switch (err) {
-        error.InvalidProviderState, error.ProviderStateTooLarge => return,
-        else => return err,
-    };
+    const body = try buildGatewayRequestBody(arena, "[]", &messages);
     const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     const content = sent.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
     const kind = block.get("type").?.string;
-    const custom = std.mem.eql(u8, kind, "custom");
-    const provider_key = if (custom) "openai" else "anthropic";
-    const id_key = if (custom) "itemId" else "signature";
+    const provider_key = @tagName(expected);
+    const id_key = if (expected == .openai) "itemId" else "signature";
     const id = block.get("providerOptions").?.object.get(provider_key).?.object.get(id_key).?.string;
     for (content) |part| {
         if (part != .object) continue;
@@ -1174,6 +1428,122 @@ fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
         if (sent_id == .string and std.mem.eql(u8, sent_id.string, id)) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a progress update replays as its signed block once, and as plain text when its reasoning is left out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const parts_json =
+        "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"anthropic\":{\"signature\":\"sig-think\"}}}," ++
+        "{\"type\":\"reasoning\",\"text\":\"The build is green.\\n\\n\",\"offset\":0,\"length\":21,\"providerOptions\":{\"anthropic\":{\"signature\":\"sig-note\"}}}," ++
+        "{\"type\":\"text\",\"offset\":21,\"length\":11}," ++
+        "{\"type\":\"tool-call\",\"toolCallId\":\"toolu_1\"}]";
+    const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "anthropic/claude-opus-5.5" }, .parts_json = parts_json };
+    const calls = [_]ToolCall{.{ .id = "toolu_1", .name = "ask_user_question", .arguments_json = "{}" }};
+    const content = "The build is green.\n\nWhich next?";
+
+    const Sent = struct {
+        fn parts(arena_alloc: std.mem.Allocator, message: ChatMessage) ![]std.json.Value {
+            const messages = [_]ChatMessage{
+                .{ .role = .user, .content = "go" },
+                message,
+                .{ .role = .tool, .tool_call_id = "toolu_1", .tool_name = "ask_user_question", .content = "answer" },
+            };
+            const body = try buildGatewayRequestBody(arena_alloc, "[]", &messages);
+            const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, body, .{});
+            return sent.object.get("prompt").?.array.items[1].object.get("content").?.array.items;
+        }
+
+        fn text(parts_sent: []const std.json.Value) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (parts_sent) |part| {
+                if (std.mem.eql(u8, part.object.get("type").?.string, "text")) try out.appendSlice(std.testing.allocator, part.object.get("text").?.string);
+            }
+            return out.toOwnedSlice(std.testing.allocator);
+        }
+    };
+
+    // Whole: the note goes back as its signed block, and only the text after it as text.
+    const whole = try Sent.parts(alloc, .{ .role = .assistant, .content = content, .tool_calls = &calls, .provider_replay = replay });
+    try std.testing.expectEqual(@as(usize, 4), whole.len);
+    try std.testing.expectEqualStrings("reasoning", whole[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("sig-note", whole[1].object.get("providerOptions").?.object.get("anthropic").?.object.get("signature").?.string);
+    try std.testing.expect(whole[1].object.get("offset") == null);
+    const whole_text = try Sent.text(whole);
+    defer std.testing.allocator.free(whole_text);
+    try std.testing.expectEqualStrings("Which next?", whole_text);
+
+    // Without its reasoning, the note is the reply's own words.
+    const without_reasoning = try selectReplayParts(alloc, replay, &calls, true, false);
+    const plain = try Sent.parts(alloc, .{ .role = .assistant, .content = content, .tool_calls = &calls, .provider_replay = without_reasoning });
+    const plain_text = try Sent.text(plain);
+    defer std.testing.allocator.free(plain_text);
+    try std.testing.expectEqualStrings(content, plain_text);
+    for (plain) |part| try std.testing.expect(!std.mem.eql(u8, part.object.get("type").?.string, "reasoning"));
+
+    // Without its text, the signed blocks go back with no span into text the unit lacks.
+    const without_text = try selectReplayParts(alloc, replay, &calls, false, true);
+    const blocks = try Sent.parts(alloc, .{ .role = .assistant, .tool_calls = &calls, .provider_replay = without_text });
+    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    try std.testing.expectEqualStrings("sig-note", blocks[1].object.get("providerOptions").?.object.get("anthropic").?.object.get("signature").?.string);
+}
+
+test "selecting a progress update's replay parts frees each part it rewrote, also when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, selectProgressUpdatePartsEachWay, .{});
+}
+
+fn selectProgressUpdatePartsEachWay(alloc: std.mem.Allocator) !void {
+    const replay = types.ProviderReplay{
+        .source = .{ .provider = .gateway, .model = "anthropic/claude-opus-5.5" },
+        .parts_json = "[{\"type\":\"reasoning\",\"text\":\"Note.\",\"offset\":0,\"length\":5,\"providerOptions\":{\"anthropic\":{\"signature\":\"sig\"}}},{\"type\":\"text\",\"offset\":5,\"length\":4}]",
+    };
+    for ([_]struct { text: bool, reasoning: bool }{ .{ .text = false, .reasoning = true }, .{ .text = true, .reasoning = false } }) |include| {
+        const maybe_selected = selectReplayParts(alloc, replay, &.{}, include.text, include.reasoning) catch |err| switch (err) {
+            // The allocating writer reports a refused allocation as a failed write.
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        const selected = maybe_selected orelse return error.TestExpectedReplay;
+        alloc.free(selected.parts_json);
+    }
+}
+
+test "a progress update whose saved span is malformed, out of bounds, or out of order is refused, never sent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const content = "Note.Done";
+    const note = "{\"type\":\"reasoning\",\"text\":\"Note.\",\"providerOptions\":{\"anthropic\":{\"signature\":\"sig\"}}";
+    for ([_]struct { parts: []const u8, bad_shape: bool }{
+        .{ .parts = "[" ++ note ++ ",\"offset\":0}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":-1,\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":-5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0.5,\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":\"0\",\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":100000000000000000000}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":10}]", .bad_shape = false },
+        .{ .parts = "[" ++ note ++ ",\"offset\":10,\"length\":0}]", .bad_shape = false },
+        .{ .parts = "[" ++ note ++ ",\"offset\":9223372036854775807,\"length\":9223372036854775807}]", .bad_shape = false },
+        // A gap before the note, and a note over text already sent.
+        .{ .parts = "[" ++ note ++ ",\"offset\":2,\"length\":3}]", .bad_shape = false },
+        .{ .parts = "[{\"type\":\"text\",\"offset\":0,\"length\":5}," ++ note ++ ",\"offset\":3,\"length\":6}]", .bad_shape = false },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":5}," ++ note ++ ",\"offset\":0,\"length\":5}]", .bad_shape = false },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.parts});
+        const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "anthropic/claude-opus-5.5" }, .parts_json = case.parts };
+        const whole = [_]ChatMessage{.{ .role = .assistant, .content = content, .provider_replay = replay }};
+        try std.testing.expectError(error.InvalidProviderState, buildGatewayRequestBody(arena, "[]", &whole));
+        if (case.bad_shape) {
+            try std.testing.expectError(error.InvalidProviderState, selectReplayParts(arena, replay, &.{}, true, false));
+            try std.testing.expectError(error.InvalidProviderState, selectReplayParts(arena, replay, &.{}, false, true));
+            continue;
+        }
+        // Without its signed block, the note's span still has to fit the text.
+        const as_text = [_]ChatMessage{.{ .role = .assistant, .content = content, .provider_replay = try selectReplayParts(arena, replay, &.{}, true, false) }};
+        try std.testing.expectError(error.InvalidProviderState, buildGatewayRequestBody(arena, "[]", &as_text));
+    }
 }
 
 test "an OpenAI compaction block replays as the custom part it came as" {
@@ -1196,11 +1566,12 @@ test "an OpenAI compaction block replays as the custom part it came as" {
     try std.testing.expectEqualStrings("sealed", options.get("encryptedContent").?.string);
 }
 
-fn writeReplayContent(
+fn writeReplayMessages(
     alloc: std.mem.Allocator,
     writer: *std.Io.Writer,
     message: ChatMessage,
     replay: types.ProviderReplay,
+    results: []const ChatMessage,
     ids: *const tool_call_ids.Projection,
     budget: ?BuildBudget,
 ) !void {
@@ -1212,33 +1583,67 @@ fn writeReplayContent(
     };
     defer parsed.deinit();
     if (parsed.value != .array) return error.InvalidProviderState;
-    const seen_calls = try alloc.alloc(bool, message.tool_calls.len);
-    defer alloc.free(seen_calls);
-    @memset(seen_calls, false);
+    var calls = try indexToolCalls(alloc, message.tool_calls);
+    defer calls.deinit(alloc);
+    const Entry = struct { seen: bool = false, result: ?*const ChatMessage = null };
+    const entries = try alloc.alloc(Entry, message.tool_calls.len);
+    defer alloc.free(entries);
+    @memset(entries, .{});
+    for (results) |*result| {
+        const index = calls.get(result.tool_call_id orelse return error.InvalidGatewayHistory) orelse return error.InvalidGatewayHistory;
+        entries[index].result = result;
+    }
     const content = message.content orelse "";
     var text_end: usize = 0;
     var wrote_part = false;
-    try writer.writeAll(",\"content\":[");
+    const assistant_start = "{\"role\":\"assistant\",\"content\":[";
+    try writer.writeAll(assistant_start);
+    var batch: std.ArrayList(ChatMessage) = .empty;
+    defer batch.deinit(alloc);
+    var sent: usize = 0;
+    var local_call = false;
     for (parsed.value.array.items) |part| {
         if (budget) |active| try active.check();
         if (part != .object) return error.InvalidProviderState;
         const kind = part.object.get("type") orelse return error.InvalidProviderState;
         if (kind != .string) return error.InvalidProviderState;
+        const call_index = if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
+            const id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
+            if (id != .string) return error.InvalidProviderState;
+            break :blk calls.get(id.string) orelse return error.InvalidProviderState;
+        } else null;
+        // A local call starts a new message even without intervening text.
+        // Saved calls keep provider_result when provenance defaults to fx_local.
+        const provider_call = if (call_index) |i| message.tool_calls[i].provider_result != null else false;
+        if (!provider_call and !local_call and batch.items.len != 0 and sent + batch.items.len < results.len) {
+            try writer.writeAll("]},");
+            try write_tool_result_group(alloc, writer, batch.items, budget, ids);
+            sent += batch.items.len;
+            batch.clearRetainingCapacity();
+            try writer.writeByte(',');
+            try writer.writeAll(assistant_start);
+            wrote_part = false;
+        }
         if (wrote_part) try writer.writeByte(',');
         const metadata = part.object.get("providerOptions");
         if (std.mem.eql(u8, kind.string, "reasoning")) {
             const text_value = part.object.get("text") orelse return error.InvalidProviderState;
             if (text_value != .string) return error.InvalidProviderState;
+            // A progress update the reply showed: its block goes back signed,
+            // and the bytes it showed are not sent again as text.
+            if (try replayTextSpan(part)) |span| {
+                if (span.offset > content.len or span.length > content.len - span.offset) return error.InvalidProviderState;
+                if (span.offset != text_end and !separatesReplayText(content, text_end, span.offset)) return error.InvalidProviderState;
+                text_end = span.offset + span.length;
+            }
             try writer.writeAll("{\"type\":\"reasoning\",\"text\":");
             try text_utils.writeJsonCompact(text_value.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "text")) {
-            const offset_value = part.object.get("offset") orelse return error.InvalidProviderState;
-            const length_value = part.object.get("length") orelse return error.InvalidProviderState;
-            if (offset_value != .integer or length_value != .integer) return error.InvalidProviderState;
-            const offset = std.math.cast(usize, offset_value.integer) orelse return error.InvalidProviderState;
-            const length = std.math.cast(usize, length_value.integer) orelse return error.InvalidProviderState;
+            const span = try replayTextSpan(part) orelse return error.InvalidProviderState;
+            const offset = span.offset;
+            const length = span.length;
             if (offset > content.len or length > content.len - offset) return error.InvalidProviderState;
             if (offset != text_end and !separatesReplayText(content, text_end, offset)) return error.InvalidProviderState;
             text_end = offset + length;
@@ -1255,13 +1660,15 @@ fn writeReplayContent(
             try text_utils.writeJsonCompact(custom_kind.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
-        } else if (std.mem.eql(u8, kind.string, "tool-call")) {
-            const call_id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
-            if (call_id != .string) return error.InvalidProviderState;
-            const index = findToolCallIndex(message.tool_calls, call_id.string) orelse return error.InvalidProviderState;
-            if (seen_calls[index]) return error.InvalidProviderState;
-            seen_calls[index] = true;
+        } else if (call_index) |index| {
+            const entry = &entries[index];
+            if (entry.seen) return error.InvalidProviderState;
+            entry.seen = true;
             try writeToolCallPart(writer, message.tool_calls[index], metadata, ids);
+            if (!provider_call) local_call = true;
+            if (sent != 0 or (!local_call and results.len > 1)) {
+                try batch.append(alloc, (entry.result orelse return error.InvalidGatewayHistory).*);
+            }
         } else return error.InvalidProviderState;
         wrote_part = true;
     }
@@ -1272,13 +1679,34 @@ fn writeReplayContent(
         try writer.writeByte('}');
         wrote_part = true;
     }
-    for (message.tool_calls, seen_calls) |call, seen| {
-        if (seen) continue;
+    for (message.tool_calls, entries) |call, entry| {
+        if (entry.seen) continue;
         if (wrote_part) try writer.writeByte(',');
         try writeToolCallPart(writer, call, null, ids);
+        if (sent != 0) try batch.append(alloc, (entry.result orelse return error.InvalidGatewayHistory).*);
         wrote_part = true;
     }
-    try writer.writeByte(']');
+    try writer.writeAll("]}");
+    if (results.len != 0) {
+        try writer.writeByte(',');
+        try write_tool_result_group(alloc, writer, if (sent == 0) results else batch.items, budget, ids);
+    }
+}
+
+const ReplayTextSpan = struct { offset: usize, length: usize };
+
+/// The span of the message's content a replay part covers, from its `offset`
+/// and `length`, or null when it names none.
+fn replayTextSpan(part: std.json.Value) error{InvalidProviderState}!?ReplayTextSpan {
+    const offset_value = part.object.get("offset");
+    const length_value = part.object.get("length");
+    if (offset_value == null and length_value == null) return null;
+    if (offset_value == null or length_value == null) return error.InvalidProviderState;
+    if (offset_value.? != .integer or length_value.? != .integer) return error.InvalidProviderState;
+    return .{
+        .offset = std.math.cast(usize, offset_value.?.integer) orelse return error.InvalidProviderState,
+        .length = std.math.cast(usize, length_value.?.integer) orelse return error.InvalidProviderState,
+    };
 }
 
 /// Separator-joined messages replay as their own text, without the separator.
@@ -1404,7 +1832,7 @@ fn jsonKindName(value: std.json.Value) []const u8 {
     };
 }
 
-pub fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !GatewayCompletion {
+fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !GatewayCompletion {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
 
@@ -1486,7 +1914,7 @@ pub fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !Gatew
     return output;
 }
 
-pub fn freeGatewayCompletion(alloc: std.mem.Allocator, completion: GatewayCompletion) void {
+fn freeGatewayCompletion(alloc: std.mem.Allocator, completion: GatewayCompletion) void {
     if (completion.content) |content| alloc.free(content);
     for (completion.tool_calls) |tool_call| {
         alloc.free(tool_call.id);
@@ -2107,7 +2535,8 @@ test "pending review and model requests enforce the same prompt lanes" {
         .{ .role = .system, .content = "rules", .provider_replay = .{ .source = .{ .provider = .gateway, .model = "test" }, .parts_json = "{}" } },
         .{ .role = .system, .content = "rules", .permission_feedback = true },
     };
-    for (invalid) |instruction| {
+    for (invalid, 0..) |instruction, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const request = stream_provider.RequestData{
             .model = "review-model",
             .instructions = &.{instruction},
@@ -2377,6 +2806,7 @@ test "a model that takes one system message gets the leading instructions joined
         .{ .role = .tool, .content = "ok", .tool_call_id = "call_1", .tool_name = "read_file" },
     };
     for ([_]bool{ true, false }) |single| {
+        errdefer std.debug.print("failed case: single {}\n", .{single});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .single_system_message = single }, .auto);
         defer alloc.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -2406,6 +2836,7 @@ test "Gateway request marks flagged system messages in the requested syntax only
     };
 
     for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
         const cached = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .prompt_caching = true, .cache_markers = markers }, .auto);
         defer alloc.free(cached);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cached, .{});
@@ -2436,15 +2867,33 @@ test "Gateway request marks flagged system messages in the requested syntax only
     // No syntax, or no caching request, writes no marker in any syntax.
     for ([_]model_capabilities.ResolvedProviderOptions{
         .{ .prompt_caching = true },
+        .{ .explicit_prefix_caching = true },
         .{ .cache_markers = .anthropic },
         .{ .cache_markers = .openai },
         .{ .cache_markers = .bedrock },
-    }) |options| {
+    }, 0..) |options, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, options, .auto);
         defer alloc.free(body);
         try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
         try std.testing.expect(std.mem.find(u8, body, "promptCacheBreakpoint") == null);
         try std.testing.expect(std.mem.find(u8, body, "cachePoint") == null);
+    }
+
+    // Explicit prefix caching marks flagged system messages without Gateway auto tail caching.
+    for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
+        const prefix_only = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .explicit_prefix_caching = true, .cache_markers = markers }, .auto);
+        defer alloc.free(prefix_only);
+        try std.testing.expect(std.mem.find(u8, prefix_only, "\"caching\"") == null);
+        try std.testing.expectEqual(markers == .openai, std.mem.find(u8, prefix_only, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
+        const needle = switch (markers) {
+            .anthropic => "cacheControl",
+            .openai => "promptCacheBreakpoint",
+            .bedrock => "cachePoint",
+            .none => unreachable,
+        };
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, prefix_only, needle));
     }
 }
 
@@ -2475,6 +2924,45 @@ test "tool result grouping borrows only the leading contiguous results" {
     try std.testing.expectEqual(@as(usize, 1), tool_result_prefix(messages[3..]).len);
     try std.testing.expectEqual(@as(usize, 0), tool_result_prefix(&.{}).len);
     try std.testing.expectEqualStrings("boundary", messages[2].content.?);
+}
+
+test "Gateway replay pairs each provider batch by id even when results arrive out of order" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "a", .name = "search", .arguments_json = "{}", .provider_result = "raw a" },
+        .{ .id = "b", .name = "search", .arguments_json = "{}", .provider_result = "raw b" },
+        .{ .id = "c", .name = "read_file", .arguments_json = "{}" },
+    };
+    const replay: types.ProviderReplay = .{
+        .source = .{ .provider = .gateway, .model = "test" },
+        .parts_json =
+        \\[{"type":"tool-call","toolCallId":"a"},
+        \\ {"type":"reasoning","text":"next"},{"type":"tool-call","toolCallId":"b"},
+        \\ {"type":"text","offset":0,"length":4}]
+        ,
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .assistant, .content = "read", .tool_calls = &calls, .provider_replay = replay },
+        .{ .role = .tool, .tool_call_id = "c", .tool_name = "read_file", .content = "failure", .tool_result_status = .failure },
+        .{ .role = .tool, .tool_call_id = "b", .tool_name = "search", .content = "second" },
+        .{ .role = .tool, .tool_call_id = "a", .tool_name = "search", .content = "first" },
+    };
+    const body = try buildGatewayRequestBody(alloc, "[]", &messages);
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const prompt = parsed.value.object.get("prompt").?.array.items;
+    try std.testing.expectEqual(@as(usize, 6), prompt.len);
+    for (calls, 0.., [_][]const u8{ "first", "second", "failure" }) |call, i, expected| {
+        const parts = prompt[2 * i].object.get("content").?.array.items;
+        const results = prompt[2 * i + 1].object.get("content").?.array.items;
+        try std.testing.expectEqualStrings(call.id, parts[parts.len - 1].object.get("toolCallId").?.string);
+        try std.testing.expectEqual(@as(usize, 1), results.len);
+        try std.testing.expectEqualStrings(call.id, results[0].object.get("toolCallId").?.string);
+        const output = results[0].object.get("output").?.object;
+        try std.testing.expectEqualStrings(if (i == 2) "error-text" else "text", output.get("type").?.string);
+        try std.testing.expectEqualStrings(expected, output.get("value").?.string);
+    }
 }
 
 test "gateway request serialization keeps each tool result group together" {
@@ -2529,6 +3017,65 @@ test "gateway request serialization keeps each tool result group together" {
     try std.testing.expectEqualStrings(denial, messages[4].content.?);
 }
 
+test "a model that refuses tools gets its tool history as text and still sees tool images" {
+    const alloc = std.testing.allocator;
+    const images = [_]types.ToolImage{.{ .data = @constCast("cG5n"), .mime_type = @constCast("image/png") }};
+    const denied_images = [_]types.ToolImage{.{ .data = @constCast("c2VjcmV0"), .mime_type = @constCast("image/png") }};
+    const calls = [_]ToolCall{
+        .{ .id = "call_read", .name = "read_file", .arguments_json = "{\"path\":\"logo.png\"}" },
+        .{ .id = "call_shot", .name = "screenshot", .arguments_json = "{}" },
+    };
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"policy_denied\"}}";
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Look at the logo" },
+        .{ .role = .assistant, .content = "Opening it.", .tool_calls = &calls },
+        .{ .role = .tool, .tool_call_id = "call_read", .tool_name = "read_file", .content = "Read logo.png", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .tool_call_id = "call_shot", .tool_name = "screenshot", .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &denied_images } },
+        .{ .role = .assistant, .content = "It is a red square." },
+        .{ .role = .user, .content = "What color?" },
+    };
+    try std.testing.expect(tool_result_errors.toolPermissionDenialReason(denial) != null);
+
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .tool_history_as_text = true }, .none);
+    defer alloc.free(body);
+
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool-call\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool-result\"") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const prompt = parsed.value.object.get("prompt").?.array.items;
+    // user, assistant text, results text, their image, assistant, user.
+    try std.testing.expectEqual(@as(usize, 6), prompt.len);
+    const calls_text = prompt[1].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("Opening it.\n[called read_file {\"path\":\"logo.png\"}]\n[called screenshot {}]", calls_text);
+    try std.testing.expectEqualStrings("user", prompt[2].object.get("role").?.string);
+    const results_text = prompt[2].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("[result of read_file]\nRead logo.png\n\n[result of screenshot]\n" ++ denial, results_text);
+    try std.testing.expectEqualStrings("user", prompt[3].object.get("role").?.string);
+    const image_parts = prompt[3].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), image_parts.len);
+    try std.testing.expectEqualStrings("cG5n", image_parts[1].object.get("data").?.object.get("data").?.string);
+    // The denied result's image never leaves the process.
+    try std.testing.expect(std.mem.find(u8, body, "c2VjcmV0") == null);
+}
+
+test "a long tool call keeps whole characters when its history goes as text" {
+    const alloc = std.testing.allocator;
+    var arguments: [max_text_call_arguments_bytes + 8]u8 = undefined;
+    @memset(&arguments, 'a');
+    // A two-byte character across the cut.
+    arguments[max_text_call_arguments_bytes - 1] = 0xC3;
+    arguments[max_text_call_arguments_bytes] = 0xA9;
+    const calls = [_]ToolCall{.{ .id = "call_write", .name = "write_file", .arguments_json = &arguments }};
+    const text = try toolCallsAsText(alloc, .{ .role = .assistant, .tool_calls = &calls });
+    defer alloc.free(text);
+
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expect(std.mem.endsWith(u8, text, " [arguments cut]]"));
+    try std.testing.expect(text.len < max_text_call_arguments_bytes + 48);
+}
+
 test "grouped tool results retain images and individual error status" {
     const alloc = std.testing.allocator;
     const images = [_]types.ToolImage{.{ .data = @constCast("cG5n"), .mime_type = @constCast("image/png") }};
@@ -2538,6 +3085,7 @@ test "grouped tool results retain images and individual error status" {
         .{ .id = "labels", .name = "read_labels", .arguments_json = "{}" },
     };
     for ([_]types.PersistedToolStatus{ .success, .failure }) |status| {
+        errdefer std.debug.print("failed case: {t}\n", .{status});
         const messages = [_]ChatMessage{
             .{ .role = .assistant, .tool_calls = &calls },
             .{ .role = .tool, .tool_call_id = source_id, .tool_name = "capture", .content = "capture", .tool_result_status = status, .tool_result_memory = .{ .tool_images = &images } },

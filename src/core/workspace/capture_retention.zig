@@ -178,7 +178,7 @@ pub const Config = struct {
 
 pub const EvictionReason = enum { orphan, budget };
 
-pub const Eviction = struct {
+const Eviction = struct {
     key: []const u8,
     reason: EvictionReason,
     /// Refs deleted; a ref a capture moved meanwhile stays.
@@ -1001,7 +1001,7 @@ fn readUsage(arena: Allocator, io: std.Io, path: []const u8, now_ms: i64) Alloca
         return null;
     };
     defer file.close(io);
-    const text = io_mod.readFileToEnd(arena, &file, max_usage_bytes) catch |err| switch (err) {
+    const text = io_mod.readFileToEnd(arena, &file, max_usage_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             capture_store.keepCancel(io, err);
@@ -1103,7 +1103,7 @@ fn removeStaleUsageTemps(io: std.Io, captures: []const u8, now_ms: i64) void {
             capture_store.keepCancel(io, err);
             continue;
         };
-        if (stat.mtime.toMilliseconds() > now_ms - std.time.ms_per_min) continue;
+        if (io_mod.fileAgeMs(now_ms, stat.mtime) < std.time.ms_per_min) continue;
         dir.deleteFile(io, entry.name) catch |err| {
             capture_store.keepCancel(io, err);
             continue;
@@ -1179,6 +1179,20 @@ test "capture retention evicts orphans first, then the longest unused, ties by k
     sort_utils.sort(Candidate, &items, {}, Candidate.before);
     const expected = [_][]const u8{ "d", "c", "a", "b" };
     for (expected, items) |key, item| try std.testing.expectEqualStrings(key, item.key);
+}
+
+test "capture retention takes a usage temp's far time without a panic: far past is removed, far future is kept (R3.1)" {
+    const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
+    const io = std.testing.io;
+    var captures = try testing_tmpfs.TmpfsDir.make(std.testing.allocator, io, "fx-usage-temp-mtime");
+    defer captures.deinit(std.testing.allocator, io);
+    try captures.dir.writeFile(io, .{ .sub_path = "usage.tmp-past", .data = "{" });
+    try captures.dir.writeFile(io, .{ .sub_path = "usage.tmp-future", .data = "{" });
+    try captures.setTimes(io, "usage.tmp-past", testing_tmpfs.far_past_ns);
+    try captures.setTimes(io, "usage.tmp-future", testing_tmpfs.far_future_ns);
+    removeStaleUsageTemps(io, captures.path, std.Io.Timestamp.now(io, .real).toMilliseconds());
+    try std.testing.expectError(error.FileNotFound, captures.dir.access(io, "usage.tmp-past", .{}));
+    try captures.dir.access(io, "usage.tmp-future", .{});
 }
 
 test "capture retention takes no negative or far future time from usage" {
@@ -1516,6 +1530,34 @@ fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
         }
         try std.testing.expectEqualStrings(again, try formatUsage(arena, reparsed));
     }
+}
+
+test "capture retention reads a usage file of exactly max_usage_bytes, and no more" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var profile = try TestProfile.init(arena);
+    defer profile.deinit();
+    const io = std.testing.io;
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = profile.usage, .data = try testUsageText(arena, max_usage_bytes) });
+    const usage = (try readUsage(arena, io, profile.usage, 2000)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 7), usage.total);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = profile.usage, .data = try testUsageText(arena, max_usage_bytes + 1) });
+    try std.testing.expect((try readUsage(arena, io, profile.usage, 2000)) == null);
+}
+
+/// A `usage` text of `len` bytes with no stores: its total, 7, has leading
+/// zeros that pad it to that size.
+fn testUsageText(arena: Allocator, len: usize) ![]u8 {
+    const head = "v2 ";
+    const tail = "7 1000\n";
+    const text = try arena.alloc(u8, len);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len .. len - tail.len], '0');
+    @memcpy(text[len - tail.len ..], tail);
+    return text;
 }
 
 test "capture retention rotates a journal over its limit" {

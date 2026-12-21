@@ -30,6 +30,7 @@ from scripts.pgso.pipeline import (
     emit_bitcode,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
 )
 from scripts.pgso.profile_supplement import (
     MappedProfile,
@@ -39,7 +40,7 @@ from scripts.pgso.profile_supplement import (
     merge_profile_supplement,
     verify_supplement_functions,
 )
-from scripts.pgso.runner import display_line, emit_progress, error_with_notes, hermetic_environment, run_checked
+from scripts.pgso.runner import display_line, emit_progress, error_with_notes, hermetic_environment, run_build_steps, run_checked
 from scripts.pgso.toolchain import Toolchain
 
 
@@ -117,7 +118,7 @@ BENCHMARK_PLANS = (
         workloads=(Workload("file-index-100k", ("100000", "500")),),
         # The v0.0.19 release measured this workload 11% slower than its
         # control on Linux x86_64, while other builds passed 10%. Until the
-        # cause is found (FXC-3171), it has 15%.
+        # cause is found, it has 15%.
         maximum_regression=0.15,
     ),
     BenchmarkPlan(
@@ -127,6 +128,9 @@ BENCHMARK_PLANS = (
             "core.agent.presentation.inline_render.",
             "core.output.activity_runtime.",
             "core.output.worker_status.",
+            # Notice rendering runs rowCellsEnd on every cell of every notice
+            # row; keep link_rows speed-shaped alongside transcript_blocks.
+            "core.shared.link_rows.",
             "ui.transcript.",
             "ui.render_engine.",
         ),
@@ -859,8 +863,8 @@ def build_profile_linked_benchmarks(
 ) -> dict[str, ProfileLinkedBenchmark]:
     supplement_dir = production_paths.profiles / "supplements"
     make_folder(supplement_dir, "supplement folder", parents=False, exist_ok=False)
-    linked: dict[str, ProfileLinkedBenchmark] = {}
-    for plan in BENCHMARK_PLANS:
+
+    def prepare_plan(plan: BenchmarkPlan) -> ProfileLinkedBenchmark:
         pair = build_benchmark_pair(
             toolchain,
             repo_root,
@@ -885,11 +889,19 @@ def build_profile_linked_benchmarks(
                 production_paths.logs / "supplements" / plan.selector
             ),
         )
-        linked[plan.selector] = ProfileLinkedBenchmark(
+        return ProfileLinkedBenchmark(
             pair=pair,
             supplement_path=supplement_path,
             supplement=supplement,
         )
+
+    prepared = run_build_steps(
+        tuple(lambda plan=plan: prepare_plan(plan) for plan in BENCHMARK_PLANS)
+    )
+    linked = {
+        plan.selector: item
+        for plan, item in zip(BENCHMARK_PLANS, prepared, strict=True)
+    }
     for plan in BENCHMARK_PLANS:
         merge_profile_supplement(
             toolchain,
@@ -913,8 +925,8 @@ def relink_profile_linked_benchmarks(
     expected = tuple(plan.selector for plan in BENCHMARK_PLANS)
     if set(linked_benchmarks) != set(expected):
         raise PgsoError("profile-linked benchmark set is incomplete")
-    relinked: dict[str, ProfileLinkedBenchmark] = {}
-    for plan in BENCHMARK_PLANS:
+
+    def relink_plan(plan: BenchmarkPlan) -> ProfileLinkedBenchmark:
         linked = linked_benchmarks[plan.selector]
         pair = linked.pair
         if pair.merged_profile is None:
@@ -948,20 +960,38 @@ def relink_profile_linked_benchmarks(
                 f"mapped benchmark omitted supplemented functions: "
                 f"{plan.selector}"
             )
-        apply_profile(
-            toolchain,
-            pair_paths,
-            pair.bitcode_sha256,
-            profile_path=mapped_profile_path,
-            production_flags=True,
+        benchmark_profile_names = tuple(
+            f"{plan.profile_module};{name.removeprefix('fx;')}"
+            for name in linked.supplement.function_names
         )
-        candidate = link_candidate(
-            toolchain,
-            pair_paths,
-            require_release_safe_evidence=False,
-            production_flags=True,
-        )
-        relinked[plan.selector] = dataclasses.replace(
+
+        def build_benchmark(enable_cold_pre_minsize: bool) -> pathlib.Path:
+            extra_kwargs: dict[str, object] = (
+                {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+            )
+            apply_profile(
+                toolchain,
+                pair_paths,
+                pair.bitcode_sha256,
+                profile_path=mapped_profile_path,
+                production_flags=True,
+                **extra_kwargs,
+            )
+            built_candidate = link_candidate(
+                toolchain,
+                pair_paths,
+                require_release_safe_evidence=False,
+                production_flags=True,
+            )
+            verify_supplement_functions(
+                read_text(pair_paths.profile_use_ir, "benchmark profile-use IR", errors="replace"),
+                benchmark_profile_names,
+                production_module=plan.profile_module,
+            )
+            return built_candidate
+
+        candidate = run_with_cold_pre_minsize_fallback(pair_paths, build_benchmark)
+        return dataclasses.replace(
             linked,
             pair=dataclasses.replace(
                 pair,
@@ -972,7 +1002,14 @@ def relink_profile_linked_benchmarks(
             mapped_profile_text=mapped_text,
             mapped_profile=mapped,
         )
-    return relinked
+
+    relinked_items = run_build_steps(
+        tuple(lambda plan=plan: relink_plan(plan) for plan in BENCHMARK_PLANS)
+    )
+    return {
+        plan.selector: item
+        for plan, item in zip(BENCHMARK_PLANS, relinked_items, strict=True)
+    }
 
 
 def profile_linked_benchmark_evidence(

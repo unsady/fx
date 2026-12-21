@@ -385,7 +385,7 @@ describe("provider compaction", () => {
           send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
           await answerTo(1);
           send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd, mcpServers: [] } });
-          await answerTo(2);
+          expect((await answerTo(2)).error).toBeUndefined();
           // Turn 7 compacts with the provider's block, which keeps turns 4
           // to 6, and its request after the block is refused.
           refuseTurn7 = true;
@@ -477,6 +477,81 @@ describe("provider compaction", () => {
       });
     }, 240_000);
   });
+
+  // A reply shaped like a block that its model cannot read back is not a
+  // block: the other family's block, an OpenAI block with no
+  // sealed content, or an Anthropic block whose signed text is blank. fx
+  // writes its own summary in its place, before anything is saved, and the
+  // compacted turns stay saved word for word.
+  const malformed = [
+    { family: FAMILIES.openai, reply: "other_family" },
+    { family: FAMILIES.anthropic, reply: "other_family" },
+    { family: FAMILIES.openai, reply: "no_sealed_content" },
+    { family: FAMILIES.openai, reply: "empty_sealed_content" },
+    { family: FAMILIES.anthropic, reply: "blank_text" },
+  ] as const;
+  for (const { family, reply } of malformed) {
+    test(`a ${family.name} compaction reply with ${reply.replaceAll("_", " ")} ends with fx's summary, and the session goes on`, async () => {
+      await withSession(family.model, { compaction: () => ({ kind: reply }) }, async (session, { observed, counts, edits }) => {
+        const { root, home, cwd, env, sessionId, before } = session;
+        const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
+        expect(seventh.code).toBe(0);
+        expect(counts.provider).toBe(1);
+        const conversation = conversationOf(agentRequestFor(observed, before, 7)!);
+        expect(conversation.map(blockKeyOf)).toEqual([null, null]);
+        expect(isFxSummary(conversation[0]!)).toBe(true);
+        expect(trace(root)).toContain("event=provider_block_failed");
+        expect(existsSync(compactionRecordPath(home, sessionId, "compacted-M1.txt") ?? "")).toBe(true);
+        const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
+        expect(eighth.code).toBe(0);
+        expect(conversationOf(agentRequestFor(observed, before, 8)!).map(blockKeyOf).filter((key) => key !== null)).toEqual([]);
+        expect(edits).toEqual([]);
+      });
+    }, 240_000);
+  }
+
+  // When the instructions and tools fill most of the model's room, the
+  // request passes 80% of it after a turn or two, but compaction can only
+  // shrink the conversation, so fx would compact at almost every turn. It
+  // starts when the conversation fills 80% of the room they leave.
+  test("a model whose instructions and tools fill most of its room compacts once the conversation fills its share, not at every turn", async () => {
+    const model = "xai/grok-5";
+    const shortStep = (request: { body: Body }) => ({ kind: "final" as const, text: `Turn ${Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0)} done. ${"Some detail of the answer. ".repeat(10)}` });
+    // The first request of a fresh session: almost all of it is fixed.
+    let first = 0;
+    {
+      const { root, home, cwd } = fixture(model);
+      const probe = startProviderGateway({ models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 400_000, max_tokens: 2048 }], defaultModel: model, step: shortStep, compaction: () => ({ kind: "block" }) });
+      try {
+        const env: Record<string, string> = {
+          PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root, AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+          FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+          FX_GATEWAY_BASE_URL: probe.gateway.baseUrl, FX_GATEWAY_CHAT_URL: probe.gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: probe.gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${probe.gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        expect((await ask(env, cwd, root, "probe", [], "TURN 1 Start the work.")).code).toBe(0);
+        first = Number(trace(root).match(/event=decision .*?estimated_tokens=(\d+)/)?.[1] ?? 0);
+      } finally {
+        probe.gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+    expect(first).toBeGreaterThan(1_000);
+    // 80% of the usable room sits 300 tokens above that first request, so
+    // the request passes it within two turns.
+    const usable = Math.ceil((first + 300) / 0.8);
+    await withSession(model, {
+      models: [{ id: model, type: "language", tags: ["tool-use"], context_window: usable + 2048, max_tokens: 2048 }],
+      step: shortStep,
+    }, async (session) => {
+      const { root, cwd, env, sessionId } = session;
+      for (let turn = 7; turn <= 9; turn += 1) {
+        expect((await ask(env, cwd, root, `t${turn}`, ["--resume", sessionId], `TURN ${turn} Continue.`)).code).toBe(0);
+      }
+      const commits = (trace(root).match(/event=committed/g) ?? []).length;
+      expect(commits).toBeLessThanOrEqual(1);
+    });
+  }, 240_000);
 
   // After a provider's block, GPT-6 runs at the request's own effort plus
   // the updates sent after the block, not at the effort the replaced turns
@@ -619,7 +694,7 @@ describe("provider compaction", () => {
   test("a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)", async () => {
     // Turn 7 asks for medium. Its first reply spends its output limit
     // reasoning and reports a nearly full window, so fx sends the step again
-    // at low (FXC-1415) and compacts first. The compaction request names the
+    // at low and compacts first. The compaction request names the
     // session's first effort, high, which the block saves; the resend keeps
     // its own low.
     const model = FAMILIES.openai.model;
@@ -663,7 +738,9 @@ describe("provider compaction", () => {
   test("a second GPT-6 block keeps turns with and without their own update unchanged (D106)", async () => {
     // Block 1 replaces turns 1 and 2 and keeps 3 to 5, which went out with no
     // update; turn 6 is new after it and sends `low`. A smaller context window
-    // makes turn 7 compact again, keeping turns from both kinds.
+    // makes turn 7 compact again, keeping turns from both kinds: turn 4's long
+    // reply gives it conversation to compact once the instructions and tools
+    // fill most of that window.
     const model = FAMILIES.openai.model;
     let contextWindow = 400_000;
     const { root, home, cwd } = fixture(model);
@@ -671,7 +748,7 @@ describe("provider compaction", () => {
     const started = startProviderGateway({
       models: effortModels(() => contextWindow),
       defaultModel: model,
-      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 2 ? `Turn 2 done. ${OLDER_TEXT}` : `Turn ${turnOf(request)} done.` }),
+      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 2 ? `Turn 2 done. ${OLDER_TEXT}` : turnOf(request) === 4 ? `Turn 4 done. ${"Detail of turn four. ".repeat(800)}` : `Turn ${turnOf(request)} done.` }),
       compaction: () => ({ kind: "block" }),
     });
     const { gateway, edits, observed, counts } = started;
@@ -688,7 +765,7 @@ describe("provider compaction", () => {
       expect(first.code).toBe(0);
       const sessionId: string = first.json.session_id;
       for (let turn = 2; turn <= 7; turn += 1) {
-        if (turn === 7) contextWindow = 60_000;
+        if (turn === 7) contextWindow = 45_000;
         const compact = turn >= 6 ? { FX_AUTO_COMPACT_PERCENT: "10" } : {};
         const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", "low"], `TURN ${turn} Continue.`);
         expect(next.code).toBe(0);
@@ -811,7 +888,7 @@ describe("provider compaction", () => {
         const turn = turnOf(request);
         if (turn === 3) {
           turnThreeRequests += 1;
-          if (turnThreeRequests === 1) return { kind: "tool" as const, text: "Step detail kept with its turn. ".repeat(2_000) };
+          if (turnThreeRequests === 1) return { kind: "tool" as const, text: "Step detail kept with its turn. ".repeat(2_375) };
         }
         return { kind: "final" as const, text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
       },
@@ -1136,7 +1213,7 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
-  test("a PreCompact hook that blocks the new summary a resumed session needs ends each turn before Claude gets the signed turns, and the summary runs once no hook blocks it", async () => {
+  test("[dev-experiment:hooks] a PreCompact hook that blocks the new summary a resumed session needs ends each turn before Claude gets the signed turns, and the summary runs once no hook blocks it", async () => {
     // The session of the test above: kept turns Claude signed after fx's
     // summary, so the next turn must summarize them again before it sends.
     const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-flash";
@@ -1231,7 +1308,7 @@ describe("provider compaction", () => {
   // What fx shows for it: each ESC as the four characters `\x1b` (R4.6).
   const injectedShown = "anthropic/claude-sonnet-4.6\\x1b[31mINJECTED\\x1b[0m";
 
-  test("a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
+  test("[dev-experiment:hooks] a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
     const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { root, cwd, env, sessionId } = session;
@@ -1249,7 +1326,7 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
-  test("an ACP client that takes notices gets the reason a PreCompact hook stopped the turn as an agent message", async () => {
+  test("[dev-experiment:hooks] an ACP client that takes notices gets the reason a PreCompact hook stopped the turn as an agent message", async () => {
     const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { cwd, env, sessionId } = session;
@@ -1285,7 +1362,7 @@ describe("provider compaction", () => {
         send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } } });
         await answerTo(1);
         send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd, mcpServers: [] } });
-        await answerTo(2);
+        expect((await answerTo(2)).error).toBeUndefined();
         const mark = messages.length, from = observed.length;
         send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "TURN 9 Continue." }] } });
         const answer = await answerTo(3);
@@ -1305,7 +1382,7 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
-  test.skipIf(!tmuxAvailable())("a saved model with terminal escapes shows escaped on the screen when a PreCompact hook stops the turn", async () => {
+  test.skipIf(!tmuxAvailable())("[dev-experiment:hooks] a saved model with terminal escapes shows escaped on the screen when a PreCompact hook stops the turn", async () => {
     const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { root, home, cwd, env, sessionId } = session;
@@ -1802,6 +1879,59 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test.skipIf(!tmuxAvailable())("on GPT-6, a compaction the provider refuses says so on screen before fx writes its own summary", async () => {
+    const gpt = FAMILIES.openai.model;
+    await withTerminal(gpt, { compaction: () => ({ kind: "status", status: 500 }) }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBeGreaterThanOrEqual(1);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The provider wrote no compaction block, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on GPT-6, a compaction the provider refuses as too long says the conversation is too long", async () => {
+    const gpt = FAMILIES.openai.model;
+    await withTerminal(gpt, { compaction: () => ({ kind: "overflow" }) }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBeGreaterThanOrEqual(1);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on GPT-6, overflow recovery says the conversation is too long before fx writes its own summary", async () => {
+    const gpt = FAMILIES.openai.model;
+    let refused = false;
+    // The first request of turn 7 is refused as too long; fx compacts with
+    // its own summary, since no request it could hand the provider fits.
+    const step = (request: { body: Body }) => {
+      if (!refused && lastUserText(request.body).includes("TURN 7")) {
+        refused = true;
+        return { kind: "overflow" as const };
+      }
+      return terminalStep(request);
+    };
+    await withTerminal(gpt, { step }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await runTurns(terminal, 7, 7);
+      expect(refused).toBe(true);
+      expect(counts.provider).toBe(0);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("a /compact after a switch from a waiting Claude compaction to GPT-6 notes GPT-6's saved thinking, and the next message compacts on GPT-6", async () => {
     const models = Object.values(FAMILIES).map((family) => ({ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     const claude = FAMILIES.anthropic.model, gpt = FAMILIES.openai.model;
@@ -1902,6 +2032,67 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  // A folder's rules reach the model on the tool result that reached the
+  // folder, so the request sends that result with the rules joined to it.
+  // The provider compacts what the request sent, rules included.
+  for (const model of ["openai/gpt-6.3-astra", FAMILIES.anthropic.model]) {
+    test(`${model} compacts through its provider after an older turn read a folder with its own AGENTS.md`, async () => {
+      const root = mkdtempSync(join(tmpdir(), `fx-provider-compaction-rules-${model.replace(/\W+/g, "-")}-`));
+      const home = join(root, "home"), cwd = join(home, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(join(cwd, "sub"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+      writeFileSync(join(cwd, "sub/AGENTS.md"), "# Sub rules\n\nKeep files short.\n");
+      writeFileSync(join(cwd, "sub/notes.txt"), "notes\n");
+      const { gateway, edits, observed, counts } = startProviderGateway({
+        models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
+        defaultModel: model,
+        step: (request) => {
+          const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+          if (turn === 1 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "read", path: "sub/notes.txt" };
+          return { kind: "final", text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+        },
+        compaction: () => ({ kind: "block" }),
+      });
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+        AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+        ...sanitizerOptions(),
+        FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+        FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      };
+      let passed = false;
+      try {
+        const first = await ask(env, cwd, root, "t1", [], "TURN 1 Read the notes.");
+        expect(first.code).toBe(0);
+        const sessionId: string = first.json.session_id;
+        const rulesSent = observed.find((request) => request.kind === "agent" && JSON.stringify(request.body.prompt).includes("Keep files short."));
+        expect(rulesSent).toBeDefined();
+        for (let turn = 2; turn <= 3; turn += 1) {
+          const next = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, `t${turn}`, ["--resume", sessionId], `TURN ${turn} Continue.`);
+          expect(next.code).toBe(0);
+        }
+        expect(readFileSync(join(root, "trace.log"), "utf8")).not.toContain("provider_block_failed");
+        expect(counts.fx).toBe(0);
+        const compaction = observed.find((request) => request.kind === "compaction");
+        expect(compaction).toBeDefined();
+        expect(JSON.stringify(compaction!.body.prompt)).toContain("Keep files short.");
+        const after = observed.slice(compaction!.index + 1).find((request) => request.kind === "agent")!;
+        expect(blockKeyOf(conversationOf(after.body)[0]!)).toBe(compaction!.block!);
+        expect(edits).toEqual([]);
+        passed = true;
+      } finally {
+        gateway.stop();
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else {
+          writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+          console.error(`provider compaction evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+        }
+      }
+    }, 240_000);
+  }
+
   for (const family of Object.values(FAMILIES)) {
     test(`a ${family.name} session of 30 large turns compacts at every turn and never edits what it sent`, async () => {
       const TURNS = 30;
@@ -1952,12 +2143,13 @@ describe("provider compaction", () => {
   }
 
   test("a running turn whose newest step would fit is compacted whole, with only its message after the block", async () => {
-    // At 10 % the second step crosses the threshold, and only that step fits
-    // the turns fx keeps. The provider compacts everything the request held,
-    // so no step of the turn may follow the block: the first message does.
+    // At 10 % of the room the instructions and tools leave, the second step
+    // crosses the threshold, and only that step fits the turns fx keeps. The
+    // provider compacts everything the request held, so no step of the turn
+    // may follow the block: the first message does.
     const family = FAMILIES.anthropic;
     const { root, home, cwd } = fixture(family.model);
-    const sizes = ["x".repeat(128 * 1024), "y".repeat(18 * 1024)];
+    const sizes = ["x".repeat(138 * 1024), "y".repeat(18 * 1024)];
     const { gateway, edits, observed, counts } = startProviderGateway({
       models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
       defaultModel: family.model,

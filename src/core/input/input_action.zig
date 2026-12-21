@@ -117,7 +117,7 @@ pub const RawTerminalInput = struct {
 
 /// A decoded terminal action plus the state captured when its leading Escape
 /// byte arrived. Core uses that state to preserve cancellation semantics.
-pub const DecodedTerminalAction = struct {
+const DecodedTerminalAction = struct {
     action: Action,
     composer_shortcut: ?ShortcutAction = null,
     approval_focused_edit: ?approval_decision.DraftAction = null,
@@ -150,6 +150,19 @@ pub const TerminalInputIngress = struct {
     chord: ?shortcut_rules.Chord = null,
     interrupts_pending_text: bool = false,
     replay_byte_after_routing: ?u8 = null,
+    /// Bytes the decoder dropped with no event, such as an escape sequence
+    /// that its timeout cut short. A caller that counts dropped input counts
+    /// them too (R3.8).
+    discarded: Discarded = .none,
+
+    pub const Discarded = enum {
+        none,
+        /// Every byte since the last event.
+        all,
+        /// Every byte since the last event but the one just decoded, which
+        /// starts a new sequence.
+        before_byte,
+    };
 
     pub fn setEvent(self: *TerminalInputIngress, event: TerminalInputEvent) void {
         std.debug.assert(self.event == null);

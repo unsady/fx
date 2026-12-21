@@ -20,7 +20,7 @@ from collections.abc import Sequence
 
 from scripts import unit_test_shards
 from scripts.pgso import linux
-from scripts.pgso.model import PgsoError, copy_notes
+from scripts.pgso.model import PgsoError, checked_is_file, copy_notes, write_text_replacing
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -33,7 +33,11 @@ from scripts.pgso.pipeline import (
     candidate_object_argv,
     cleanup_outlined_ir_argv,
     emit_bitcode,
+    emit_candidate_object,
     rewrite_sparse_constants,
+    run_with_outliner_suffix_fallback,
+    run_with_zeroext_i16,
+    zeroext_i16_evidence,
 )
 from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
@@ -264,28 +268,51 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
     _require_nonempty_file(paths.profile_use_bitcode, "outlined unit test bitcode")
     rewrite_sparse_constants(toolchain, paths)
     passes = {name: require_pass_applied(paths, name) for name in REQUIRED_PASSES}
-    run_checked(
-        object_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "unit-tests-object.json",
-        require_empty_stderr=True,
+    run_with_zeroext_i16(
+        toolchain,
+        paths,
+        lambda staged: run_with_outliner_suffix_fallback(
+            staged,
+            lambda enable: _link_transformed(toolchain, staged, enable_outliner_suffix=enable),
+        ),
     )
-    _require_nonempty_file(paths.profile_use_object, "unit test object")
+    zeroext = zeroext_i16_evidence(paths)["fx"]
+    if zeroext is not None:
+        passes["zeroext-i16"] = zeroext
+    return passes
+
+
+def _link_transformed(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    enable_outliner_suffix: bool = True,
+) -> None:
+    if enable_outliner_suffix and toolchain.target == linux.ARM64.TARGET and getattr(toolchain, "llvm_mc", None) is not None:
+        run_checked(
+            (str(toolchain.opt), "-S", str(paths.profile_use_bitcode), "-o", str(paths.profile_use_ir)),
+            cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "unit-tests-ir.json", require_empty_stderr=True,
+        )
+        emit_candidate_object(
+            toolchain, paths,
+            production_flags=True, enable_outliner_suffix=True,
+            obj_argv=object_argv(toolchain, paths), log_stem="unit-tests-object",
+        )
+    else:
+        run_checked(
+            object_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "unit-tests-object.json", require_empty_stderr=True,
+        )
+        _require_nonempty_file(paths.profile_use_object, "unit test object")
     link_result = run_checked(
-        link_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "link-unit-tests.json",
-        require_empty_stderr=False,
+        link_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+        log_path=paths.logs / "link-unit-tests.json", require_empty_stderr=False,
     )
     if link_result.stderr_truncated:
         raise PgsoError("unit test linker stderr exceeded the capture limit")
     check_link_stderr(link_result.stderr)
     _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
-    return passes
 
 
 def _run_once(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, int]:
@@ -371,12 +398,23 @@ def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str,
     src = repo_root / "src"
     names = unit_test_shards.test_names(src)
     files = {namespace: len(found) for namespace, found in names.items()}
+    weights_path = repo_root / "scripts" / unit_test_shards.WEIGHTS.name
+    run_seconds: dict[str, float] = {}
+    try:
+        if checked_is_file(weights_path):
+            run_seconds = unit_test_shards.read_weights(weights_path)
+    except (OSError, ValueError) as error:
+        raise PgsoError(f"could not read unit test weights {weights_path}: {error}") from error
     # The same answer `unit_test_shards check` gives CI on every pull request.
-    issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
+    issues = (
+        unit_test_shards.problems(files, count, names, run_seconds)
+        + unit_test_shards.imports_problems(src, files)
+        + (unit_test_shards.weights_problems(files, run_seconds) if run_seconds else [])
+    )
     if issues:
         detail = "; ".join(issues[:5])
         raise PgsoError(f"unit test sharding check failed: {detail}")
-    return tuple(unit_test_shards.filters(files, index - 1, count))
+    return tuple(unit_test_shards.filters(files, index - 1, count, run_seconds))
 
 
 def transformed_unit_tests(
@@ -405,4 +443,6 @@ def transformed_unit_tests(
     summary: dict[str, object] = {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
     if shard is not None:
         summary["shard"] = f"{shard[0]}/{shard[1]}"
+    # The console also carries progress messages. Give consumers a separate JSON result.
+    write_text_replacing(output_dir / "unit-summary.json", json.dumps(summary) + "\n", "unit test summary")
     return summary

@@ -20,6 +20,7 @@ const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const durable_model = @import("../shared/durable_model.zig");
 const settings_keys = @import("settings_keys.zig");
+const experiment_build = @import("experiment_build.zig");
 const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
@@ -46,7 +47,7 @@ pub const StatuslineItem = enum {
     workspace,
 };
 
-pub const StatuslineItemPatch = struct {
+const StatuslineItemPatch = struct {
     item: StatuslineItem,
     enabled: bool,
 };
@@ -59,7 +60,7 @@ pub const AllowlistResetScope = enum {
     web_fetch_domains,
 };
 
-pub const PermissionPatch = union(enum) {
+const PermissionPatch = union(enum) {
     add: struct {
         category: []const u8,
         pattern: []const u8,
@@ -83,7 +84,7 @@ pub const PermissionMutation = struct {
     patch: PermissionPatch,
 };
 
-pub const WorkspaceDirectoryPatch = union(enum) {
+const WorkspaceDirectoryPatch = union(enum) {
     add: []const u8,
     remove: []const u8,
     clear,
@@ -96,7 +97,7 @@ pub const WorkspaceDirectoryMutation = struct {
     command_line_directories: []const []const u8 = &.{},
 };
 
-pub const ProjectMcpMutation = struct {
+const ProjectMcpMutation = struct {
     workspace_root: []const u8,
     action: project_config.ProjectMcpAction,
 };
@@ -142,8 +143,22 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
+    /// `experimental.intercom`, the profile-only switch for Intercom.
+    experimental_intercom: ?bool = null,
+    /// `experimental.respond_style_short`, the profile-only switch that asks for shorter replies.
+    experimental_respond_style_short: ?bool = null,
     /// `experimental.mods`, the secret switch in `experiments.zig`.
     experimental_mods: ?bool = null,
+    /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
+    experimental_inline_tool_images: ?bool = null,
+    /// `experimental.child_cooperation`, the secret switch in `experiments.zig`.
+    experimental_child_cooperation: ?bool = null,
+    /// `experimental.remove_env_secrets`, the secret switch in `experiments.zig`.
+    experimental_remove_env_secrets: ?bool = null,
+    /// `experimental.provider_usage`, the secret switch in `experiments.zig`.
+    experimental_provider_usage: ?bool = null,
+    /// `experimental.live_steering`, the secret switch in `experiments.zig`.
+    experimental_live_steering: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -193,14 +208,21 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
+            self.experimental_intercom == null and
+            self.experimental_respond_style_short == null and
             self.experimental_mods == null and
+            self.experimental_inline_tool_images == null and
+            self.experimental_child_cooperation == null and
+            self.experimental_remove_env_secrets == null and
+            self.experimental_provider_usage == null and
+            self.experimental_live_steering == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
     }
 };
 
-pub const ToolPlacementPatch = struct {
+const ToolPlacementPatch = struct {
     /// A built-in tool that can move, `tool_placement.Tool`.
     tool: []const u8,
     /// `toolbox` or `direct`.
@@ -209,7 +231,7 @@ pub const ToolPlacementPatch = struct {
 
 /// Decides whether a whole `shortcuts` object is valid after a change. The
 /// shortcut grammar lives above this module, so the caller passes it in.
-pub const ShortcutCheck = *const fn (object: std.json.Value) bool;
+const ShortcutCheck = *const fn (object: std.json.Value) bool;
 
 pub const ShortcutPatch = struct {
     /// The chord to write, spelled canonically when the store writes it. When
@@ -227,12 +249,12 @@ pub const ShortcutPatch = struct {
     check: ShortcutCheck,
 };
 
-pub const ModelPreferencePatch = struct {
+const ModelPreferencePatch = struct {
     provider: model_provider.ProviderId,
     model: []const u8,
 };
 
-pub const SettingsScope = enum {
+const SettingsScope = enum {
     user,
     local,
 };
@@ -251,7 +273,7 @@ pub const LegacyCleanup = struct {
     }
 };
 
-pub const CommittedSettings = struct {
+const CommittedSettings = struct {
     scope: SettingsScope,
     cleanup: LegacyCleanup = .{},
     permission_rules_removed: usize = 0,
@@ -405,7 +427,7 @@ const SettingsMutation = union(enum) {
 
 /// What a tightening read-only open changed: `~/.fx` or `settings.json` let
 /// group or others write, and the open took that write access away.
-pub const Tightened = struct {
+const Tightened = struct {
     home: bool = false,
     settings: bool = false,
 
@@ -413,6 +435,10 @@ pub const Tightened = struct {
         return self.home or self.settings;
     }
 };
+
+/// The path a failed save could not use: fx's folder, the lock that keeps two saves apart, or the settings file. A
+/// failure to write the temporary file that replaces the settings file counts as the settings file.
+pub const SavePath = enum { folder, lock, file };
 
 pub const Store = struct {
     durable_home: ?io_mod.VerifiedDir,
@@ -428,6 +454,8 @@ pub const Store = struct {
     fail_parent_sync_after_rename: bool = false,
     fail_migration_snapshot: bool = false,
     last_failure_cleanup: LegacyCleanup = .{},
+    /// The path the last failed mutation could not use. A failed open is always the folder's, so the caller names it.
+    last_failed_path: SavePath = .file,
 
     fn initReadOnlyAbsent(alloc: Allocator, home_path: []const u8) !Store {
         return .{
@@ -582,6 +610,7 @@ pub const Store = struct {
     ) !CommitOutcome {
         self.last_failure_cleanup.deinit(alloc);
         self.last_failure_cleanup = .{};
+        self.last_failed_path = .file;
         const operation = mutation.operation();
         const mutation_mode = mutation.mutationMode();
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
@@ -612,10 +641,13 @@ pub const Store = struct {
             return .unchanged;
         }
 
-        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
-            error.LockBusy => return error.SettingsLockBusy,
-            error.LockUnsupported => return error.SettingsLockUnsupported,
-            else => return err,
+        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, profile_paths.settings_lock_file_name, lock_deadline_ms) catch |err| {
+            self.last_failed_path = .lock;
+            return switch (err) {
+                error.LockBusy => error.SettingsLockBusy,
+                error.LockUnsupported => error.SettingsLockUnsupported,
+                else => err,
+            };
         };
         defer lock.release();
 
@@ -666,7 +698,10 @@ pub const Store = struct {
                 alloc,
                 application.migration_fields,
                 existing,
-            ) catch return error.SettingsMigrationSnapshotFailed;
+            ) catch {
+                self.last_failed_path = .folder;
+                return error.SettingsMigrationSnapshotFailed;
+            };
             var recovery_paths_owned = recovery_paths.len > 0;
             defer if (recovery_paths_owned) freeRecoveryPaths(alloc, recovery_paths);
 
@@ -747,6 +782,10 @@ pub const Store = struct {
             } };
         }
         return error.SettingsConcurrentModification;
+    }
+
+    pub fn failedPath(self: *const Store) SavePath {
+        return self.last_failed_path;
     }
 
     pub fn takeFailureCleanup(self: *Store) LegacyCleanup {
@@ -876,7 +915,7 @@ pub const Store = struct {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
-        return .{ .bytes = try io_mod.readFileToEnd(alloc, &file, max_settings_bytes + 1) };
+        return .{ .bytes = try io_mod.readFileToEndPassingCancel(alloc, &file, max_settings_bytes + 1) };
     }
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
@@ -1022,16 +1061,37 @@ fn validateMutation(mutation: SettingsMutation) !void {
 pub const validateModel = durable_model.validate;
 
 fn validateUserPatch(patch: UserSettingsPatch) !void {
+    return validateUserPatchFor(patch, experiment_build.included);
+}
+
+fn validateUserPatchFor(patch: UserSettingsPatch, comptime include_experiments: bool) !void {
     if (patch.model_preference) |preference| try validateModel(preference.model);
     if (patch.theme) |theme| {
         const value = themes.parseValue(theme) orelse return error.InvalidSettingsFormat;
         if (value == .named and !themes.validThemeName(value.named)) return error.InvalidSettingsFormat;
     }
-    if (patch.sandbox_team) |team| {
-        if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
-    }
-    if (patch.sandbox_project) |project| {
-        if (!settings_keys.fitsText(.resource_name, project)) return error.InvalidSettingsFormat;
+    if (comptime include_experiments) {
+        if (patch.sandbox_team) |team| {
+            if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
+        }
+        if (patch.sandbox_project) |project| {
+            if (!settings_keys.fitsText(.resource_name, project)) return error.InvalidSettingsFormat;
+        }
+    } else if (patch.sandbox_team != null or
+        patch.sandbox_project != null or
+        patch.experimental_hooks != null or
+        patch.experimental_sandbox_execution != null or
+        patch.experimental_monitor != null or
+        patch.experimental_intercom != null or
+        patch.experimental_respond_style_short != null or
+        patch.experimental_mods != null or
+        patch.experimental_inline_tool_images != null or
+        patch.experimental_child_cooperation != null or
+        patch.experimental_remove_env_secrets != null or
+        patch.experimental_provider_usage != null or
+        patch.experimental_live_steering != null)
+    {
+        return error.InvalidSettingsFormat;
     }
     if (patch.max_tool_result_bytes) |bytes| {
         if (bytes < tool_result_limits.min_configured_tool_result_bytes) return error.InvalidSettingsFormat;
@@ -1049,17 +1109,16 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
         if (shortcutKeyText(shortcut, &buffer) == null) return error.InvalidSettingsFormat;
     }
     if (patch.remove) |path| {
-        if (!removablePath(path)) return error.InvalidSettingsFormat;
+        if (!removablePathFor(path, include_experiments)) return error.InvalidSettingsFormat;
     }
 }
 
-/// A plain setting `remove` may clear: a listed key that isn't a map, or one
-/// fixed child such as `status_line.context`, under either name.
-fn removablePath(any_path: []const u8) bool {
+fn removablePathFor(any_path: []const u8, comptime include_experiments: bool) bool {
+    const key_list = comptime settings_keys.keysFor(include_experiments);
     const path = settings_keys.currentPath(any_path);
-    if (settings_keys.unknownPart(path) != null) return false;
+    if (settings_keys.unknownPartFor(path, include_experiments) != null) return false;
     const dot = std.mem.findScalar(u8, path, '.');
-    const key = settings_keys.find(path[0 .. dot orelse path.len]) orelse return false;
+    const key = settings_keys.findIn(&key_list, path[0 .. dot orelse path.len]) orelse return false;
     // A map's entries are free-form; only a tool's placement is one fx sets.
     if (key.map) return tool_placement.toolOfKey(path) != null;
     return dot == null or key.children().len > 0;
@@ -1121,7 +1180,7 @@ fn removeChild(object: *std.json.ObjectMap, parent_key: []const u8, child: []con
 
 /// Longest key under `shortcuts`, in bytes. The shortcut map owns the limit;
 /// this store reads it from there.
-pub const max_shortcut_key_bytes = shortcut_rules.max_key_bytes;
+const max_shortcut_key_bytes = shortcut_rules.max_key_bytes;
 
 /// A key that names one `shortcuts` entry: printable ASCII without spaces. A
 /// dot is allowed, since a chord may be `ctrl+.`: the key is stored as one JSON
@@ -1434,6 +1493,15 @@ fn applyUserPatchToRoot(
     root: *std.json.Value,
     patch: UserSettingsPatch,
 ) !PatchApplication {
+    return applyUserPatchToRootFor(arena, root, patch, experiment_build.included);
+}
+
+fn applyUserPatchToRootFor(
+    arena: Allocator,
+    root: *std.json.Value,
+    patch: UserSettingsPatch,
+    comptime include_experiments: bool,
+) !PatchApplication {
     var application = PatchApplication{};
     if (patch.model_preference) |preference| {
         application.changed = try putModelPreference(arena, &root.object, preference) or application.changed;
@@ -1471,45 +1539,21 @@ fn applyUserPatchToRoot(
         application.changed = try putBool(arena, &prompt_history.object, "enabled", enabled) or application.changed;
     }
 
-    if (patch.experimental_hooks) |enabled| {
-        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
-            if (value.* != .object) return error.InvalidSettingsFormat;
-            break :blk value;
-        } else blk: {
-            try root.object.put(arena, "experimental", .{ .object = .empty });
-            break :blk root.object.getPtr("experimental").?;
-        };
-        application.changed = try putBool(arena, &experimental.object, "hooks", enabled) or application.changed;
-    }
-
-    if (patch.experimental_sandbox_execution) |enabled| {
-        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
-            if (value.* != .object) return error.InvalidSettingsFormat;
-            break :blk value;
-        } else blk: {
-            try root.object.put(arena, "experimental", .{ .object = .empty });
-            break :blk root.object.getPtr("experimental").?;
-        };
-        application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
-    }
-
-    for ([_]struct { name: []const u8, enabled: ?bool }{
-        .{ .name = "mods", .enabled = patch.experimental_mods },
-    }) |secret| {
-        const enabled = secret.enabled orelse continue;
-        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
-            if (value.* != .object) return error.InvalidSettingsFormat;
-            break :blk value;
-        } else blk: {
-            try root.object.put(arena, "experimental", .{ .object = .empty });
-            break :blk root.object.getPtr("experimental").?;
-        };
-        application.changed = try putBool(arena, &experimental.object, secret.name, enabled) or application.changed;
-    }
-
-    // The browser build has no monitor tool, so it writes no such setting.
-    if (comptime !host_target.is_wasm) {
-        if (patch.experimental_monitor) |enabled| {
+    if (comptime include_experiments) {
+        for ([_]struct { name: []const u8, enabled: ?bool }{
+            .{ .name = "hooks", .enabled = patch.experimental_hooks },
+            .{ .name = "intercom", .enabled = patch.experimental_intercom },
+            .{ .name = "sandbox_execution", .enabled = patch.experimental_sandbox_execution },
+            .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
+            .{ .name = "mods", .enabled = patch.experimental_mods },
+            .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
+            .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
+            .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
+            .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
+            .{ .name = "live_steering", .enabled = patch.experimental_live_steering },
+            .{ .name = "monitor", .enabled = if (host_target.is_wasm) null else patch.experimental_monitor },
+        }) |setting| {
+            const enabled = setting.enabled orelse continue;
             var experimental = if (root.object.getPtr("experimental")) |value| blk: {
                 if (value.* != .object) return error.InvalidSettingsFormat;
                 break :blk value;
@@ -1517,7 +1561,7 @@ fn applyUserPatchToRoot(
                 try root.object.put(arena, "experimental", .{ .object = .empty });
                 break :blk root.object.getPtr("experimental").?;
             };
-            application.changed = try putBool(arena, &experimental.object, "monitor", enabled) or application.changed;
+            application.changed = try putBool(arena, &experimental.object, setting.name, enabled) or application.changed;
         }
     }
 
@@ -1542,8 +1586,10 @@ fn applyUserPatchToRoot(
         }
     }
     if (patch.theme) |value| application.changed = try putString(arena, &root.object, "theme", value) or application.changed;
-    if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
-    if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
+    if (comptime include_experiments) {
+        if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
+        if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
+    }
     if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
     if (patch.rex_resume_rule) |value| application.changed = try putBool(arena, &root.object, "rex_resume_rule", value) or application.changed;
     if (patch.max_agent_steps) |value| application.changed = try putInteger(arena, &root.object, "max_agent_steps", value) or application.changed;
@@ -1566,7 +1612,7 @@ fn applyUserPatchToRoot(
     }
     if (patch.shortcut) |shortcut| application.changed = try applyShortcutPatch(arena, &root.object, shortcut) or application.changed;
     if (patch.remove) |path| application.changed = removePath(&root.object, path) or application.changed;
-    try cleanupLegacyWorkspacePreferences(arena, root, patch, &application);
+    try cleanupLegacyWorkspacePreferencesFor(arena, root, patch, &application, include_experiments);
     return application;
 }
 
@@ -1652,11 +1698,12 @@ fn removeRetiredPresentationSettings(root: *std.json.ObjectMap) bool {
     return changed;
 }
 
-fn cleanupLegacyWorkspacePreferences(
+fn cleanupLegacyWorkspacePreferencesFor(
     arena: Allocator,
     root: *std.json.Value,
     patch: UserSettingsPatch,
     application: *PatchApplication,
+    comptime include_experiments: bool,
 ) !void {
     const workspaces = root.object.getPtr("workspaces") orelse return;
     if (workspaces.* != .object) return error.InvalidSettingsFormat;
@@ -1767,7 +1814,7 @@ fn cleanupLegacyWorkspacePreferences(
         // A workspace entry can still hold the keys only fx config set writes,
         // or the one fx config unset removes. Left there, the older copy
         // would keep applying in that folder after the save reports success.
-        for (configWrittenPaths(patch)) |maybe_path| {
+        for (configWrittenPathsFor(patch, include_experiments)) |maybe_path| {
             const path = maybe_path orelse continue;
             if (removePath(&entry.value_ptr.object, path)) {
                 application.changed = true;
@@ -1789,15 +1836,15 @@ fn cleanupLegacyWorkspacePreferences(
 /// The settings paths a patch writes whose workspace copies go too, beyond the
 /// `/settings` cleanup above. `sound` copies go only for `fx config`: `/sound`
 /// keeps a workspace's sound, and its notice says that value wins there.
-fn configWrittenPaths(patch: UserSettingsPatch) [17]?[]const u8 {
+fn configWrittenPathsFor(patch: UserSettingsPatch, comptime include_experiments: bool) [17]?[]const u8 {
     const fx_config = patch.from_fx_config;
     return .{
         if (fx_config and patch.notification_turn_end != null) "sound.turn_end" else null,
         if (fx_config and patch.notification_attention_required != null) "sound.attention_required" else null,
         if (fx_config and patch.notification_max != null) "sound.max" else null,
         if (patch.theme != null) "theme" else null,
-        if (patch.sandbox_team != null) "sandbox_team" else null,
-        if (patch.sandbox_project != null) "sandbox_project" else null,
+        if (include_experiments and patch.sandbox_team != null) "sandbox_team" else null,
+        if (include_experiments and patch.sandbox_project != null) "sandbox_project" else null,
         if (patch.auto_upgrade != null) "auto_upgrade" else null,
         if (patch.rex_resume_rule != null) "rex_resume_rule" else null,
         if (patch.max_agent_steps != null) "max_agent_steps" else null,
@@ -2408,6 +2455,16 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
     }
 }
 
+test "the settings writer keeps an explicit zero step limit, a result cap, and a tool choice" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}", .{});
+    defer parsed.deinit();
+
+    const json = try serializeJson(alloc, parsed.value);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings("{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}\n", json);
+}
+
 fn validateCandidate(
     alloc: Allocator,
     bytes: []const u8,
@@ -2628,7 +2685,7 @@ fn parseBackupTimestamp(name: []const u8) ?i64 {
     return std.fmt.parseInt(i64, text[0..end], 10) catch null;
 }
 
-pub fn backupNameNewerThan(lhs: []const u8, rhs: []const u8) bool {
+fn backupNameNewerThan(lhs: []const u8, rhs: []const u8) bool {
     const lhs_sequence = parseSequence(lhs);
     const rhs_sequence = parseSequence(rhs);
     if (lhs_sequence != null and rhs_sequence != null and lhs_sequence.? != rhs_sequence.?) {
@@ -3191,6 +3248,71 @@ test "experimental user patch writes the switch and removes it on unset" {
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("hooks") == null);
     try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "experimental.respond_style_short user patch writes the boolean and removes it on unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"future\":1}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_respond_style_short = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("respond_style_short").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), experimental.get("future").?.integer);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.respond_style_short" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("respond_style_short") == null);
+    try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "experimental.intercom is saved as a JSON boolean and keeps every other setting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"theme\":\"light\",\"experimental\":{\"monitor\":true}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    for ([_]bool{ true, false }) |enabled| {
+        var outcome = try store.applyUserPatch(alloc, .{ .experimental_intercom = enabled });
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .committed);
+
+        const bytes = try store.readPrimaryForTest(alloc);
+        defer alloc.free(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("light", parsed.value.object.get("theme").?.string);
+        const experimental = parsed.value.object.get("experimental").?.object;
+        try std.testing.expectEqual(enabled, experimental.get("intercom").?.bool);
+        try std.testing.expectEqual(true, experimental.get("monitor").?.bool);
+    }
 }
 
 test "the secret experiment switches are written and unset in the experimental group" {
@@ -5384,4 +5506,47 @@ test "a set and an unset name one chord whatever its spelling" {
         .action_json = "\"/model\"",
         .check = acceptShortcuts,
     } }));
+}
+
+test "stable patches refuse experimental writes and preserve existing dev profile fields on unrelated writes" {
+    const alloc = std.testing.allocator;
+    const rejected = [_]UserSettingsPatch{
+        .{ .experimental_hooks = true },
+        .{ .experimental_sandbox_execution = true },
+        .{ .experimental_monitor = true },
+        .{ .experimental_mods = true },
+        .{ .experimental_inline_tool_images = true },
+        .{ .experimental_child_cooperation = true },
+        .{ .experimental_remove_env_secrets = true },
+        .{ .experimental_provider_usage = true },
+        .{ .experimental_live_steering = true },
+        .{ .sandbox_team = "acme" },
+        .{ .sandbox_project = "web" },
+        .{ .remove = "experimental.hooks" },
+        .{ .remove = "env_allow" },
+        .{ .remove = "sandbox_team" },
+        .{ .remove = "sandbox_project" },
+    };
+    for (rejected) |patch| {
+        try std.testing.expectError(error.InvalidSettingsFormat, validateUserPatchFor(patch, false));
+    }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        \\{"experimental":{"mods":true,"hooks":true,"sandbox_execution":true},"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web","fast_mode":false}
+    ,
+        .{},
+    );
+    const application = try applyUserPatchToRootFor(arena.allocator(), &root, .{ .fast_mode = true }, false);
+    try std.testing.expect(application.changed);
+    try std.testing.expect(root.object.get("fast_mode").?.bool);
+    try std.testing.expect(root.object.get("experimental").?.object.get("mods").?.bool);
+    try std.testing.expect(root.object.get("experimental").?.object.get("hooks").?.bool);
+    try std.testing.expect(root.object.get("experimental").?.object.get("sandbox_execution").?.bool);
+    try std.testing.expectEqualStrings("GH_TOKEN", root.object.get("env_allow").?.array.items[0].string);
+    try std.testing.expectEqualStrings("acme", root.object.get("sandbox_team").?.string);
+    try std.testing.expectEqualStrings("web", root.object.get("sandbox_project").?.string);
 }

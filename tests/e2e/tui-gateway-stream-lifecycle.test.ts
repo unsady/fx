@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { processAlive as isProcessAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -11,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,8 +20,12 @@ import {
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared-helpers";
+import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
+import { bearer, FX_LOGIN_TEAM_ID, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { signInKeyedFxLogin } from "./fx-login-store";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
@@ -33,6 +39,7 @@ import {
   contentText,
 } from "./conditional-guidance-oracle";
 import {
+  HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
@@ -56,11 +63,16 @@ import {
   turnSettled,
   shellQuote,
   rethrowUnlessNothingFound,
+  RUNNING_ROW,
+  toolRowLines,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
+import { writtenBytesHolding } from "./tape-writes";
+import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
@@ -185,7 +197,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   try {
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the child task.");
-    await waitForPath(join(workspace, "starts"));
+    await waitForPath(join(workspace, "starts"), TIMEOUT);
     // The parent's turn ends with the receipt while its subagent works.
     await session.waitForReplyAndTurnEnd("CHILD_TASK_SENT", TIMEOUT);
     const original = childState();
@@ -1260,13 +1272,14 @@ test("generated lifecycle wrapper uses POSIX sh syntax", () => {
 });
 
 function normalizedPaneText(pane: string): string {
-  return pane
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    // The links file names carry.
-    .replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+  return withoutEscapes(pane)
     .replace(/\s+/g, " ")
     .trim();
 }
+
+test("normalizedPaneText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(normalizedPaneText(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n  pa05`)).toBe("pa01pa02pa03pa04 pa05");
+});
 
 function countOccurrences(value: string, needle: string): number {
   if (needle.length === 0) throw new Error("needle must not be empty");
@@ -1384,7 +1397,7 @@ function readDelayedMcpCalls(path: string): Array<{ arguments: unknown }> {
     .map((line) => JSON.parse(line) as { arguments: unknown });
 }
 
-function assertThinkingFramesShowSubmittedPrompt(
+function assertTurnRowFramesShowSubmittedPrompt(
   framesRoot: string,
   submittedPrompt: string,
 ) {
@@ -1392,40 +1405,38 @@ function assertThinkingFramesShowSubmittedPrompt(
   const frameNames = readdirSync(frameDir)
     .filter((name) => name.endsWith(".grid.txt"))
     .sort();
-  let thinkingFrameCount = 0;
+  let turnRowFrameCount = 0;
 
   for (const frameName of frameNames) {
     const frame = readFileSync(join(frameDir, frameName), "utf8");
     const rows = frame.split(/\r?\n/);
-    const thinkingRow = rows.findIndex((row) => row.includes("Thinking"));
-    if (thinkingRow < 0) continue;
-    thinkingFrameCount += 1;
+    const turnRow = rows.findIndex((row) => row.includes("Working"));
+    if (turnRow < 0) continue;
+    turnRowFrameCount += 1;
 
     const submittedPromptVisible = rows.some((row, rowIndex) =>
-      rowIndex < thinkingRow && row.includes(submittedPrompt)
+      rowIndex < turnRow && row.includes(submittedPrompt)
     );
     if (!submittedPromptVisible) {
       throw new Error(
-        `${frameName} shows Thinking before submitted prompt card:\n${frame}`,
+        `${frameName} shows Working before submitted prompt card:\n${frame}`,
       );
     }
   }
 
-  expect(thinkingFrameCount).toBeGreaterThan(0);
+  expect(turnRowFrameCount).toBeGreaterThan(0);
 }
 
-function assertFirstPostEnterOutputShowsSubmittedPrompt(
+async function assertFirstPaintAfterEnterShowsSubmittedPrompt(
   tapePath: string,
   submittedPrompt: string,
 ) {
-  const frames = readTapeFrames(tapePath);
+  const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
 
-  const firstOutput = frames
-    .slice(enterIndex + 1)
-    .find((frame) => frame.kind === 1);
-  expect(firstOutput).toBeDefined();
-  expect(firstOutput!.payload.includes(Buffer.from(submittedPrompt))).toBe(true);
+  const firstPaint = firstPaintAfter(frames, enterIndex);
+  expect(firstPaint).not.toBeNull();
+  expect(firstPaint!.bytes.includes(Buffer.from(submittedPrompt))).toBe(true);
 }
 
 // Runs `fx replay` on a tape and returns its output. When the replay fails,
@@ -1471,10 +1482,11 @@ function findEnterAfterSubmittedPrompt(
 }
 
 // The tape once it holds the Enter that submitted `submittedPrompt` and the
-// first output after it: fx can read the Enter after the test sends it, and
-// it records output just after it writes it. fx is still writing the tape,
-// so a last frame cut short is left out, as `fx replay` does.
-async function waitForTapeOutputAfterEnter(
+// whole first frame after it: fx can read the Enter after the test sends it,
+// it records output just after it writes it, and the terminal can take one
+// frame in two writes. fx is still writing the tape, so a last frame cut
+// short is left out, as `fx replay` does.
+async function waitForTapePaintAfterEnter(
   tapePath: string,
   submittedPrompt: string,
 ): Promise<ReturnType<typeof readTapeFrames>> {
@@ -1483,33 +1495,33 @@ async function waitForTapeOutputAfterEnter(
     frames = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
     const { promptInputIndex, enterIndex } = submittedPromptInputFrames(frames, submittedPrompt);
     return promptInputIndex >= 0 && enterIndex > promptInputIndex &&
-      frames.slice(enterIndex + 1).some((frame) => frame.kind === 1);
-  }, "tape output after the Enter that submitted the prompt");
+      firstPaintAfter(frames, enterIndex) !== null;
+  }, "tape paint after the Enter that submitted the prompt");
   return frames;
 }
 
-function assertSubmittedPromptRowStaysStableAfterEnter(
+async function assertSubmittedPromptRowStaysStableAfterEnter(
   tapePath: string,
   framesRoot: string,
   submittedPrompt: string,
 ) {
-  const frames = readTapeFrames(tapePath);
+  const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
-  const firstOutput = frames.slice(enterIndex + 1).find((frame) => frame.kind === 1);
-  expect(firstOutput).toBeDefined();
+  const firstPaint = firstPaintAfter(frames, enterIndex);
+  expect(firstPaint).not.toBeNull();
   const gridDir = join(framesRoot, "frames");
   const frameNames = readdirSync(gridDir)
     .filter((name) => name.endsWith(".grid.txt"))
     .sort();
   const firstGrid = readFileSync(
-    join(gridDir, `${String(firstOutput!.index).padStart(4, "0")}.grid.txt`),
+    join(gridDir, `${String(firstPaint!.last.index).padStart(4, "0")}.grid.txt`),
     "utf8",
   );
-  const thinkingGrid = frameNames
-    .filter((name) => Number.parseInt(name, 10) > firstOutput!.index)
+  const turnGrid = frameNames
+    .filter((name) => Number.parseInt(name, 10) > firstPaint!.last.index)
     .map((name) => readFileSync(join(gridDir, name), "utf8"))
-    .find((grid) => grid.includes("Thinking"));
-  expect(thinkingGrid).toBeDefined();
+    .find((grid) => grid.includes("Working"));
+  expect(turnGrid).toBeDefined();
 
   const promptRow = (grid: string) => {
     const row = grid.split(/\r?\n/).findIndex((line) =>
@@ -1518,7 +1530,7 @@ function assertSubmittedPromptRowStaysStableAfterEnter(
     expect(row).toBeGreaterThanOrEqual(0);
     return row;
   };
-  expect(promptRow(thinkingGrid!)).toBe(
+  expect(promptRow(turnGrid!)).toBe(
     promptRow(firstGrid),
   );
 }
@@ -1569,15 +1581,6 @@ async function waitForOnlyChildPid(
     await Bun.sleep(25);
   }
   throw new Error(`timed out waiting for one child of wrapper ${parentPid}`);
-}
-
-async function waitForPath(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
-  }
-  throw new Error(`timed out waiting for artifact ${path}`);
 }
 
 async function waitForPaneOrDone(
@@ -1736,7 +1739,7 @@ async function runCanonicalLifecycleFixture(
   });
 
   await session.waitForComposer(TIMEOUT);
-  await waitForPath(join(artifacts, "wrapper.pid"));
+  await waitForPath(join(artifacts, "wrapper.pid"), TIMEOUT);
   const wrapperPid = Number.parseInt(
     readTrimmed(join(artifacts, "wrapper.pid")),
     10,
@@ -1779,7 +1782,7 @@ async function runCanonicalLifecycleFixture(
     reachedFinal = settled.matched;
     if (reachedFinal) {
       await session.sendText("/help");
-      const help = await waitForPaneOrDone(session, "Commands 44", donePath);
+      const help = await waitForPaneOrDone(session, `Commands ${HELP_COMMAND_COUNT}`, donePath);
       helpVisible = help.matched;
       requestCountAfterHelp = queuedGateway.requests.length;
       if (helpVisible) {
@@ -1790,7 +1793,7 @@ async function runCanonicalLifecycleFixture(
     }
   }
 
-  await waitForPath(donePath);
+  await waitForPath(donePath, TIMEOUT);
   const pane = await session.capturePane();
   const childStatus = Number.parseInt(
     readTrimmed(join(artifacts, "child.status")),
@@ -1878,12 +1881,17 @@ async function launchRouteRecoveryTui(
     models?: FakeGatewayOptions["models"];
     settings?: Record<string, unknown>;
     cmd?: string;
+    /// Trace scopes fx writes to the returned `tracePath`.
+    traceScopes?: string;
+    width?: number;
+    height?: number;
   } = {},
 ) {
   root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   const home = join(root, "home");
   const workspacePath = join(root, "workspace");
   const stderrPath = join(root, "stderr.log");
+  const tracePath = join(root, "trace.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspacePath, { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(options.settings ?? {}));
@@ -1898,8 +1906,8 @@ async function launchRouteRecoveryTui(
   session = await TmuxSession.create({
     cmd: options.cmd,
     cwd: workspace,
-    width: 72,
-    height: 24,
+    width: options.width ?? 72,
+    height: options.height ?? 24,
     minimumHistoryLines: 200,
     stderrPath,
     env: {
@@ -1913,10 +1921,11 @@ async function launchRouteRecoveryTui(
       FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
       FX_MODEL: model,
+      ...(options.traceScopes ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: options.traceScopes } : {}),
     },
   });
   await session.waitForComposer(TIMEOUT);
-  return { queuedGateway, stderrPath };
+  return { queuedGateway, stderrPath, tracePath };
 }
 
 type HeldRead = { started: boolean; heartbeats: number; release?: () => void };
@@ -1961,6 +1970,83 @@ function heldReadResponse(
   );
 }
 
+/// The cursor's visibility after the last paint that drew `draft`: the last
+/// `ESC[?25h` or `ESC[?25l` from that draw to the next paint's start, or null
+/// when no paint drew it. It reads `text`, fx's stdout writes joined, one
+/// character for each byte, so a draft or a marker that two writes split reads
+/// whole.
+function cursorAfterLastDraw(text: string, draft: string): "h" | "l" | null {
+  const drawn = text.lastIndexOf(Buffer.from(draft, "utf8").toString("binary"));
+  if (drawn < 0) return null;
+  const nextPaint = text.indexOf("\x1b[?2026h", drawn);
+  const shown = [...text.slice(drawn, nextPaint < 0 ? text.length : nextPaint).matchAll(/\x1b\[\?25([hl])/g)];
+  return (shown.at(-1)?.[1] as "h" | "l" | undefined) ?? null;
+}
+
+test("the cursor check after a typed draft reads a paint that two writes split", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-draft-cursor-joined-"));
+  try {
+    const draw = (cursor: "h" | "l") => `\x1b[?2026h\x1b[?25l┃ my draft\x1b[?2026l\x1b[?25${cursor}`;
+    // A later paint that draws no draft hides the cursor; it does not count.
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[?25lWorking\x1b[?2026l" };
+    for (const cursor of ["h", "l"] as const) {
+      const paint = Buffer.from(draw(cursor), "utf8").toString("binary");
+      for (let cut = 1; cut < paint.length; cut += 1) {
+        const tapePath = join(dir, `${cursor}-${cut}.fxtape`);
+        writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]));
+        expect({ cut, cursor: cursorAfterLastDraw(joinStdout(readTapeFrames(tapePath)).text, "my draft") }).toEqual({ cut, cursor });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A paint that the terminal takes in two writes shows only its start in the
+// first write after an Enter: a check of that write alone would miss a text in
+// the rest, and a check that a text is absent would pass.
+test("the first paint after Enter is read across the writes that split it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-first-paint-joined-"));
+  try {
+    const read = (name: string, frames: { kind: number; payload: string }[]) => {
+      const tapePath = join(dir, `${name}.fxtape`);
+      writeFileSync(tapePath, tapeBytes(frames));
+      return readTapeFrames(tapePath);
+    };
+    const enter = { kind: 2, payload: "\r" };
+    const paint = Buffer.from("\x1b[?2026h\x1b[?25l┃ SUBMITTED\r\n● Thinking\x1b[?2026l\x1b[?25h", "utf8").toString("binary");
+    // The first paint stops at its FRAME_END, before the cursor is shown.
+    const frameEnd = paint.indexOf(FRAME_END) + FRAME_END.length;
+    const painted = paint.slice(0, frameEnd);
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[?25lWorking\x1b[?2026l" };
+    const firstWriteMissed: number[] = [];
+    for (let cut = 1; cut < paint.length; cut += 1) {
+      const frames = read(`split-${cut}`, [enter, { kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]);
+      const first = firstPaintAfter(frames, 0);
+      expect({ cut, bytes: first?.bytes.toString("binary"), last: first?.last.index }).toEqual({ cut, bytes: painted, last: frames[cut < frameEnd ? 2 : 1]!.index });
+      const firstWrite = frames.slice(1).find((frame) => frame.kind === 1)!.payload;
+      if (!firstWrite.includes("SUBMITTED") || !firstWrite.includes("Thinking")) firstWriteMissed.push(cut);
+    }
+    // The old read missed the prompt or "Thinking" at every cut before the
+    // end of "Thinking".
+    const thinkingEnd = paint.indexOf("Thinking") + "Thinking".length;
+    expect(firstWriteMissed).toEqual(Array.from({ length: thinkingEnd - 1 }, (_, index) => index + 1));
+
+    // The rest of a frame begun before the Enter is not the first paint after it.
+    const before = "\x1b[?2026h\x1b[?25l> SUBMITTED draft\x1b[?2026l";
+    for (let cut = 1; cut < before.length; cut += 1) {
+      const frames = read(`before-${cut}`, [{ kind: 1, payload: before.slice(0, cut) }, enter, { kind: 1, payload: before.slice(cut) }, { kind: 1, payload: paint }]);
+      const first = firstPaintAfter(frames, 1);
+      expect({ cut, bytes: first?.bytes.toString("binary"), last: first?.last.index }).toEqual({ cut, bytes: painted, last: frames[3]!.index });
+    }
+
+    // A frame that has not ended is no paint yet.
+    expect(firstPaintAfter(read("unfinished", [enter, { kind: 1, payload: paint.slice(0, frameEnd - 1) }]), 0)).toBeNull();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test("autonomous retry settles a streamed tool start and permits a later prompt", async () => {
     const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
@@ -1993,6 +2079,58 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
+
+  // An attempt that streamed a tool call and failed runs none of its calls, so the turn leaves the tools phase
+  // before it waits to send the request again: a steer during the wait joins the resend in place, and a steer during
+  // the resend's reply cuts that reply short.
+  test("a steer during the wait after a failed tool-call attempt joins the resend, and a steer during the resend cuts it short", async () => {
+    const waitSteer = "STEER_DURING_RETRY_WAIT";
+    const replySteer = "STEER_DURING_RESEND_REPLY";
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const encoder = new TextEncoder();
+    const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui("fx-tui-retry-steer-", [
+      () => new Response(
+        'data: {"type":"tool-input-start","id":"lost-read","toolName":"read_file"}\n\n' +
+        'data: {"type":"tool-input-delta","id":"lost-read","delta":"{\\"path\\":\\"notes"}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+      () => retryAfterUnavailable(4),
+      () => new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "resend", delta: "RESEND_STREAMING\n" })}\n\n`));
+          await released;
+          // fx cut this reply short and closed the stream already.
+          try { controller.close(); } catch {}
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+      () => fakeGatewayFinalText("RESEND_STEERED_DONE"),
+    ], { traceScopes: "agent,worker" });
+    const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+    try {
+      await session!.sendText("Read the notes.");
+      // The wait after the 503, not the one after the cut-off stream.
+      await session!.waitForText(/retrying in \ds \(try 3\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      await session!.sendText(waitSteer);
+      // The steer joins the request during its wait, and the module keeps the provider's wait.
+      await waitForCondition(() => traced("steering_joined_retry_wait"), "the steer joining the wait");
+      await waitForCondition(() => queuedGateway.requests.length === 3, "the resend with the steer");
+      expect(queuedGateway.requests[2]!.body).toContain("<user_steering>");
+      expect(queuedGateway.requests[2]!.body).toContain(waitSteer);
+
+      await session!.waitForText("RESEND_STREAMING", TIMEOUT);
+      await session!.sendText(replySteer);
+      await session!.waitForReplyAndTurnEnd("RESEND_STEERED_DONE", TIMEOUT);
+    } finally {
+      release();
+    }
+    expect(queuedGateway.requests).toHaveLength(4);
+    expect(queuedGateway.requests[3]!.body).toContain("<user_steering>");
+    expect(queuedGateway.requests[3]!.body).toContain(replySteer);
+    expect(traced("steering_deferred_to_next_turn")).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
 
   test("a reply whose limit ran out before a cut-off tool call is asked for again in smaller steps and the turn finishes", async () => {
     const sentinel = "cut-call-ran.txt";
@@ -2103,6 +2241,65 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     }, TIMEOUT * 2);
   }
+
+  test("/trace names a refusal's words and the cause that ended it without a resend", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refusal-trace-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    // The provider refuses inside a stream that started with status 200.
+    const refusal = fakeGatewaySse([
+      { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+      { type: "finish", finishReason: { unified: "error" } },
+    ]);
+    const queuedGateway = startFakeGateway([refusal], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = queuedGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refusal-trace-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Review this code.");
+    await session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes(`The provider refused the request to ${MODEL}.`), TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(1);
+
+    // The refused prompt comes back to the composer; clear it before the command.
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/trace");
+    const report = await waitForNewTraceReport(root);
+    const failed = report.all("failed_network_call");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.status).toBe(200);
+    expect(failed[0]!.outcome).toBe("provider_failure");
+    expect(failed[0]!.failure_cause).toBe("non_retryable");
+    expect(String(failed[0]!.gateway_error).startsWith("cyber_policy: This content was flagged for possible cybersecurity risk.")).toBe(true);
+    expect(String(failed[0]!.gateway_error)).not.toContain("fake-refusal-trace-key");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
 
   test("two empty replies that stop for another reason show the stop and its reason instead of Done.", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-empty-other-")));
@@ -2303,6 +2500,632 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT);
+
+  test("a retry after the request without its new image was refused too sends the image again and keeps it", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-retry-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "pixel.png"), solidPng(4, 4));
+
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    // The provider refuses the turn's second and third requests for a reason
+    // that is not the image: with the image, and again without it.
+    const refusal = () => new Response(
+      JSON.stringify({ error: { message: "The service refused this request for now.", type: "invalid_request_error" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    let completions = 0;
+    const answers: FakeGatewayResponse[] = [
+      fakeGatewayToolCall("read_png", "read_file", { path: "pixel.png" }),
+      refusal(),
+      refusal(),
+      fakeGatewayFinalText("RETRY_TURN_DONE"),
+      fakeGatewayFinalText("CONTINUE_TURN_DONE"),
+    ];
+    const refusingGateway = startDynamicFakeGateway(async (body) => {
+      completions += 1;
+      const next = answers.shift();
+      if (!next) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? await next(body) : next;
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    gateway = refusingGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-retry-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: refusingGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusingGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    // A prompt that names the file would attach it too; the tool reads it.
+    await session.sendText("Look at the image in this folder.");
+    await session.waitForText("The provider rejected this request", TIMEOUT);
+    expect(completions).toBe(3);
+    const requests = refusingGateway.requests.map((request) => request.body);
+    expect(requests.map(pngsIn)).toEqual([0, 1, 0]);
+
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("RETRY_TURN_DONE", TIMEOUT);
+    // The resend without the image was refused too, so the image was not the
+    // cause: the retry sends it again, with no note in its place.
+    const retry = refusingGateway.requests[3]!.body;
+    expect(pngsIn(retry)).toBe(1);
+    expect(retry).not.toContain("not sent: the provider refused a request that carried it.");
+
+    await session.sendText("continue");
+    await session.waitForReplyAndTurnEnd("CONTINUE_TURN_DONE", TIMEOUT);
+    const later = refusingGateway.requests[4]!.body;
+    expect(pngsIn(later)).toBe(1);
+    expect(later).not.toContain("not sent: the provider refused a request that carried it.");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a model the person picks for a waiting subagent retries its own size refusal with fewer images", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-size-switch-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    // Large enough that leaving out one image meets a lowered size limit.
+    writeFileSync(join(workspace, "a.png"), paddedPng(solidPng(4, 4), 200_000));
+    writeFileSync(join(workspace, "b.png"), paddedPng(solidPng(4, 4), 200_000));
+
+    const picked = "openai/gpt-5-mini";
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    const refuse = (status: number, message: string) => new Response(
+      JSON.stringify({ error: { message, type: "invalid_request_error" } }),
+      { status, headers: { "content-type": "application/json" } },
+    );
+    // The first model refuses every child request that carries an image as
+    // too large, and the one without images for another reason, so the child
+    // waits for the person. The picked model takes one image, not two.
+    let sizeGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childCalls: Array<{ model: string | null; pngs: number }> = [];
+    sizeGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("SIZE_MAIN_DONE");
+      if (!body.includes("SIZE_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "sizer", message: "SIZE_CHILD_TASK: look at a.png and b.png" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (!body.includes('"read_a"')) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "read_a", toolName: "read_file", input: { path: "a.png" } },
+          { type: "tool-call", toolCallId: "read_b", toolName: "read_file", input: { path: "b.png" } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      const model = sizeGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      const pngs = pngsIn(body);
+      childCalls.push({ model, pngs });
+      if (model !== picked) return pngs > 0 ? refuse(413, "Request entity too large.") : refuse(400, "The service refused this request for now.");
+      if (pngs > 1) return refuse(413, "Request entity too large.");
+      return fakeGatewayFinalText("SIZE_CHILD_DONE");
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] },
+        { id: picked, type: "language", tags: ["tool-use", "vision", "file-input"] },
+      ],
+    });
+    gateway = sizeGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-size-switch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: sizeGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: sizeGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: sizeGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${sizeGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to look at the images.");
+    const card = await session.waitForPane(
+      (pane) => childCalls.length === 3 && pane.includes("sizer: The provider rejected this request") && pane.includes("Change model"),
+      TIMEOUT,
+    );
+    // Each size refusal left out one more image, down to none.
+    expect(childCalls).toEqual([{ model: MODEL, pngs: 2 }, { model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
+    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Change model"));
+    if (!option) throw new Error(`no Change model option in:\n${card}`);
+    await session.sendKeys(option[1]);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ /model"), TIMEOUT);
+    await session.sendLiteral(picked);
+    await session.sendKeys("Enter");
+    // The child either answers on the picked model, or waits on the card again.
+    await session.waitForPane(
+      (pane) => childCalls.length >= 5 || (childCalls.length === 4 && pane.includes("sizer: The provider rejected this request")),
+      TIMEOUT,
+    );
+    // The picked model starts with both images, and its own size refusal
+    // leaves out one: the first model's refusals bind only that model.
+    expect(childCalls.slice(3)).toEqual([{ model: picked, pngs: 2 }, { model: picked, pngs: 1 }]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 2);
+
+  test("a model the person picks for a waiting subagent gets its own resend without a refused image", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-switch-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "pixel.png"), solidPng(4, 4));
+
+    const picked = "openai/gpt-5-mini";
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    const refusal = () => new Response(
+      JSON.stringify({ error: { message: "The service refused this request for now.", type: "invalid_request_error" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    // Each model refuses the child's requests that carry the image. The first
+    // model also refuses the one without it, so the child waits for the
+    // person; the model they pick answers once the image is left out.
+    let switchGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childCalls: Array<{ model: string | null; pngs: number }> = [];
+    switchGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("SWITCH_MAIN_DONE");
+      if (!body.includes("SWITCH_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "refuser", message: "SWITCH_CHILD_TASK: look at pixel.png" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (!body.includes('"read_png"')) return fakeGatewayToolCall("read_png", "read_file", { path: "pixel.png" });
+      const model = switchGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      childCalls.push({ model, pngs: pngsIn(body) });
+      if (pngsIn(body) > 0 || model !== picked) return refusal();
+      return fakeGatewayFinalText("SWITCH_CHILD_DONE");
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] },
+        { id: picked, type: "language", tags: ["tool-use", "vision", "file-input"] },
+      ],
+    });
+    gateway = switchGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-switch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: switchGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${switchGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to look at the image.");
+    const card = await session.waitForPane(
+      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      TIMEOUT,
+    );
+    expect(childCalls).toEqual([{ model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
+    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Change model"));
+    if (!option) throw new Error(`no Change model option in:\n${card}`);
+    await session.sendKeys(option[1]);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ /model"), TIMEOUT);
+    await session.sendLiteral(picked);
+    await session.sendKeys("Enter");
+    // The child either answers on the picked model, or waits on the card again.
+    await session.waitForPane(
+      (pane) => childCalls.length >= 4 || (childCalls.length === 3 && pane.includes("refuser: The provider rejected this request")),
+      TIMEOUT,
+    );
+    // The picked model refused the image too, and got its own resend without it.
+    expect(childCalls).toEqual([
+      { model: MODEL, pngs: 1 },
+      { model: MODEL, pngs: 0 },
+      { model: picked, pngs: 1 },
+      { model: picked, pngs: 0 },
+    ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a subagent the provider refuses tells its parent the provider's words, not agent_turn_failed", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-child-refusal-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    // The child's only request is refused inside a stream with status 200.
+    let report: string | undefined;
+    let childRequests = 0;
+    const refusalGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent failed")) {
+        report = body;
+        return fakeGatewayFinalText("REFUSAL_MAIN_DONE");
+      }
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("REFUSAL_SENT");
+      if (body.includes("REFUSAL_CHILD_TASK")) {
+        childRequests++;
+        return fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "main_call_1",
+          toolName: "subagent",
+          input: { request: { action: "message", agent: "reviewer", message: "REFUSAL_CHILD_TASK: review the code" } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = refusalGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-child-refusal-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: refusalGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusalGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to review the code.");
+    await session.waitForReplyAndTurnEnd("REFUSAL_MAIN_DONE", TIMEOUT);
+    expect(childRequests).toBe(1);
+    // The parent's model reads the provider's words in the subagent's result.
+    expect(report).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    expect(report).not.toContain("agent_turn_failed");
+    // The person sees them on the subagent's failed line too.
+    const scrollback = (await session.captureFullScrollback()).replace(/\s+/g, " ");
+    expect(scrollback).toContain("reviewer failed");
+    expect(scrollback).toContain("cyber_policy: This content was flagged");
+    expect(scrollback).not.toContain("agent_turn_failed");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a model the person picks for a subagent past the content filter's resends answers on that model", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-filter-switch-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    const picked = "openai/gpt-5-mini";
+    // The first model's every reply to the child is blocked, so after three
+    // resends the child waits for the person; the model they pick answers.
+    let filterGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childModels: Array<string | null> = [];
+    filterGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("FILTER_MAIN_DONE");
+      if (!body.includes("FILTER_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "filtered", message: "FILTER_CHILD_TASK: say hello" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      const model = filterGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      childModels.push(model);
+      if (model !== picked) return fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+      return fakeGatewayFinalText("FILTER_CHILD_DONE");
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use"] },
+        { id: picked, type: "language", tags: ["tool-use"] },
+      ],
+    });
+    gateway = filterGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-filter-switch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: filterGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: filterGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: filterGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${filterGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to say hello.");
+    const card = await session.waitForPane(
+      (pane) => childModels.length === 4 && pane.includes("filtered: Blocked by the content filter") && pane.includes("Open filtered's screen"),
+      TIMEOUT,
+    );
+    // The card offers no model change for a block, so the person opens the
+    // subagent's screen and types the model there.
+    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Open filtered's screen"));
+    if (!option) throw new Error(`no Open screen option in:\n${card}`);
+    await session.sendKeys(option[1]);
+    await session.waitForPane((pane) => pane.includes("Blocked by the content filter") && !pane.includes("Open filtered's screen"), TIMEOUT);
+    await session.sendText(`/model ${picked}`);
+    await session.waitForPane(() => childModels.length >= 5, TIMEOUT);
+    // The request the filter blocked went out again on the picked model.
+    expect(childModels).toEqual([MODEL, MODEL, MODEL, MODEL, picked]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a waiting subagent switched back to a model that had its resend without a refused image gets no second one", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-switch-back-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "pixel.png"), solidPng(4, 4));
+
+    const picked = "openai/gpt-5-mini";
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    const refusal = () => new Response(
+      JSON.stringify({ error: { message: "The service refused this request for now.", type: "invalid_request_error" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    // Each model refuses every request of the child's, so the child waits
+    // for the person after each model's resend without the image.
+    let switchGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childCalls: Array<{ model: string | null; pngs: number }> = [];
+    switchGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("SWITCH_MAIN_DONE");
+      if (!body.includes("SWITCH_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "refuser", message: "SWITCH_CHILD_TASK: look at pixel.png" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (!body.includes('"read_png"')) return fakeGatewayToolCall("read_png", "read_file", { path: "pixel.png" });
+      const model = switchGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      childCalls.push({ model, pngs: pngsIn(body) });
+      return refusal();
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] },
+        { id: picked, type: "language", tags: ["tool-use", "vision", "file-input"] },
+      ],
+    });
+    gateway = switchGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-switch-back-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: switchGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${switchGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to look at the image.");
+    const onCard = (calls: number) => (pane: string) =>
+      childCalls.length === calls && pane.includes("refuser: The provider rejected this request") && pane.includes("Change model");
+    const pick = async (card: string, model: string) => {
+      const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+        .find((match) => match?.[2].includes("Change model"));
+      if (!option) throw new Error(`no Change model option in:\n${card}`);
+      await session!.sendKeys(option[1]);
+      await session!.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ /model"), TIMEOUT);
+      await session!.sendLiteral(model);
+      await session!.sendKeys("Enter");
+    };
+    await pick(await session.waitForPane(onCard(2), TIMEOUT), picked);
+    await pick(await session.waitForPane(onCard(4), TIMEOUT), MODEL);
+    // Back on the first model, which already had its resend without the
+    // image in this step, the refusal goes to the card, or a resend comes.
+    await session.waitForPane((pane) => childCalls.length >= 6 || onCard(5)(pane), TIMEOUT);
+    expect(childCalls).toEqual([
+      { model: MODEL, pngs: 1 },
+      { model: MODEL, pngs: 0 },
+      { model: picked, pngs: 1 },
+      { model: picked, pngs: 0 },
+      { model: MODEL, pngs: 1 },
+    ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 2);
+
+  test("a gif the provider refuses breaks no later turn of the session", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-gif-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "bug528.gif"), solidGif(64, 48, [0, 1, 2, 3]));
+
+    // A provider that takes no GIF refuses every request that carries one,
+    // as the one that refused an animated GIF did, turn after turn.
+    const gifsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/gif").length;
+    let refusals = 0;
+    const answers: FakeGatewayResponse[] = [
+      fakeGatewayToolCall("read_gif", "read_file", { path: "bug528.gif" }),
+      fakeGatewayFinalText("GIF_TURN_DONE"),
+      fakeGatewayFinalText("CONTINUE_TURN_DONE"),
+    ];
+    const refusingGateway = startDynamicFakeGateway(async (body) => {
+      if (gifsIn(body) > 0) {
+        refusals += 1;
+        return new Response(
+          JSON.stringify({ error: { message: "Unsupported image type: image/gif", type: "invalid_request_error" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      const next = answers.shift();
+      if (!next) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? await next(body) : next;
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    gateway = refusingGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-gif-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: refusingGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusingGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    // A prompt that names the file would attach it too; the tool reads it.
+    await session.sendText("Look at the gif in this folder.");
+    await session.waitForReplyAndTurnEnd("GIF_TURN_DONE", TIMEOUT);
+    expect(refusals).toBe(1);
+    await session.waitForText("The provider refused a request with 1 new image, so fx sent it again without the image.", TIMEOUT);
+
+    await session.sendText("continue");
+    await session.waitForReplyAndTurnEnd("CONTINUE_TURN_DONE", TIMEOUT);
+    // The later turn leaves the refused image out, so nothing is refused again.
+    expect(refusals).toBe(1);
+    const last = refusingGateway.requests.at(-1)!.body;
+    expect(gifsIn(last)).toBe(0);
+    expect(last).toContain("not sent: the provider refused a request that carried it.");
+
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("The provider rejected this request");
+    expect(scrollback).not.toContain("Cancelled");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
 
   test("a failed model catalog retries in the background without stalling prompts", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-catalog-retry-")));
@@ -2698,6 +3521,84 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
 
+  test("resumed fast session shows the fast mark when the settings moved to another model", async () => {
+    const SESSION_MODEL = "provider/session-model";
+    const SETTINGS_MODEL = "provider/settings-model";
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-resume-fast-mark-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const settingsPath = join(home, ".fx", "settings.json");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    const workspace = realpathSync(workspacePath);
+    const writeSettings = (model: string) =>
+      writeFileSync(settingsPath, JSON.stringify({ model, fast_mode: true, fast_mode_model_bound: true }) + "\n");
+
+    const queuedGateway = startFakeGateway([
+      fakeGatewayFinalText("FIRST_LEG_OK"),
+      fakeGatewayFinalText("RESUMED_LEG_OK"),
+    ], {
+      models: [SESSION_MODEL, SETTINGS_MODEL].map((id) => ({
+        id,
+        type: "language",
+        tags: ["tool-use"],
+        fast_options: [{ type: "toggle" }],
+      })),
+    });
+    gateway = queuedGateway;
+    const launch = (cmd: string) =>
+      TmuxSession.create({
+        cmd,
+        cwd: workspace,
+        width: 72,
+        height: 24,
+        minimumHistoryLines: 200,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-resume-fast-mark-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: undefined,
+        },
+      });
+
+    writeSettings(SESSION_MODEL);
+    session = await launch(shellQuote(FX_BIN));
+    await session.waitForText("session-model · ⚡︎", TIMEOUT);
+    await session.sendText("Start the session.");
+    await session.waitForText("FIRST_LEG_OK", TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    await session.kill();
+
+    // The session keeps its own model and fast mode; the settings now name another model, so the
+    // resumed selection no longer matches the one fast mode was bound to.
+    writeSettings(SETTINGS_MODEL);
+    session = await launch(`${shellQuote(FX_BIN)} --resume last`);
+    await session.waitForText("session-model · ⚡︎", TIMEOUT);
+
+    await session.sendText("Continue the session.");
+    await session.waitForText("RESUMED_LEG_OK", TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(2);
+    expect(queuedGateway.requests[1]!.headers.get("ai-language-model-id")).toBe(SESSION_MODEL);
+    expect(JSON.parse(queuedGateway.requests[1]!.body)).toMatchObject({
+      providerOptions: { gateway: { speed: "fast" } },
+    });
+
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 2);
+
   test(
     "response in another language reaches TUI scrollback",
     async () => {
@@ -2725,6 +3626,200 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       await session!.kill();
       session = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "staged language preview past 4 KiB shows held eligible chunk before finish and commits full reply once",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-4k-accept-",
+          [() => held.response],
+        );
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged accept request",
+        );
+
+        let sentBytes = 0;
+        const send = (chunk: string) => {
+          sentBytes += Buffer.byteLength(chunk);
+          held.send(chunk);
+        };
+        send("```txt\n");
+        for (let i = 1; i <= 85; i++) {
+          const id = String(i).padStart(3, "0");
+          send(`row-${id} 1234567890 1234567890 1234567890 123456789\n`);
+        }
+        send("```\n");
+        expect(sentBytes).toBeGreaterThan(4096);
+        send("HELD_AFTER_4K_READY ");
+
+        await session!.waitForText("HELD_AFTER_4K_READY", TIMEOUT);
+
+        held.release("DONE_AFTER_4K.");
+        await session!.waitForReplyAndTurnEnd("DONE_AFTER_4K.", TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback).toContain("row-001");
+        expect(scrollback).toContain("row-085");
+        expect(scrollback).toContain("DONE_AFTER_4K.");
+        expect(scrollback.split("HELD_AFTER_4K_READY").length - 1).toBe(1);
+        expect(queuedGateway.requests).toHaveLength(1);
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "staged language preview at 155x79 keeps all 45x105 visible lines past 4 KiB together and retains partial rows once on cancel",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const nextReply = "NEXT_TURN_CLEAN_45X105.";
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-45x105-",
+          [() => held.response, fakeGatewayFinalText(nextReply)],
+          { width: 155, height: 79 },
+        );
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged 45x105 request",
+        );
+
+        let sentBytes = 0;
+        const send = (chunk: string) => {
+          sentBytes += Buffer.byteLength(chunk);
+          held.send(chunk);
+        };
+        send("```txt\n");
+        const filler = "1234567890 ".repeat(8) + "12345678";
+        for (let i = 1; i <= 45; i++) {
+          const id = String(i).padStart(3, "0");
+          const line = `vis-${id} ${filler}\n`;
+          expect(Buffer.byteLength(line)).toBe(105);
+          send(line);
+        }
+        send("```\n");
+        expect(sentBytes).toBeGreaterThan(4096);
+        send("EXTRA_VISIBLE_45X105");
+
+        const pane = await session!.waitForText("EXTRA_VISIBLE_45X105", TIMEOUT);
+        for (let i = 1; i <= 45; i++) {
+          expect(pane).toContain(`vis-${String(i).padStart(3, "0")}`);
+        }
+
+        await session!.sendInterruptEscapePair(TIMEOUT);
+        await session!.waitForText("Cancelled", TIMEOUT);
+        held.dispose();
+        await session!.waitForComposer(TIMEOUT);
+
+        await session!.sendText("Say hello in one word.");
+        await session!.waitForReplyAndTurnEnd(nextReply, TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback.split("vis-001").length - 1).toBe(1);
+        expect(scrollback.split("vis-045").length - 1).toBe(1);
+        expect(scrollback.split("EXTRA_VISIBLE_45X105").length - 1).toBe(1);
+        expect(scrollback.split(nextReply).length - 1).toBe(1);
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "staged language preview past 4 KiB shows held chunk before rejection retry and never commits rejected text",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const accepted = "RETRY_ENGLISH_ACCEPTED_4K.";
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-4k-reject-",
+          [() => held.response, fakeGatewayFinalText(accepted)],
+        );
+        const home = join(root!, "home");
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged reject request",
+        );
+
+        let sentBytes = 0;
+        for (let i = 1; i <= 85; i++) {
+          const id = String(i).padStart(3, "0");
+          const line = `第${id}行：我会先检查锁文件和依赖清单配置。\n`;
+          sentBytes += Buffer.byteLength(line);
+          held.send(line);
+        }
+        expect(sentBytes).toBeGreaterThan(4096);
+        held.send("末尾待检行继续检查锁文件。\n");
+
+        await session!.waitForText("末尾待检行继续检查锁文件", TIMEOUT);
+
+        held.release("");
+        await session!.waitForReplyAndTurnEnd(accepted, TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback).toContain(accepted);
+        expect(scrollback.split(accepted).length - 1).toBe(1);
+        expect(scrollback).not.toContain("末尾待检行继续检查锁文件");
+        expect(scrollback).not.toContain("第001行");
+        expect(queuedGateway.requests).toHaveLength(2);
+        expect(queuedGateway.requests[1]!.body).toContain(
+          "The previous candidate used a different language",
+        );
+
+        const sessions = rootSessionIds(home);
+        expect(sessions).toHaveLength(1);
+        const stored = savedText(home, sessions[0]!);
+        expect(stored).toContain(accepted);
+        expect(stored).not.toContain("末尾待检行继续检查锁文件");
+        expect(stored).not.toContain("第001行");
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
     },
     TIMEOUT * 2,
   );
@@ -2760,7 +3855,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       expect(queuedGateway.modelRequests).toHaveLength(1);
       expect(queuedGateway.requests).toHaveLength(1);
-      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(32_768);
+      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(65_536);
       expect(session!.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -2816,7 +3911,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.modelRequests.length).toBe(failedLoads + 1);
       expect(queuedGateway.requests).toHaveLength(1);
       // The full-window catalog limit is bounded, as the retried catalog says.
-      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(32_768);
+      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(65_536);
       expect(session!.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -2960,11 +4055,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
       held.send(openRun);
-      // An open bold run waits for its close, so no raw marker or unstyled word shows.
-      // The screen settles once fx has shown all it will of the open run.
-      const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming"), 5_000, 300);
+      // An open bold run renders its readable text in bold without exposing raw markers.
+      const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming bold"), 5_000, 300);
       expect(plainOpen).not.toContain("**");
-      expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
+      const escapedOpen = await session.captureFullScrollbackEscapes();
+      const openCalibrationRow =
+        escapedOpen.split("\n").find((row) => row.includes("Calibration")) ?? "";
+      const openStreamedRow =
+        escapedOpen.split("\n").find((row) => row.includes("Streaming")) ?? "";
+      expect(sgrBeforeBold(openStreamedRow)).toBe(sgrBeforeBold(openCalibrationRow));
 
       held.send(closedRun);
       await session.waitForText("Streaming bold words", 5_000);
@@ -3029,6 +4128,368 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     },
     TIMEOUT * 2,
   );
+
+  test(
+    "TUI shows partial words and bold words on an open line without waiting for finish",
+    async () => {
+      const heldEvents = () => {
+        const encoder = new TextEncoder();
+        let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+        let closed = false;
+        const queued: string[] = [];
+        const enqueue = (frame: string) => {
+          if (closed) return;
+          if (!controller) {
+            queued.push(frame);
+            return;
+          }
+          controller.enqueue(encoder.encode(frame));
+        };
+        const response = new Response(
+          new ReadableStream<Uint8Array>({
+            start(value) {
+              controller = value;
+              for (const frame of queued.splice(0)) controller.enqueue(encoder.encode(frame));
+              if (closed) controller.close();
+            },
+            cancel() {
+              closed = true;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+        return {
+          response,
+          sendDelta(delta: string) {
+            enqueue(`data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta })}\n\n`);
+          },
+          sendTextEnd() {
+            enqueue(`data: ${JSON.stringify({ type: "text-end", id: "answer_1" })}\n\n`);
+          },
+          finish() {
+            enqueue(
+              `data: ${JSON.stringify({
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: { inputTokens: { total: 3 }, outputTokens: { total: 10 } },
+              })}\n\ndata: [DONE]\n\n`,
+            );
+            if (!closed) {
+              closed = true;
+              controller?.close();
+            }
+          },
+          dispose() {
+            if (!closed) {
+              closed = true;
+              try {
+                controller?.close();
+              } catch {}
+            }
+          },
+        };
+      };
+
+      const prompt = "Show live partial and bold words.";
+      const plainTen = "I will check the project files before running the tests.";
+      const boldTenRaw = "I will check the project files before running **the tests.**";
+      const boldTenPlain = "I will check the project files before running the tests.";
+      const fullReply = `reading\n\n${plainTen}\n\n${boldTenRaw}`;
+      const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
+      const sgrBefore = (row: string, needle: string) => {
+        const at = row.indexOf(needle);
+        return at < 0 ? "" : (row.slice(0, at).match(/(?:\x1b\[[0-9;]*m)+$/)?.[0] ?? "");
+      };
+      const summaryRow = /^\s*\d+(?:h\d+m\d+s|m\d+s|s) \(↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?\)\s*$/m;
+      const normalizeRows = (text: string) =>
+        text
+          .replace(/\b\d+(?:h\d+m\d+s|m\d+s|s)\b/g, "Ns")
+          .replace(/↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?/g, "↑N ↓N")
+          .split("\n")
+          .map((row) => row.trimEnd());
+      const replyRows = (text: string) =>
+        text
+          .split("\n")
+          .map((row) => row.trimEnd())
+          .filter((row) => !/Generating|Working|Thinking/.test(row));
+
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-open-words-")));
+      const workspacePath = join(root, "workspace");
+      mkdirSync(workspacePath, { recursive: true });
+      const workspace = realpathSync(workspacePath);
+
+      const startTurn = async (
+        tag: string,
+        width: number,
+        height: number,
+        replyFactory: () => Response,
+      ) => {
+        const home = join(root, `home-${tag}`);
+        const stderrPath = join(root, `stderr-${tag}.log`);
+        const tape = join(root, `frames-${tag}.fxtape`);
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}");
+        const gw = startGateway(replyFactory);
+        gateway = gw;
+        const active = await TmuxSession.create({
+          cwd: workspace,
+          width,
+          height,
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-tui-open-words-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_RECORD: tape,
+            FX_DEBUG_RECORD_SILENT_BANNER: "1",
+            FX_SYNC_UPDATES: "1",
+            FX_GATEWAY_BASE_URL: gw.baseUrl,
+            FX_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_MODEL: MODEL,
+          },
+        });
+        session = active;
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText(prompt);
+        return { active, gw, stderrPath, tape };
+      };
+      const stopTurn = async (active: TmuxSession, gw: { stop(): void }) => {
+        await active.kill();
+        session = null;
+        gw.stop();
+        gateway = null;
+      };
+
+      for (const size of [
+        { label: "wide", width: 155, height: 79, resizeTo: { width: 80, height: 24 } },
+        { label: "narrow", width: 80, height: 24, resizeTo: { width: 155, height: 79 } },
+      ]) {
+        const held = heldEvents();
+        try {
+          const streamed = await startTurn(size.label, size.width, size.height, () => held.response);
+
+          // Partial word appears without waiting for a space, newline, or finish.
+          held.sendDelta("read");
+          const afterRead = await waitForScrollback(
+            streamed.active,
+            (value) => value.split("\n").some((line) => line.trimEnd() === "  read"),
+            `${size.label}: partial word 'read' while held open`,
+            5_000,
+          );
+          expect(afterRead).not.toContain("reading");
+
+          held.sendDelta("ing");
+          await waitForScrollback(
+            streamed.active,
+            (value) => value.split("\n").some((line) => line.trimEnd() === "  reading"),
+            `${size.label}: completed word 'reading' while held open`,
+            5_000,
+          );
+
+          // All ten plain words appear while held open.
+          held.sendDelta(`\n\n${plainTen}`);
+          await waitForScrollback(
+            streamed.active,
+            (value) => value.includes(plainTen),
+            `${size.label}: ten plain words while held open`,
+            5_000,
+          );
+
+          // All ten words with the last two bold appear while held open BEFORE text-end.
+          held.sendDelta(`\n\n${boldTenRaw}`);
+          const beforeTextEnd = await streamed.active.waitForStableScrollback(
+            (value) => value.split(boldTenPlain).length - 1 === 2,
+            5_000,
+            250,
+          );
+          expect(beforeTextEnd).not.toContain("**");
+          const beforeTextEndEscaped = await streamed.active.captureFullScrollbackEscapes();
+          const beforeBoldRows = beforeTextEndEscaped.split("\n").filter((row) => row.includes("the tests."));
+          expect(beforeBoldRows.length).toBe(2);
+          expect(sgrBefore(beforeBoldRows[1]!, "the tests.")).toMatch(boldSgr);
+
+          // The first paint of each paragraph must contain the entire delta.
+          const replay = bunSpawnFxSync(["replay", streamed.tape, "--frames"], { stdout: "pipe", stderr: "pipe" });
+          expect(replay.exitCode).toBe(0);
+          const screens = new TextDecoder().decode(replay.stdout).split(/^--- frame \d+ .*$/m);
+          for (const count of [1, 2]) {
+            const first = screens.find((screen) => screen.split("I will").length - 1 === count);
+            expect(first?.split(plainTen).length).toBe(count + 1);
+          }
+
+          // A separate text-end keeps the content unchanged and adds no extra paragraph.
+          held.sendTextEnd();
+          const afterTextEnd = await streamed.active.waitForStableScrollback(
+            (value) => value.split(boldTenPlain).length - 1 === 2,
+            5_000,
+            250,
+          );
+          expect(afterTextEnd).not.toContain("**");
+          expect(replyRows(afterTextEnd)).toEqual(replyRows(beforeTextEnd));
+          const afterTextEndEscaped = await streamed.active.captureFullScrollbackEscapes();
+          const afterBoldRows = afterTextEndEscaped.split("\n").filter((row) => row.includes("the tests."));
+          expect(afterBoldRows).toEqual(beforeBoldRows);
+
+          held.finish();
+          await waitForScrollback(
+            streamed.active,
+            (value) => summaryRow.test(value),
+            `${size.label}: turn summary after finish`,
+          );
+
+          // Resize after finish and compare text and bold styling against single delivery.
+          await streamed.active.resizeWindow(size.resizeTo.width, size.resizeTo.height);
+          const resizedPlain = await streamed.active.waitForStableScrollback(
+            (value) => value.includes("reading") && summaryRow.test(value),
+            5_000,
+            250,
+          );
+          const resizedEscaped = await streamed.active.captureFullScrollbackEscapes();
+          expect(readFileSync(streamed.stderrPath, "utf8")).toBe("");
+          await stopTurn(streamed.active, streamed.gw);
+
+          const single = await startTurn(
+            `single-${size.label}`,
+            size.resizeTo.width,
+            size.resizeTo.height,
+            () => fakeGatewayFinalText(fullReply),
+          );
+          await waitForScrollback(
+            single.active,
+            (value) => value.includes("reading") && summaryRow.test(value),
+            `${size.label}: single delivery summary`,
+          );
+          const singlePlain = await single.active.captureFullScrollback();
+          const singleEscaped = await single.active.captureFullScrollbackEscapes();
+          expect(normalizeRows(resizedPlain)).toEqual(normalizeRows(singlePlain));
+
+          const resizedBoldRow = resizedEscaped.split("\n").filter((row) => row.includes("the tests.")).at(-1) ?? "";
+          const singleBoldRow = singleEscaped.split("\n").filter((row) => row.includes("the tests.")).at(-1) ?? "";
+          expect(sgrBefore(resizedBoldRow, "the tests.")).toMatch(boldSgr);
+          expect(sgrBefore(resizedBoldRow, "the tests.")).toBe(sgrBefore(singleBoldRow, "the tests."));
+
+          await stopTurn(single.active, single.gw);
+        } finally {
+          held.dispose();
+        }
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  // A GFM row holds no newline, so models break a cell's line with `<br>`,
+  // and GitHub draws a line break (google/gemini-4-neon wrote one in a table).
+  test(
+    "TUI breaks a table cell's line at <br> and shows no part of one while it streams",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-table-br-")));
+      const home = join(root, "home");
+      const workspacePath = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspacePath, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const held = heldFakeGatewayFinalText();
+      const streamGateway = startGateway(() => held.response);
+      gateway = streamGateway;
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspacePath),
+        width: 100,
+        height: 40,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-tui-table-br-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: streamGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: streamGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: streamGateway.chatUrl,
+          FX_MODEL: MODEL,
+        },
+      });
+      const rows = (text: string) => text.split("\n").map((row) => row.trimEnd());
+      const rowAfter = (text: string, marker: string) => {
+        const all = rows(text);
+        return all[all.findIndex((row) => row.includes(marker)) + 1] ?? "";
+      };
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the phases.");
+      held.send(
+        "A paragraph keeps <br> as text.\n\n" +
+          "| Phase | Status |\n| --- | --- |\n" +
+          "| two | all ABIs.<br>Running now |\n" +
+          "| open | one<b",
+      );
+      const open = await session.waitForStableScrollback((value) => value.includes("│ open"), 5_000, 300);
+      expect(open).toContain("A paragraph keeps <br> as text.");
+      expect(rows(open).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
+      expect(rowAfter(open, "all ABIs.")).toMatch(/│\s+│ Running now\s+│$/);
+      expect(rows(open).filter((row) => row.includes("│")).join("\n")).not.toContain("<");
+
+      held.send("r>two |\n| code | `a<br>b` |\n\nDone.\n");
+      held.release("");
+      await session.waitForText("Done.", TIMEOUT);
+      const settled = await session.waitForStableScrollback((value) => value.includes("│ code"), 5_000, 300);
+      expect(rowAfter(settled, "all ABIs.")).toMatch(/│\s+│ Running now\s+│$/);
+      expect(rows(settled).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
+      expect(rowAfter(settled, "│ open")).toMatch(/│\s+│ two\s+│$/);
+      expect(rows(settled).find((row) => row.includes("│ code"))).toMatch(/│ code\s+│ a<br>b\s+│$/);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test("progress is visible before the first tool and between tools when the plan changes", async () => {
+    const opening = "I will check where the release notes live.";
+    const update = "The index points to the archive. I will check it there.";
+    const first: HoldState = { started: false, cancelled: false };
+    const second: HoldState = { started: false, cancelled: false };
+    const beforeRead = (hold: HoldState, text: string, path: string) => () => heldGatewayResponse(
+      hold,
+      [{ type: "text-delta", id: "progress", delta: `${text}\n\n` }],
+      [
+        { type: "tool-call", toolCallId: path, toolName: "read_file", input: { path } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ],
+    );
+    const { queuedGateway, stderrPath } = await launchRouteRecoveryTui("fx-progress-", [
+      beforeRead(first, opening, "index.txt"),
+      beforeRead(second, update, "archive.txt"),
+      fakeGatewayFinalText("The release shipped on Monday."),
+    ], { settings: { session_titles: false }, width: 100 });
+    writeFileSync(join(root!, "workspace", "index.txt"), "See archive.txt");
+    writeFileSync(join(root!, "workspace", "archive.txt"), "Shipped on Monday");
+    try {
+      await session!.sendText("When did the release ship?");
+      await session!.waitForText(opening, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(1);
+      const base = parseGatewayRequest(queuedGateway.requests[0]!.body).prompt![0]!;
+      expect(contentText(base.content)).toContain("Before the first tool call, always send one short update");
+      expect(contentText(base.content)).toContain("When a finding changes the plan");
+      first.release!();
+      await session!.waitForText(update, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      expect(queuedGateway.requests[1]!.body).toContain("See archive.txt");
+      second.release!();
+      await session!.waitForReplyAndTurnEnd("The release shipped on Monday.", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+      expect(queuedGateway.requests[2]!.body).toContain("Shipped on Monday");
+      const text = await session!.captureFullScrollback();
+      expect(text).toContain(opening);
+      expect(text).toContain(update);
+      expect(text.indexOf(opening)).toBeLessThan(text.indexOf(update));
+      expect(text.indexOf(update)).toBeLessThan(text.indexOf("The release shipped on Monday."));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      first.release?.();
+      second.release?.();
+    }
+  }, TIMEOUT * 2);
 
   test(
     "assistant publishes a complete markdown block before the following tool",
@@ -3219,15 +4680,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2 && nextStep.started,
         "next model step after tool completion",
       );
+      // The step after the tool keeps Running until its model writes, so the
+      // row does not flip Running, Working, Running between calls.
       const nextStepPane = await waitForScrollback(
         session!,
         (value) =>
-          /• Thinking \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
+          /• Running \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
             value,
           ) && !value.includes(finalSentinel),
-        "thinking activity during the next admitted model step",
+        "running activity during the next admitted model step",
       );
       expect(nextStepPane).not.toContain(finalSentinel);
+      expect(nextStepPane).not.toMatch(/• Working \(/);
       nextStep.release?.();
       await session!.waitForText(finalSentinel, TIMEOUT);
       expect(queuedGateway.classifierRequests).toHaveLength(0);
@@ -3245,12 +4709,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
   for (const scenario of [
     {
-      name: "a streaming read shows its file as soon as the path arrives",
+      name: "a streaming read shows its pending file as soon as the path arrives",
       tool: "read_file",
       held: '{"path":"a.md"',
       rest: "}",
       input: { path: "a.md" },
-      whileHeld: "● Reading a.md",
+      whileHeld: "● Preparing to read a.md",
       done: "● Read a.md",
     },
     {
@@ -3261,6 +4725,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       input: { pattern: "alpha" },
       whileHeld: null,
       done: "● Searched alpha",
+    },
+    {
+      // Whole arguments name the call, though no catalog holds the name.
+      name: "a streaming toolbox open of a name fx doesn't hold shows its row once its arguments are whole",
+      tool: "toolbox",
+      held: '{"open":"nope-skill"}',
+      rest: "",
+      input: { open: "nope-skill" },
+      whileHeld: "● Preparing to open nope-skill",
+      done: "● Couldn't",
     },
   ]) {
     test(
@@ -3314,6 +4788,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const bare = /^(●|├|└) [A-Z][a-z]+$/;
         const held: string[][] = [];
         if (scenario.whileHeld) await session!.waitForText(scenario.whileHeld, TIMEOUT);
+        // A call whose target has not arrived has no row at all.
+        else expect(toolRows(await session!.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT))).toEqual([]);
         for (let frame = 0; frame < 20; frame += 1) {
           const seen = heartbeats;
           await waitForCondition(() => heartbeats > seen, "a heartbeat of the held named-row call");
@@ -3379,10 +4855,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session!.waitForReplyAndTurnEnd(badSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
 
-      // The control's row names the file once its path is complete.
+      // The control's pending row names the file once its path is complete.
       await session!.sendText("Read the notes again.");
       await waitForCondition(() => control.started, "the held control read");
-      await session!.waitForText("● Reading notes.txt", TIMEOUT);
+      await session!.waitForText("● Preparing to read notes.txt", TIMEOUT);
       control.release?.();
       await session!.waitForReplyAndTurnEnd(controlSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
@@ -3438,15 +4914,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Find the markdown files.");
       // The tool's name and its pattern are in and the rest of the
-      // arguments are not, so the row reads as a direct glob_files call
-      // does instead of a bare "Using".
+      // arguments are not, so the pending row reads as a direct glob_files
+      // call without claiming execution before finish.
       const streaming = await waitForScrollback(
         session!,
-        (value) => value.includes("● Matching *.md"),
-        "the toolbox row reading as its tool while its arguments stream in",
+        (value) => value.includes("● Preparing to match *.md"),
+        "the toolbox row reading as its pending tool while its arguments stream in",
       );
       expect(streaming).not.toContain("Running glob_files");
       expect(streaming).not.toContain("Using");
+      expect(streaming).not.toContain("Matching *.md");
       expect(queuedGateway.requests).toHaveLength(1);
 
       sendRest?.();
@@ -3520,25 +4997,23 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "notes.txt"), "toolbox run notes\n");
 
       await session!.sendText("Fetch the page, search the web, and read the notes.");
-      // Only the run's tool is in, and a direct web_fetch call names no
-      // target yet, so the row stays hidden instead of reading as a bare
-      // verb or as toolbox's own.
-      const unnamed = await waitForScrollback(
-        session!,
-        (value) => /• Running \((?:[1-9]\d*s|\d+m\d+s)\)/.test(value),
-        "the turn running for a second while the run names only its tool",
-      );
+      // Only the run's tool is in, not its page, so the run has no row yet
+      // and claims nothing before finish.
+      const unnamed = await session!.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT);
+      expect(toolRowLines(unnamed)).toEqual([]);
+      expect(unnamed).not.toContain("Preparing to fetch");
       expect(unnamed).not.toContain("Running web_fetch");
       expect(unnamed).not.toContain("Fetching");
-      // Its url is in and the rest of its arguments are not, so the row
-      // reads as a direct web_fetch call does, by the page and its host.
+      // Its url is in and the rest of its arguments are not, so the pending
+      // row names web_fetch's page and host without claiming execution.
       sendTarget?.();
       const named = await waitForScrollback(
         session!,
-        (value) => value.includes("● Fetching page · 127.0.0.1"),
-        "the toolbox run's row naming web_fetch's page while its arguments stream in",
+        (value) => value.includes("● Preparing to fetch page · 127.0.0.1"),
+        "the toolbox run's pending row naming web_fetch's page while its arguments stream in",
       );
       expect(named).not.toContain("Running web_fetch");
+      expect(named).not.toContain("Fetching");
       expect(queuedGateway.requests).toHaveLength(1);
 
       sendRest?.();
@@ -3599,7 +5074,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "a subagent call whose arguments are still coming shows no row of its own",
+    "a subagent call updates its existing row as its arguments and result arrive",
     async () => {
       const finalSentinel = "FX_SUBAGENT_PENDING_ROW_COMPLETE";
       const encoder = new TextEncoder();
@@ -3607,9 +5082,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       let heartbeats = 0;
       let sendRest: (() => void) | undefined;
       let sendFinish: (() => void) | undefined;
+      const startSecond = Promise.withResolvers<void>();
       const { stderrPath } = await launchRouteRecoveryTui("fx-tui-subagent-pending-row-", [
         () => fakeGatewayToolCall("status_first", "subagent", { action: "status" }),
-        () =>
+        () => startSecond.promise.then(() =>
           new Response(
             new ReadableStream<Uint8Array>({
               start(controller) {
@@ -3643,29 +5119,37 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
               },
             }),
             { headers: { "content-type": "text/event-stream" } },
-          ),
+          )),
         () => fakeGatewayFinalText(finalSentinel),
       ]);
       const treeRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^(●|├|└) /.test(line));
       await session!.sendText("Check the subagents twice.");
-      // While the second call's action streams, it waits in the status row
-      // instead of showing a row of its own that later folds into it.
+      // While its arguments are partial the second call has no row and the
+      // group does not count it. Once they are whole it updates the existing
+      // row, then folds with the first once it finishes, matching resume.
       const frames: string[][] = [];
       await waitForScrollback(session!, (value) => value.includes("Checked subagents"), "the first status row");
+      startSecond.resolve();
+      await waitForCondition(() => heartbeats > 0, "the held second status call");
+      const unnamed = await session!.waitForSteadyPane((pane) => treeRows(pane).length > 0, TIMEOUT);
+      expect(treeRows(unnamed)).toEqual(["● Checked subagents"]);
       for (let i = 0; i < 15; i += 1) {
         const seen = heartbeats;
         await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent arguments");
         frames.push(treeRows(await session!.capturePane()));
       }
+      const beforeRest = frames.length;
       sendRest?.();
-      // Its arguments have ended but it has not run yet: core still says
-      // "Managing", which a slow machine can paint before the call runs.
+      await waitForScrollback(session!, (value) => value.includes("Preparing a subagent request · 1 completed"), "the subagent row once its arguments are whole");
+      const firstPending = frames.length;
+      // The arguments are complete but the call has not run yet.
       for (let i = 0; i < 15; i += 1) {
         const seen = heartbeats;
         await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent call after its tool call");
         frames.push(treeRows(await session!.capturePane()));
       }
+      const beforeFinish = frames.length;
       sendFinish?.();
       for (let i = 0; i < 200; i += 1) {
         const pane = await session!.capturePane();
@@ -3674,9 +5158,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
       for (const frame of frames) expect(frame.some((row) => row.includes("Managing"))).toBe(false);
+      for (const frame of frames.slice(0, beforeRest)) expect(frame).toEqual(["● Checked subagents"]);
+      for (const frame of frames.slice(firstPending, beforeFinish)) {
+        expect(frame).toEqual(["● Preparing a subagent request · 1 completed"]);
+        expect(frame.some((row) => row.includes("Checking"))).toBe(false);
+      }
       const last = frames[frames.length - 1];
-      expect(last).toHaveLength(1);
-      expect(last[0]).toStartWith("● Checked subagents");
+      expect(last).toEqual(["● Checked subagents"]);
+      await session!.sendKeys("C-o");
+      const full = await session!.waitForAllText(["esc close · pgup/pgdn scroll", finalSentinel], TIMEOUT);
+      expect(countOccurrences(full, "● checked subagents")).toBe(2);
+      await session!.sendKeys("C-o");
+      await session!.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -3772,7 +5265,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Trigger restricted provider.");
       // The reason goes to the transcript; the status line says what to do.
-      await session!.waitForText("⚠ Your team has restricted access to this provider.", TIMEOUT);
+      await session!.waitForText("! Your team has restricted access to this provider.", TIMEOUT);
       await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
       await session!.sendKeys("Escape");
       await session!.waitForPane(
@@ -3782,7 +5275,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests.length).toBe(1);
-      const restrictedNotice = "⚠ Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
+      const restrictedNotice = "! Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
       const flatScrollback = scrollback.replace(/\s+/g, " ");
       expect(countOccurrences(flatScrollback, restrictedNotice)).toBe(1);
       expect(scrollback).not.toContain("API access denied");
@@ -4019,12 +5512,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // keeps each record on its own rows.
       await session.resizeWindow(110, 24);
       await session.sendKeys("C-o");
-      const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+      const full = await session.waitForAllText(["recovered on try 2", "Gateway error · retrying (try 2)", "server asked to wait 4 s"], TIMEOUT);
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
-      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · unavailable · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
-      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2 · no gen ID returned$/.test(row))).toHaveLength(1);
+      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · unavailable · server asked to wait 4 s")).toHaveLength(1);
+      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2$/.test(row))).toHaveLength(1);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -4057,6 +5550,38 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.requests.length).toBe(4);
       expect(scrollback).not.toContain("Try again later");
       expect(scrollback).not.toContain("Request failed");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a provider's refusal ends the turn on its whole message and a working link, naming the model",
+    async () => {
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-provider-refusal-",
+        [() => fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error", raw: "error" } },
+        ])],
+      );
+
+      await session!.sendText("Review this code.");
+      // The prompt comes back to the composer, so the screen is not empty.
+      await session!.waitForPane((pane) => pane.includes("retrying.") && turnSettled(pane), TIMEOUT);
+      const scrollback = await session!.captureFullScrollback();
+      const escapes = await session!.captureFullScrollbackEscapes();
+
+      expect(queuedGateway.requests).toHaveLength(1);
+      // The refusal is the turn's last line: it names the model, and no
+      // "Request failed" line of fx's own repeats it.
+      expect(scrollback).toContain(`✗ The provider refused the request to ${MODEL}.`);
+      expect(scrollback.replace(/\s+/g, " ")).toContain("└ cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(scrollback).toContain("retrying.");
+      expect(scrollback).not.toContain("Request failed");
+      expect(scrollback).not.toContain("...");
+      // The link opens the provider's whole address.
+      expect(escapes).toContain(`\x1b]8;;${CYBER_POLICY_LINK}\x1b\\`);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
@@ -4098,7 +5623,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const expectFinalFailure = async (who: TmuxSession) => {
         await who.resizeWindow(110, 40);
         await who.sendKeys("C-o");
-        const full = await who.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+        const full = await who.waitForPane(
+          (pane) => pane.includes("recovered on try 2") && pane.split("\n").some((row) => failureRow.test(row.trimEnd())),
+          TIMEOUT,
+        );
         const rows = full.split("\n").map((row) => row.trimEnd());
         expect(rows.filter((row) => failureRow.test(row))).toHaveLength(1);
         expect(full).not.toContain("retrying (try");
@@ -4149,7 +5677,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Answer once credits are back.");
-      const pane = await session!.waitForText("I added credits, retry", TIMEOUT);
+      const pane = await session!.waitForAllText(["I added credits, retry", "Switch to another model", "Cancel this turn"], TIMEOUT);
       expect(pane).toContain("Switch to another model");
       expect(pane).toContain("Cancel this turn");
       await session!.sendKeys("Enter");
@@ -4674,12 +6202,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     "recovering tool lifecycle admits resumed tools on the same turn",
     async () => {
       const finalText = "Resumed tool lifecycle completed.";
+      const secondRead = createHeldSseStream();
+      secondRead.sendRaw(sseData({
+        type: "tool-call",
+        toolCallId: "read_after_pause",
+        toolName: "read_file",
+        input: { path: "after.txt" },
+      }));
       const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
         "fx-tui-recovery-tool-lifecycle-",
         [
           fakeGatewayToolCall("read_before_pause", "read_file", { path: "before.txt" }),
           ...Array.from({ length: 10 }, () => retryAfterUnavailable(1)),
-          fakeGatewayToolCall("read_after_pause", "read_file", { path: "after.txt" }),
+          secondRead.response,
           fakeGatewayFinalText(finalText),
         ],
       );
@@ -4687,21 +6222,27 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "after.txt"), "after\n");
 
       await session!.sendText("Read both fixture files across recovery.");
-      // Exact-equality polling races the burst at the end of the retry chain
-      // (requests 11-13 can land inside one poll interval), so wait for the
-      // chain to pass the tenth failure instead.
-      await waitForCondition(
-        () => queuedGateway.requests.length >= 11,
-        "autonomous retries after the confirmed tool",
-      );
+      try {
+        await session!.waitForText("Preparing to read after.txt · 1 completed", TIMEOUT);
+        expect(queuedGateway.requests).toHaveLength(12);
+        secondRead.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        secondRead.close();
+      }
       await session!.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(13);
-      // Both reads render inside one uninterrupted tool group now that the
-      // turn no longer pauses between them, and their one row is its line.
       expect(scrollback).toContain("● Read before.txt, after.txt");
+      expect(scrollback).not.toContain("Preparing to read");
+      expect(scrollback).not.toContain("Pending read");
       expect(scrollback).toContain(finalText);
+      await session!.sendKeys("C-o");
+      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read after.txt", "recovered on try 11"], TIMEOUT);
+      await session!.sendKeys("PageUp");
+      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read before.txt", "retrying (try 2)"], TIMEOUT);
+      await session!.sendKeys("C-o");
+      await session!.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -5036,7 +6577,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "a terminal failure after a retry keeps a draft typed during the retry window",
+    "a terminal failure after a retry keeps a draft typed during the retry window, and the prompt follows it",
     async () => {
       const prompt = "Recover the stalled response while I type.";
       const draft = "my unsent draft from the retry window";
@@ -5049,8 +6590,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText(prompt);
-      // Occupy the composer while the turn waits to retry; the prompt
-      // restore after the terminal failure must never clobber the draft.
+      // Occupy the composer while the turn waits to retry; the prompt fx
+      // gives back after the terminal failure must never clobber the draft,
+      // and must not be lost either: it follows the draft.
       await session!.sendLiteral(draft);
       await waitForScrollback(
         session!,
@@ -5058,14 +6600,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "terminal failure after a retry",
       );
       expect(queuedGateway.requests).toHaveLength(2);
-      // Give a wrongful restore a beat to clobber the draft before asserting.
-      await Bun.sleep(500);
       // The transcript echo also starts with the composer glyph, so only the
-      // LAST composer line is the live input buffer.
-      const pane = await session!.capturePane();
-      const liveComposer = lastComposerLine(pane) ?? "";
-      expect(liveComposer.includes(draft)).toBe(true);
-      expect(liveComposer.includes(prompt)).toBe(false);
+      // last composer rows are the live input buffer.
+      const pane = await session!.waitForPane((value) => lastComposerLine(value)?.includes(prompt) ?? false, TIMEOUT);
+      const rows = pane.split("\n").filter(isComposerLine);
+      expect(rows.findLastIndex((row) => row.includes(draft))).toBeGreaterThan(-1);
+      expect(rows.findLastIndex((row) => row.includes(draft))).toBeLessThan(rows.findLastIndex((row) => row.includes(prompt)));
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -5598,21 +7138,131 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Start the streamed response.");
       await waitForCondition(() => stream.started, "stream start");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await session.sendLiteral(draft);
-      const pane = await session.waitForText(draft, TIMEOUT);
+      const pane = await session.waitForAllText([draft, "Working"], TIMEOUT);
 
-      const draftFrames = stdoutFrames(tapePath).filter((frame) =>
-        frame.payload.includes(Buffer.from(draft)),
-      );
-      const cursorVisibility = draftFrames.flatMap((frame) =>
-        [...frame.payload.toString("binary").matchAll(/\x1b\[\?25([hl])/g)]
-          .map((match) => match[1]!),
-      );
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the draw the screen shows.
+      const written = await writtenBytesHolding(tapePath, "the draft's draw and its cursor", (bytes) =>
+        cursorAfterLastDraw(bytes.toString("binary"), draft) !== null, TIMEOUT);
+      const cursor = cursorAfterLastDraw(written.toString("binary"), draft);
 
-      expect(pane).toContain("Thinking");
-      expect(draftFrames).not.toHaveLength(0);
-      expect(cursorVisibility.at(-1)).toBe("h");
+      expect(pane).toContain("Working");
+      expect(cursor).toBe("h");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isAlive()).toBe(true);
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the activity row says Working from the first frame after Enter, Thinking once the provider starts to reason, and Generating for the answer",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-working-then-thinking-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tapePath = join(root, "session.fxtape");
+      const prompt = "Think it through, then answer.";
+      const answer = "REASONED_ANSWER_SENTINEL";
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+
+      const encoder = new TextEncoder();
+      let stream: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let keepAlive: ReturnType<typeof setInterval> | undefined;
+      const send = (event: object) => stream!.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      const close = () => {
+        if (keepAlive) clearInterval(keepAlive);
+        stream!.enqueue(encoder.encode("data: [DONE]\n\n"));
+        stream!.close();
+      };
+      const heldGateway = startDynamicFakeGateway(() => new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            keepAlive = setInterval(() => controller.enqueue(encoder.encode(": hold-reasoning\n\n")), 50);
+          },
+          cancel() {
+            if (keepAlive) clearInterval(keepAlive);
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      gateway = heldGateway;
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-working-then-thinking-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: heldGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: heldGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: heldGateway.chatUrl,
+          FX_MODEL: MODEL,
+          FX_RECORD: tapePath,
+          FX_RECORD_INPUT: "1",
+        },
+      });
+
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText(prompt);
+        await waitForCondition(() => stream !== null, "held reasoning stream");
+        // The provider took the request, and its model has done nothing yet. The running turn's own row carries
+        // its token counts; the starting wait's row, which can still show just after the request left, has none.
+        const working = await session.waitForPane((pane) => /\(\d+s\) \(↑\d+/.test(pane), TIMEOUT);
+        expect(working).toMatch(/Working \(\d+s\) \(↑\d+/);
+        expect(working).not.toMatch(/Thinking|Generating/);
+
+        // Redacted reasoning: a start with no text.
+        send({ type: "reasoning-start", id: "reasoning_1", providerMetadata: { anthropic: { redactedData: "opaque" } } });
+        const thinking = await session.waitForText("Thinking", TIMEOUT);
+        expect(thinking).not.toMatch(/Working|Generating/);
+
+        send({ type: "reasoning-end", id: "reasoning_1" });
+        send({ type: "text-start", id: "answer_1" });
+        send({ type: "text-delta", id: "answer_1", delta: `${answer} first half` });
+        const generating = await session.waitForText("Generating", TIMEOUT);
+        expect(generating).not.toMatch(/Working|Thinking/);
+
+        send({ type: "text-delta", id: "answer_1", delta: " and the rest.\n" });
+        send({ type: "text-end", id: "answer_1" });
+        send({
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 4 }, outputTokens: { total: 6 } },
+        });
+        close();
+        await session.waitForReplyAndTurnEnd(answer, TIMEOUT);
+      } finally {
+        if (keepAlive) clearInterval(keepAlive);
+      }
+
+      // Every frame from Enter until the answer shows names the turn's
+      // activity: a bullet with no word never shows, not even in the grace
+      // (`tests/tla/activity_row/ActivityRow.tla` NoBareDot).
+      const frames = replayTape(tapePath, ["--frames"])
+        .split(/^--- frame \d+ .*$/m)
+        .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1).trimEnd()));
+      const composer = (rows: string[]) => rows.filter((row) => row.startsWith("┃")).at(-1) ?? "";
+      const submitted = frames.findIndex((rows) => rows.some((row) => row.includes(prompt)) && !composer(rows).includes(prompt));
+      const answered = frames.findIndex((rows) => rows.some((row) => row.includes(answer)));
+      expect(submitted).toBeGreaterThanOrEqual(0);
+      expect(answered).toBeGreaterThan(submitted);
+      for (const rows of frames) {
+        expect(rows.filter((row) => row.trim() === "•")).toEqual([]);
+      }
+      const turnFrames = frames.slice(submitted, answered).filter((rows) => rows.some((row) => row.includes(prompt)));
+      expect(turnFrames.length).toBeGreaterThan(0);
+      for (const rows of turnFrames) {
+        expect(rows.some((row) => /^[• ] (?:Working|Thinking|Generating)\b/.test(row))).toBe(true);
+      }
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isAlive()).toBe(true);
       expect(session.isPaneAlive()).toBe(true);
@@ -5677,7 +7327,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held idle submitted prompt stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await Bun.sleep(250);
       const thinkingGrid = await session.capturePaneGrid();
       const rowContaining = (grid: string[], needle: string) => {
@@ -5701,13 +7351,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
-      assertSubmittedPromptRowStaysStableAfterEnter(
+      await assertFirstPaintAfterEnterShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
         submittedPrompt,
       );
-      assertThinkingFramesShowSubmittedPrompt(framesRoot, submittedPrompt);
+      assertTurnRowFramesShowSubmittedPrompt(framesRoot, submittedPrompt);
       const trace = readFileSync(tracePath, "utf8");
       const frameCommitted = trace.indexOf("event=pending_prompt_frame_committed");
       const promptQueued = trace.indexOf("event=prompt_enqueue");
@@ -5781,7 +7431,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2 && hold.started,
         "held multi-turn submitted prompt stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await Bun.sleep(250);
       await session.sendKeys("C-c");
       await session.waitForText("What can fx do differently?", TIMEOUT);
@@ -5789,8 +7439,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
-      assertSubmittedPromptRowStaysStableAfterEnter(
+      await assertFirstPaintAfterEnterShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
         submittedPrompt,
@@ -5798,6 +7448,139 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isAlive()).toBe(true);
       expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  // A streamed code block shows the first backticks of its closing fence as a
+  // code row. When the fence completes, that row goes, and a frame that filled
+  // the screen must keep the status line and the composer on their rows.
+  test(
+    "the status line and composer keep their rows while a long reply streams",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-steady-footer-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tapePath = join(root, "session.fxtape");
+      const framesRoot = join(root, "replay-frames");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const paragraph = (label: string) =>
+        `${label} explains why an agent keeps one identity while its host changes, and how its inbox decides who may send it messages.`;
+      const codeBlock = "```text\nAgent\n ├── Identity    Who am I?\n └── Host        Where am I running?\n```";
+      const table = "| Capability | Effort |\n| --- | --- |\n| Move an agent | Small |";
+      const sections = ["STEADY_SECTION_1", "STEADY_SECTION_2", "STEADY_SECTION_3"];
+      const reply = [
+        ...Array.from({ length: 8 }, (_, index) => paragraph(`Opening paragraph ${index + 1}`)),
+        ...sections.flatMap((section) => [section, paragraph(section), codeBlock, table]),
+        "STEADY_REPLY_END",
+      ].join("\n\n");
+      // Cut right after the first two backticks of each closing fence, and again
+      // after the fence closes and its newline arrives, so each partial-fence row
+      // and its removal render in distinct frames without relying on word pacing.
+      const pieces: string[] = [];
+      let start = 0;
+      let fences = 0;
+      for (let at = reply.indexOf("```"); at >= 0; at = reply.indexOf("```", at + 3)) {
+        fences += 1;
+        if (fences % 2 === 1) continue;
+        pieces.push(reply.slice(start, at + 2));
+        const afterClose = reply.startsWith("\n\n", at + 3) ? at + 5 : at + 3;
+        pieces.push(reply.slice(at + 2, afterClose));
+        start = afterClose;
+      }
+      pieces.push(reply.slice(start));
+      const releases: Array<() => void> = [];
+      const released = pieces.slice(1).map(() => new Promise<void>((resolve) => releases.push(resolve)));
+      const encoder = new TextEncoder();
+      const streamingGateway = startDynamicFakeGateway(() => new Response(
+        new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const send = (event: object) =>
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+            send({ type: "reasoning-start", id: "steady_reasoning" });
+            send({ type: "reasoning-delta", id: "steady_reasoning", delta: "Plan the long answer." });
+            send({ type: "reasoning-end", id: "steady_reasoning" });
+            for (const [index, piece] of pieces.entries()) {
+              if (index > 0) await released[index - 1];
+              for (const word of piece.match(/\S*\s*/g) ?? []) {
+                if (word) send({ type: "text-delta", id: "answer_1", delta: word });
+              }
+            }
+            send({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+            });
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ));
+      gateway = streamingGateway;
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        width: 90,
+        height: 26,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-steady-footer-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: streamingGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: streamingGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: streamingGateway.chatUrl,
+          FX_MODEL: MODEL,
+          FX_RECORD: tapePath,
+        },
+      });
+
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Explain agent hosts at length.");
+      const partialFenceShown = (pane: string) =>
+        pane.split("\n").some((line) => line.trim() === "``");
+      for (let index = 0; index < releases.length; index += 2) {
+        await session.waitForPane(partialFenceShown, TIMEOUT);
+        releases[index]!();
+        await session.waitForPane((pane) => !partialFenceShown(pane), TIMEOUT);
+        releases[index + 1]!();
+      }
+      await session.waitForReplyAndTurnEnd("STEADY_REPLY_END", TIMEOUT);
+
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
+      const framesDir = join(framesRoot, "frames");
+      const composerRow = (grid: string[]) => grid.findLastIndex((line) => line.startsWith("|┃"));
+      const statusRow = (grid: string[]) => grid.findLastIndex((line) => /^\|.{0,2}Generating\b/.test(line));
+      const frames = readdirSync(framesDir)
+        .filter((name) => name.endsWith(".grid.txt"))
+        .sort()
+        .map((name) => ({ name, grid: readFileSync(join(framesDir, name), "utf8").split("\n") }));
+      const bottomComposerRow = composerRow(frames.at(-1)!.grid);
+      // From the first frame whose composer reached its last row, every frame
+      // keeps the composer there, and the status line on one row.
+      const filled = frames.findIndex((frame) => composerRow(frame.grid) === bottomComposerRow);
+      expect(filled).toBeGreaterThanOrEqual(0);
+      const moved: string[] = [];
+      const statusRows = new Set<number>();
+      for (const frame of frames.slice(filled)) {
+        const composer = composerRow(frame.grid);
+        if (composer >= 0 && composer !== bottomComposerRow) moved.push(`${frame.name}: composer row ${composer}`);
+        const status = statusRow(frame.grid);
+        if (status >= 0) statusRows.add(status);
+      }
+      expect(moved).toEqual([]);
+      expect([...statusRows]).toHaveLength(1);
+      expect(frames.some((frame) => frame.grid.some((line) => line.trim().startsWith("|  ``")))).toBe(true);
+      const scrollback = await session.captureFullScrollback();
+      for (const section of sections) {
+        expect(scrollback.split("\n").filter((line) => line.trim() === section)).toHaveLength(1);
+      }
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isAlive()).toBe(true);
     },
     TIMEOUT,
   );
@@ -5851,7 +7634,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held tall idle prompt stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       // The preview already shows the tail, so wait for the head too.
       const scrollback = await waitForScrollback(
         session,
@@ -5931,7 +7714,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held turn before tall steering",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await session.pasteText(steeringLines.join("\n"));
       await session.sendKeys("Enter");
       await waitForCondition(
@@ -6043,20 +7826,20 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(cutoffPane).not.toContain(
         `┋ ${SPLIT_NEW_USER_PROMPT}`,
       );
-      expect(cutoffPane).toMatch(/Thinking|Generating/);
-      const tapeFrames = await waitForTapeOutputAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
+      expect(cutoffPane).toMatch(/Working|Generating/);
+      const tapeFrames = await waitForTapePaintAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
       const enterIndex = findEnterAfterSubmittedPrompt(tapeFrames, SPLIT_NEW_USER_PROMPT);
-      const firstOutput = tapeFrames.slice(enterIndex + 1).find((frame) => frame.kind === 1)!;
-      expect(firstOutput).toBeDefined();
+      const firstPaint = firstPaintAfter(tapeFrames, enterIndex);
+      expect(firstPaint).not.toBeNull();
       const framesRoot = join(root, "steering-frames");
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
       const firstGrid = readFileSync(
-        join(framesRoot, "frames", `${String(firstOutput.index).padStart(4, "0")}.grid.txt`),
+        join(framesRoot, "frames", `${String(firstPaint!.last.index).padStart(4, "0")}.grid.txt`),
         "utf8",
       );
       const firstRows = firstGrid.split(/\r?\n/);
       const submittedRow = firstRows.findIndex((row) => row.includes(SPLIT_NEW_USER_PROMPT));
-      const activityRow = firstRows.findIndex((row) => /Thinking|Generating/.test(row));
+      const activityRow = firstRows.findIndex((row) => /Working|Generating/.test(row));
       expect(submittedRow).toBeGreaterThanOrEqual(0);
       expect(firstRows[submittedRow]).toContain("┃");
       expect(submittedRow).toBeLessThan(activityRow);
@@ -6072,12 +7855,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         session,
         (candidate) => {
           const promptIndex = candidate.lastIndexOf(SPLIT_NEW_USER_PROMPT);
-          return promptIndex >= 0 && candidate.lastIndexOf("Thinking") > promptIndex;
+          return promptIndex >= 0 && candidate.lastIndexOf("Working") > promptIndex;
         },
-        "thinking activity after the steering user row",
+        "working activity after the steering user row",
         3_000,
       );
-      expect(handoffScrollback.lastIndexOf("Thinking")).toBeGreaterThan(
+      expect(handoffScrollback.lastIndexOf("Working")).toBeGreaterThan(
         handoffScrollback.lastIndexOf(SPLIT_NEW_USER_PROMPT),
       );
 
@@ -6208,11 +7991,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the prepared check.");
-        await waitForPath(startPath);
+        await waitForPath(startPath, TIMEOUT);
         // The yield's row change must rewrite a row a frame has committed, so
         // the yield waits for the test, and typing waits for the row: a key
         // cancels the frame fx is building.
-        await waitForPath(yieldHeldPath);
+        await waitForPath(yieldHeldPath, TIMEOUT);
         await session.waitForText("● Running sh check.sh", TIMEOUT);
         for (let index = 0; index < lines.length; index++) {
           if (index > 0) await session.sendKeys("M-Enter");
@@ -6237,7 +8020,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           "retained frame after steering adoption",
         );
         writeFileSync(releasePath, "go");
-        await waitForPath(effectPath);
+        // The shell's >> creates the file before printf writes in it, so wait
+        // for the text, not only for the file.
+        await waitForFileState(effectPath, (state) => (state ?? "").includes("once"), {
+          timeoutMs: TIMEOUT,
+          describe: "the text once",
+        });
         finalHold.release?.();
         await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
         await session.waitForComposer(TIMEOUT);
@@ -6775,7 +8563,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendText(`/image ${imagePath}`);
       await session.waitForText("attached image: steering-image.png", TIMEOUT);
       await session.sendText(steering);
-      const pendingPane = await session.waitForText("┋", TIMEOUT);
+      const pendingPane = await session.waitForAllText(["┋", steering], TIMEOUT);
       expect(pendingPane).toContain(steering);
       expect(pendingPane).not.toContain("Esc to steer now");
       expect(steeringGateway.requests).toHaveLength(1);
@@ -6995,10 +8783,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(trace).toContain("event=prompt_steering_consumed");
         expect(trace).not.toContain("event=cancel_requested");
 
-        // The command was never stopped: released, it runs to its end.
+        // The command was never stopped: released, it runs to its end. The
+        // shell creates the file before printf writes to it, so the test
+        // waits for the text, not the file.
         writeFileSync(releasePath, "release\n");
-        await waitForCondition(() => existsSync(finishedPath), "background command completion");
-        expect(readFileSync(finishedPath, "utf8")).toBe("BACKGROUND_STEERING_TOOL_DONE");
+        const finishedText = () => (existsSync(finishedPath) ? readFileSync(finishedPath, "utf8") : "");
+        await waitForCondition(
+          () => finishedText() === "BACKGROUND_STEERING_TOOL_DONE",
+          "background command completion",
+        );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         expect(session.isAlive()).toBe(true);
         expect(session.isPaneAlive()).toBe(true);
@@ -8003,22 +9796,25 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       const traced = (matches: (line: string) => boolean) =>
         existsSync(tracePath) && readFileSync(tracePath, "utf8").split("\n").some(matches);
-      // fx reads the project's rules once, when the steering is submitted;
-      // its enqueue line follows that read. A rewrite from then on must not
+      // The steering's turn reads the rules once, when it starts after the
+      // held turn ends: the image folder's rules (D93) and then the check of
+      // every rule file the model holds. A rewrite from then on must not
       // reach the steering request.
       await waitForCondition(
         () => traced((line) => line.includes("[prompt] enqueue ") && line.includes(steeringPrompt)),
         "the steering's submission",
       );
-      writeFileSync(join(home, ".fx", "AGENTS.md"), `${newGlobalRule}\n`);
-      writeFileSync(join(launchAncestor, "AGENTS.md"), `${newAncestorRule}\n`);
-      writeFileSync(join(workspace, "AGENTS.md"), `${newRootRule}\n`);
-      // The image folder's rules come with the steering's turn (D93), which
-      // reads them when it starts, after the held turn ends.
       await waitForCondition(
         () => traced((line) => line.includes("[context] attached folder rules images=1 ")),
         "the steering turn's image folder rules",
       );
+      await waitForCondition(
+        () => readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[context] rule updates checked ")).length >= 2,
+        "the steering turn's rule check",
+      );
+      writeFileSync(join(home, ".fx", "AGENTS.md"), `${newGlobalRule}\n`);
+      writeFileSync(join(launchAncestor, "AGENTS.md"), `${newAncestorRule}\n`);
+      writeFileSync(join(workspace, "AGENTS.md"), `${newRootRule}\n`);
       writeFileSync(join(nested, "AGENTS.md"), `${newNestedRule}\n`);
       writeFileSync(join(sibling, "AGENTS.md"), `${newSiblingRule}\n`);
 
@@ -8083,6 +9879,108 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(session.isPaneAlive()).toBe(true);
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "an edited rule file reaches the next turn as its changed lines while the instructions keep their bytes",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-rule-updates-")));
+      const home = join(root, "home");
+      const workspace = join(home, "work");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(join(workspace, "sub"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const rootRules = ["# Rules", "Use tabs.", "Test first.", "Keep functions small.", "Name things for what they are.", "Return early on errors."].join("\n") + "\n";
+      const subRules = ["# Sub rules", "Use spaces.", "Prefer small modules.", "Document every export.", "Keep tests beside the code."].join("\n") + "\n";
+      writeFileSync(join(workspace, "AGENTS.md"), rootRules);
+      writeFileSync(join(workspace, "sub", "AGENTS.md"), subRules);
+      writeFileSync(join(workspace, "sub", "seed.txt"), "seed\n");
+      const rootEdit = "RULE_UPDATE_ROOT_EDIT: answer in French.";
+      const subEdit = "RULE_UPDATE_SUB_EDIT: use snake_case.";
+      const rootEditWhileClosed = "RULE_UPDATE_ROOT_EDIT_WHILE_CLOSED";
+      type Message = { role: string; content: unknown };
+      const promptOf = (body: string) => (JSON.parse(body) as { prompt: Message[] }).prompt;
+      const ruleGateway = startDynamicFakeGateway((body) => {
+        const prompt = promptOf(body);
+        const turns = prompt.filter((message) => message.role === "user").length;
+        if (turns === 1 && prompt.at(-1)!.role !== "tool") {
+          return fakeGatewayToolCall("rule_update_seed", "read_file", { path: "sub/seed.txt" });
+        }
+        return fakeGatewayFinalText(`RULE_UPDATE_DONE_${turns}`);
+      });
+      gateway = ruleGateway;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-rule-update-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: ruleGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: ruleGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: ruleGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${ruleGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      };
+      const stderrPath = join(root, "stderr.log");
+      session = await TmuxSession.create({ cwd: workspace, stderrPath, width: 120, height: 40, env });
+      await session.waitForComposer(TIMEOUT);
+      const turn = async (text: string, done: string) => {
+        await session!.sendText(text);
+        await session!.waitForReplyAndTurnEnd(done, TIMEOUT);
+      };
+      await turn("Read the seed.", "RULE_UPDATE_DONE_1");
+      writeFileSync(join(workspace, "AGENTS.md"), `${rootRules}${rootEdit}\n`);
+      writeFileSync(join(workspace, "sub", "AGENTS.md"), `${subRules}${subEdit}\n`);
+      await turn("Go on.", "RULE_UPDATE_DONE_2");
+      await turn("Go on again.", "RULE_UPDATE_DONE_3");
+
+      const prompts = ruleGateway.requests.map((request) => promptOf(request.body));
+      expect(prompts).toHaveLength(4);
+      const instructions = (prompt: Message[]) => JSON.stringify(prompt.filter((message) => message.role === "system"));
+      const lastUser = (prompt: Message[]) => JSON.stringify(prompt.filter((message) => message.role === "user").at(-1));
+      // The instructions keep the bytes the provider cached (PromptCache.tla
+      // MidSessionKeepsHistory); the edits ride on the next turn's message.
+      expect(instructions(prompts[2]!)).toBe(instructions(prompts[0]!));
+      expect(instructions(prompts[3]!)).toBe(instructions(prompts[0]!));
+      const updated = lastUser(prompts[2]!);
+      expect(updated).toContain(`<project-rules-update from=\\"AGENTS.md\\">`);
+      expect(updated).toContain(`+${rootEdit}`);
+      expect(updated).toContain(`<project-rules-update from=\\"sub/AGENTS.md\\">`);
+      expect(updated).toContain(`+${subEdit}`);
+      expect(updated).not.toContain("Use tabs.");
+      expect(lastUser(prompts[3]!)).not.toContain("project-rules");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      // A new process sends the instructions the session saved, so the
+      // provider's cached prefix stays (PromptCache.tla closed_edit). A file
+      // that changed while fx was closed rides on the turn's message, whole,
+      // since fx kept only its stamp from the earlier note.
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      writeFileSync(join(workspace, "AGENTS.md"), `${rootRules}${rootEdit}\n${rootEditWhileClosed}\n`);
+      const resumedStderr = join(root, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        stderrPath: resumedStderr,
+        width: 120,
+        height: 40,
+        env,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await turn("Go on after the resume.", "RULE_UPDATE_DONE_4");
+      const resumed = promptOf(ruleGateway.requests[4]!.body);
+      expect(instructions(resumed)).toBe(instructions(prompts[0]!));
+      expect(instructions(resumed)).not.toContain(rootEditWhileClosed);
+      const resumedTurn = lastUser(resumed);
+      expect(resumedTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+      expect(resumedTurn).toContain("The rules below replace the earlier copy from the same file.");
+      expect(resumedTurn).toContain(rootEditWhileClosed);
+      expect(resumedTurn).not.toContain("sub/AGENTS.md");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
   );
 
   test(
@@ -8243,13 +10141,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held active stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
 
       await session.sendKeys("C-c");
-      const afterFirst = await session.waitForText(
+      // The question shows on the row while it still reads "▪ Cancelling…",
+      // before the cancel is kept, so the wait is for the kept row too.
+      const afterFirst = await session.waitForAllText([
         "What can fx do differently?",
-        TIMEOUT,
-      );
+        "▪ Cancelled",
+      ], TIMEOUT);
       await waitForCondition(() => hold.cancelled, "stream cancellation");
       expect(afterFirst).toContain("▪ Cancelled");
       expect(afterFirst).not.toContain("⊘ Cancelled");
@@ -8431,7 +10331,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(observed.wrapperAliveAtCapture).toBe(true);
       expect(observed.childAliveAtCapture).toBe(false);
       expect(observed.wrapperStatus).toBe(0);
-      expect(observed.sttyAfter).toBe(observed.sttyBefore);
+      expect(terminalModeWithoutPendin(observed.sttyAfter)).toBe(
+        terminalModeWithoutPendin(observed.sttyBefore),
+      );
 
       if (stage === "baseline-silent" || stage === "fatal-reported") {
         expect(observed.childStatus).toBe(1);
@@ -8535,63 +10437,70 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(workspace, "one.txt"), "first fixture\n");
       writeFileSync(join(workspace, "two.txt"), "second fixture\n");
 
+      const readBatch = createHeldSseStream();
+      for (const event of [
+        { type: "text-start", id: "scrollback_text" },
+        {
+          type: "text-delta",
+          id: "scrollback_text",
+          delta: `${pre_tool_lines.slice(0, 5).join("\n")}\n`,
+        },
+        {
+          type: "text-delta",
+          id: "scrollback_text",
+          delta: `${pre_tool_lines.slice(5).join("\n")}\n`,
+        },
+        { type: "text-end", id: "scrollback_text" },
+        {
+          type: "tool-call",
+          toolCallId: "scrollback_read_one",
+          toolName: "read_file",
+          input: { path: "one.txt" },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "scrollback_read_two",
+          toolName: "read_file",
+          input: { path: "two.txt" },
+        },
+      ]) readBatch.sendRaw(sseData(event));
       const scrollback_gateway = startFakeGateway([
-        fakeGatewaySse([
-          { type: "text-start", id: "scrollback_text" },
-          {
-            type: "text-delta",
-            id: "scrollback_text",
-            delta: `${pre_tool_lines.slice(0, 5).join("\n")}\n`,
-          },
-          {
-            type: "text-delta",
-            id: "scrollback_text",
-            delta: `${pre_tool_lines.slice(5).join("\n")}\n`,
-          },
-          { type: "text-end", id: "scrollback_text" },
-          {
-            type: "tool-call",
-            toolCallId: "scrollback_read_one",
-            toolName: "read_file",
-            input: { path: "one.txt" },
-          },
-          {
-            type: "tool-call",
-            toolCallId: "scrollback_read_two",
-            toolName: "read_file",
-            input: { path: "two.txt" },
-          },
-          {
-            type: "finish",
-            finishReason: { unified: "tool-calls", raw: "tool-calls" },
-          },
-        ]),
+        readBatch.response,
         fakeGatewayFinalText(final_text),
       ]);
       gateway = scrollback_gateway;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-status-scrollback-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: scrollback_gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
+        FX_MODEL: MODEL,
+      };
       session = await TmuxSession.create({
         cwd: workspace,
         width: 64,
         height: 16,
         minimumHistoryLines: 200,
         stderrPath,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: "fake-status-scrollback-key",
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-          FX_PERMISSION_MODE: "auto",
-          FX_GATEWAY_BASE_URL: scrollback_gateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
-          FX_TEST_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
-          FX_MODEL: MODEL,
-        },
+        env,
       });
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both fixtures.");
-      await session.waitForText(final_text, TIMEOUT);
-      await Bun.sleep(250);
+      try {
+        await session.waitForText("Preparing to read one.txt, two.txt", TIMEOUT);
+        readBatch.sendRaw(sseData({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        }) + sseData("[DONE]"));
+      } finally {
+        readBatch.close();
+      }
+      await session.waitForReplyAndTurnEnd(final_text, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
       let previous_index = -1;
@@ -8601,10 +10510,37 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(line_index).toBeGreaterThan(previous_index);
         previous_index = line_index;
       }
-      // Both reads share one row that names each file, which is the group's
-      // line.
+      // Live and resumed share the same compact read row; Ctrl+O keeps each call.
       expect(scrollback).toContain("● Read one.txt, two.txt");
+      expect(scrollback).not.toContain("Preparing to read");
+      expect(scrollback).not.toContain("Pending read");
+      await session.sendKeys("C-o");
+      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "● Read one.txt", "● Read two.txt"], TIMEOUT);
+      expect(full).toContain("● Read one.txt");
+      expect(full).toContain("● Read two.txt");
+      await session.sendKeys("C-o");
+      await session.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      const resumedStderr = join(root, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        width: 64,
+        height: 16,
+        minimumHistoryLines: 200,
+        stderrPath: resumedStderr,
+        env,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.waitForText(final_text, TIMEOUT);
+      const resumed = await session.captureFullScrollback();
+      expect(resumed).toContain("● Read one.txt, two.txt");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
     },
     TIMEOUT,
   );
@@ -8708,14 +10644,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "reads of more of two saved files share one row that names each file",
+    "reads of more of two saved files share one compact row live and on resume",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-read-more-rows-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       // Long absolute paths, which the row once cut before the file names.
       const folder = join(workspace, "notes", "command-line-shape-reference-material", "skills", "fx-cli-shape");
       mkdirSync(join(folder, "references"), { recursive: true });
@@ -8726,6 +10662,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(skill, text("SKILL"));
       writeFileSync(rules, text("RULES"));
       const finalText = "READ_MORE_ROWS_FINISHED";
+      const moreBatch = createHeldSseStream();
 
       const readGateway = startDynamicFakeGateway((body) => {
         const request = JSON.parse(body) as { prompt: Array<{ role: string; content: unknown }> };
@@ -8750,50 +10687,87 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const skillHandle = handleOf(skillRead);
         const rulesHandle = handleOf(rulesRead);
         if (!skillHandle || !rulesHandle) return new Response("missing saved read handle", { status: 500 });
-        return fakeGatewaySse([
+        for (const event of [
           { type: "tool-call", toolCallId: "more_skill", toolName: "read_tool_result", input: { request: { handle: skillHandle, start_byte: 4096, byte_count: 1024 } } },
           { type: "tool-call", toolCallId: "more_rules", toolName: "read_tool_result", input: { request: { handle: rulesHandle, start_byte: 4096, byte_count: 1024 } } },
-          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-        ]);
+        ]) moreBatch.sendRaw(sseData(event));
+        return moreBatch.response;
       }, { classifierDecision: "clear" });
       gateway = readGateway;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-read-more-rows-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: readGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: readGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: readGateway.chatUrl,
+        FX_MODEL: MODEL,
+      };
       session = await TmuxSession.create({
         cwd: workspace,
         width: 110,
         height: 35,
         stderrPath,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: "fake-read-more-rows-key",
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_SOUND: "0",
-          FX_AUTO_UPGRADE: "0",
-          FX_PERMISSION_MODE: "auto",
-          FX_GATEWAY_BASE_URL: readGateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: readGateway.chatUrl,
-          FX_TEST_GATEWAY_CHAT_URL: readGateway.chatUrl,
-          FX_MODEL: MODEL,
-        },
+        env,
       });
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both reference files, then read more of each.");
+      try {
+        await session.waitForText("Preparing to read more output from SKILL.md, rules.md", TIMEOUT);
+        moreBatch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        moreBatch.close();
+      }
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trim());
 
-      // One row names both files by name; it neither repeats the full path,
-      // cut at the same place on both rows, nor says the group searched.
+      // Live shares the same compact row as resume by file name; neither
+      // repeats the full path nor says the group searched.
       expect(lines.some((line) => /^[●├└] Read more output from SKILL\.md, rules\.md$/.test(line))).toBe(true);
       expect(lines.filter((line) => line.includes("Read more output from /"))).toEqual([]);
       expect(lines.filter((line) => /^● .*[Ss]earched/.test(line))).toEqual([]);
+      // The full paths can wrap or truncate. Check each result by its content.
+      await session.resizeWindow(160, 95);
+      await session.sendKeys("C-o");
+      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00093", "RULES_LINE_00093"], TIMEOUT);
+      expect(countOccurrences(full, "● Read more output from ")).toBe(2);
+      expect(countOccurrences(full, 'start_byte="4096"')).toBe(2);
+      await session.sendKeys("C-o");
+      await session.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      // Resume uses the same row as the live view.
+      const resumedStderr = join(root, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        width: 110,
+        height: 35,
+        stderrPath: resumedStderr,
+        env,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.waitForText(finalText, TIMEOUT);
+      const resumedLines = (await session.captureFullScrollback()).split("\n").map((line) => line.trim());
+      expect(resumedLines.some((line) => /^[●├└] Read more output from SKILL\.md, rules\.md$/.test(line))).toBe(true);
+      expect(resumedLines.filter((line) => line.includes("Read more output from /"))).toEqual([]);
+      expect(resumedLines.filter((line) => /^● .*[Ss]earched/.test(line))).toEqual([]);
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "searches of one saved file share one row that names the file and each search, while they stream in, once they ran, and after a resume",
+    "searches of one saved file share one compact row live and on resume",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-saved-search-rows-")));
       const home = join(root, "home");
@@ -8801,7 +10775,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       const notes = join(workspace, "notes", "reference-notes.md");
       // Large enough that fx saves the read behind a handle, with each word
       // on one line, so each search's result is short.
@@ -8878,25 +10852,26 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
       const toolRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^[●├└] /.test(line));
-      const running = '● Searching reference-notes.md output for "alpha", "beta", "gamma"';
+      const pendingRow = '● Preparing to search reference-notes.md output for "alpha", "beta", "gamma"';
       const done = '● Searched reference-notes.md output for "alpha", "beta", "gamma"';
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText(running, TIMEOUT);
-      // While the calls wait, one row has the finished row's words: never the
-      // handle, and never one row for each search. The stream holds until
-      // sendRest, so each capture below is a frame of the wait.
+      await session.waitForText(pendingRow, TIMEOUT);
+      // While the calls wait before finish, the preparing group names the
+      // file and its queries in one row: never the handle, and never claiming
+      // execution before finish.
       for (let frame = 0; frame < 30; frame += 1) {
         const rows = toolRows(await session.capturePane());
         expect(rows.filter((row) => row.includes("result-"))).toEqual([]);
-        expect(rows.filter((row) => /Searching|Reading/.test(row))).toEqual([running]);
+        expect(rows.filter((row) => /Searching|Reading/.test(row))).toEqual([]);
+        expect(rows.filter((row) => row.includes("output for "))).toEqual([pendingRow]);
       }
       sendRest?.();
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const live = toolRows(await session.captureFullScrollback());
-      expect(live).toContain(done);
-      expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching"))).toEqual([]);
+      expect(live.filter((row) => row.includes("output for "))).toEqual([done]);
+      expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching") || row.includes("Preparing") || row.includes("Pending"))).toEqual([]);
 
       // Ctrl+O keeps core's row for each search, by the file's path.
       await session.sendKeys("C-o");
@@ -8904,8 +10879,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // wraps a row between "output" and "for", so rows are read with their
       // line breaks and indents joined into single spaces.
       const unwrapped = (pane: string) => pane.replace(/\s+/g, " ");
-      const full = unwrapped(await session.waitForPane((pane) => unwrapped(pane).includes('output for "gamma"'), TIMEOUT));
-      for (const word of words) expect(full).toMatch(new RegExp(`Searched \\S*/reference-notes\\.md output for "${word}"`));
+      const searched = (word: string) => new RegExp(`Searched \\S*/reference-notes\\.md output for "${word}"`);
+      const full = unwrapped(await session.waitForPane((pane) => words.every((word) => searched(word).test(unwrapped(pane))), TIMEOUT));
+      for (const word of words) expect(full).toMatch(searched(word));
       expect(full).not.toContain('output for "alpha", "beta"');
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -8914,7 +10890,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
 
-      // A resume shows the row the live session ended with.
+      // On resume no live row has been painted, so all three queries can share a row.
       const resumedStderr = join(root, "resumed-stderr.log");
       session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
@@ -8940,7 +10916,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // refuses the first one's address before it sends anything.
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        JSON.stringify({ permission: { web_fetch: { "domain:agentclientprotocol.com": "deny" } } }),
+        JSON.stringify({ max_tool_result_bytes: 16 * 1024, permission: { web_fetch: { "domain:agentclientprotocol.com": "deny" } } }),
       );
       const refusedUrl = "http://127.0.0.1/protocol/v1/prompt-turn";
       const deniedUrl = "https://agentclientprotocol.com/protocol/v1/slash-commands";
@@ -8954,7 +10930,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         { url: "user:secret@agentclientprotocol.com/docs", row: unreadable },
         { url: "https://evil.test\\@example.com/spoof", row: unreadable },
         { url: "file://srv/share/x", row: unreadable },
-        // The #4187 review's TUI form: an '@' before a port that is not a number.
+        // The TUI form: an '@' before a port that is not a number.
         { url: "https://user:pw@host:tok_test_T3/x", row: unreadable },
       ];
       // The search of the user's session, which starts with a straight quote.
@@ -9146,7 +11122,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // Ctrl+O keeps core's row, with the whole command.
       await session.sendKeys("C-o");
-      const full = await session.waitForPane((pane) => pane.includes('output for "blob"'), TIMEOUT);
+      const full = await session.waitForAllText(['output for "blob"', "Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1"], TIMEOUT);
       expect(full).toContain("Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1");
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -9175,7 +11151,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       const notes = join(workspace, "notes", "reference-notes.md");
       // Large enough that fx saves the read behind a handle.
       writeFileSync(notes, `${Array.from({ length: 3000 }, (_, index) => `note ${String(index).padStart(5, "0")} of the reference text for the cancelled search rows`).join("\n")}\n`);
@@ -9241,18 +11217,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText('Searching reference-notes.md output for "alpha", "beta"', TIMEOUT);
+      await session.waitForText('Preparing to search reference-notes.md output for "alpha", "beta"', TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
-      // Each cancelled search keeps its own row, and its notice names it as
-      // the row does: by the file's name and the search, never the handle.
+      // Each cancelled search keeps its own row, named by the file's name and
+      // the search, never the handle, and the one cancel shows one notice.
       const live = compactRows(await session.captureFullScrollback());
       expect(live.filter((row) => row.includes("Cancelled"))).toEqual([
         `├ ${cancelled[0]}`,
         `└ ${cancelled[1]}`,
-        `▪ ${cancelled[0]} · What can fx do differently?`,
-        `▪ ${cancelled[1]} · What can fx do differently?`,
+        "▪ Cancelled · What can fx do differently?",
       ]);
       expect(live.filter((row) => row.includes("result-") || row.includes("/reference-notes.md"))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -9451,7 +11426,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const introIndex = scrollback.indexOf(intro);
       const firstTableIndex = scrollback.indexOf(tableMarkers[0]!);
       expect(scrollback.slice(introIndex, firstTableIndex)).not.toMatch(
-        /(?:Thinking \(|\(↑\d)/,
+        /(?:Working \(|Thinking \(|\(↑\d)/,
       );
       expect(escapedScrollback).toContain(prefillMarkers[0]!);
       expect(escapedScrollback).toContain(tableMarkers.at(-1)!);
@@ -9467,8 +11442,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
       root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-mcp-approval-")));
       const dynamicToolName = "mcp_fixture_echo";
-      const argumentSentinel = "FXC194_ARGUMENT_SENTINEL";
-      const secondArgumentSentinel = "FXC194_SECOND_ARGUMENT_SENTINEL";
+      const argumentSentinel = "TST194_ARGUMENT_SENTINEL";
+      const secondArgumentSentinel = "TST194_SECOND_ARGUMENT_SENTINEL";
       for (const decision of ["deny", "allow", "session"] as const) {
         const runRoot = join(root, decision);
         const home = join(runRoot, "home");
@@ -9481,7 +11456,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           JSON.stringify({}),
         );
         const fixture = writeDelayedMcpFixture(runRoot, home, 0);
-        const finalText = `FXC194_${decision.toUpperCase()}_COMPLETE`;
+        const finalText = `TST194_${decision.toUpperCase()}_COMPLETE`;
         const mcpGateway = startFakeGateway([
           fakeGatewaySse([
             {
@@ -9546,10 +11521,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
           await session.waitForComposer(TIMEOUT);
           await session.sendText("Run the MCP fixture with the exact sentinel.");
-          const approval = await session.waitForText(
+          const approval = await session.waitForAllText([
             "Allow this MCP tool call?",
-            TIMEOUT,
-          );
+            "MCP tool",
+            "Arguments for this request",
+            "Allow once",
+            "Allow this MCP tool for this session",
+            "Deny",
+            "Fixture to echo · Arguments for this request",
+            `{"text":"${argumentSentinel}"}`,
+          ], TIMEOUT);
           expect(approval).toContain("MCP tool");
           expect(approval).toContain("Arguments for this request");
           expect(approval).toContain("Allow once");
@@ -9596,9 +11577,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
       const dynamicToolName = "mcp_fixture_echo";
-      const argumentTail = "FXC194_OVERLONG_TAIL";
-      const overlongText = `FXC194_OVERLONG_HEAD_${"x".repeat(5_000)}\u001b[31m${argumentTail}`;
-      const finalText = "FXC194_NARROW_DENY_COMPLETE";
+      const argumentTail = "TST194_OVERLONG_TAIL";
+      const overlongText = `TST194_OVERLONG_HEAD_${"x".repeat(5_000)}\u001b[31m${argumentTail}`;
+      const finalText = "TST194_NARROW_DENY_COMPLETE";
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       writeFileSync(
@@ -9656,13 +11637,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the MCP fixture with overlong arguments.");
-      const approval = await session.waitForText(
+      const approval = await session.waitForAllText([
         "Allow this MCP tool call?",
-        TIMEOUT,
-      );
+        "Fixture to echo · ",
+        "TST194_OVER",
+        "…",
+      ], TIMEOUT);
       expect(approval).toContain("Fixture to echo · ");
       expect(approval).not.toContain(dynamicToolName);
-      expect(approval).toContain("FXC194_OVER");
+      expect(approval).toContain("TST194_OVER");
       expect(approval).toContain("…");
       expect(approval).not.toContain(argumentTail);
       expect(approval.split("\n").every((line) => [...line].length <= 44)).toBe(true);
@@ -9703,7 +11686,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       let executedBeforeRetry: boolean | undefined;
       let executionAtFinal: string | undefined;
-      let executionBeforeNextRetry: string | undefined;
       const refreshGateway = startFakeGateway([
         fakeShellRun("before_instruction_refresh", command, { cwd: nested }),
         () => {
@@ -9717,10 +11699,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           return fakeGatewayFinalText(finalText);
         },
         fakeShellRun("retained_scope_next_turn", command, { cwd: nested }),
-        () => {
-          executionBeforeNextRetry = readFileSync(markerPath, "utf8");
-          return fakeShellRun("changed_scope_after_refresh", command, { cwd: nested });
-        },
         fakeGatewayFinalText(nextFinalText),
       ]);
       gateway = refreshGateway;
@@ -9767,14 +11745,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       }
 
       // The rules file changes before the next turn. The instructions stay as the
-      // session started them; the call that reaches the folder again gets the
-      // current rules on its tool result, replacing the earlier copy, and runs
-      // only when the model issues it again (D93).
+      // session started them; the next turn's own message carries the current
+      // rules, replacing the earlier copy, so the call that reaches the folder
+      // again runs at once and its result carries no rules.
       writeFileSync(join(nested, "AGENTS.md"), `${currentInstruction}\n`);
       await session.sendText("Run that same command once more.");
       await session.waitForText(nextFinalText, TIMEOUT);
       await session.waitForComposer(TIMEOUT);
-      expect(refreshGateway.requests).toHaveLength(6);
+      expect(refreshGateway.requests).toHaveLength(5);
       for (const request of refreshGateway.requests.slice(3)) {
         const instructions = (parseGatewayRequest(request.body).prompt ?? [])
           .filter((message) => message.role === "system")
@@ -9782,15 +11760,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(instructions).not.toContain(currentInstruction);
         expect(instructions).not.toContain(instruction);
       }
-      expect(refreshGateway.requests[3]!.body).not.toContain(currentInstruction);
-      const refreshedPrompt = parseGatewayRequest(refreshGateway.requests[4]!.body).prompt ?? [];
-      const refreshedResult = refreshedPrompt[refreshedPrompt.length - 1]!;
-      expect(refreshedResult.role).toBe("tool");
-      const refreshedOutput = JSON.stringify(refreshedResult.content);
-      expect(refreshedOutput).toContain("Scoped project instructions were added before execution.");
-      expect(refreshedOutput).toContain("The rules below replace the earlier copy from the same file.");
-      expect(refreshedOutput).toContain(currentInstruction);
-      expect(executionBeforeNextRetry).toBe("executed\n");
+      const nextTurnPrompt = parseGatewayRequest(refreshGateway.requests[3]!.body).prompt ?? [];
+      const nextTurnMessage = JSON.stringify(nextTurnPrompt.filter((message) => message.role === "user").at(-1));
+      expect(nextTurnMessage).toContain("The rules below replace the earlier copy from the same file.");
+      expect(nextTurnMessage).toContain(currentInstruction);
+      const ranPrompt = parseGatewayRequest(refreshGateway.requests[4]!.body).prompt ?? [];
+      const ranResult = ranPrompt[ranPrompt.length - 1]!;
+      expect(ranResult.role).toBe("tool");
+      const ranOutput = JSON.stringify(ranResult.content);
+      expect(ranOutput).not.toContain("Scoped project instructions were added before execution.");
+      expect(ranOutput).not.toContain("The rules below replace the earlier copy from the same file.");
+      expect(ranOutput).not.toContain("scoped-rules");
       expect(readFileSync(markerPath, "utf8")).toBe("executed\nexecuted\n");
       // Neither turn's hold for project instructions gets a row.
       expect(countOccurrences(await session.captureFullScrollback(), refreshLabel)).toBe(0);
@@ -9899,19 +11879,21 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(compact).not.toContain(`Running ${unsupportedToolName}`);
 
       await session.resizeWindow(72, 24);
-      const resized = await session.waitForText(header, TIMEOUT);
+      const resized = await session.waitForAllText([header, `Couldn't run ${unsupportedToolName}`, `Ran ${supportedCommand}`], TIMEOUT);
       expect(resized).toContain(`Couldn't run ${unsupportedToolName}`);
       expect(resized).toContain(`Ran ${supportedCommand}`);
 
       await session.sendKeys("C-o");
-      // Ctrl+O gives each call its own line with its mark, without the tree marks.
-      const full = await session.waitForText(
-        `● Failed ${unsupportedToolName}`,
-        TIMEOUT,
-      );
-      expect(full).toContain(`● Failed ${unsupportedToolName}`);
+      // Ctrl+O gives each call its own line with its mark, without the tree
+      // marks, and a failed call says what it tried, as its compact row does.
+      const full = await session.waitForAllText([
+        `● Couldn't run ${unsupportedToolName}`,
+        `● Ran ${supportedCommand}`,
+      ], TIMEOUT);
+      expect(full).toContain(`● Couldn't run ${unsupportedToolName}`);
       expect(full).toContain(`● Ran ${supportedCommand}`);
-      expect(countOccurrences(full, `Failed ${unsupportedToolName}`)).toBe(1);
+      expect(countOccurrences(full, `Couldn't run ${unsupportedToolName}`)).toBe(1);
+      expect(full).not.toContain(`Failed ${unsupportedToolName}`);
       expect(countOccurrences(full, `Ran ${supportedCommand}`)).toBe(1);
       await session.sendKeys("C-o");
       await session.waitForText(header, TIMEOUT);
@@ -10674,33 +12656,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const nestedCommand = `cd ${nested} && pwd`;
       const thirdCommand = "printf TOOL_SUMMARY_THIRD_COMMAND";
       const finalText = "TOOL_SUMMARY_FINAL";
-      const summaryGateway = startFakeGateway([
-        fakeGatewaySse([
-          {
-            type: "tool-call",
-            toolCallId: "tool_summary_first",
-            toolName: "shell",
-            input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: firstCommand } },
-          },
-          {
-            type: "tool-call",
-            toolCallId: "tool_summary_nested",
-            toolName: "shell",
-            input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: nestedCommand } },
-          },
-          {
-            type: "tool-call",
-            toolCallId: "tool_summary_third",
-            toolName: "shell",
-            input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: thirdCommand } },
-          },
-          {
-            type: "finish",
-            finishReason: { unified: "tool-calls", raw: "tool-calls" },
-          },
-        ]),
-        fakeGatewayFinalText(finalText),
-      ]);
+      const batch = createHeldSseStream();
+      for (const [id, command] of [["first", firstCommand], ["nested", nestedCommand], ["third", thirdCommand]]) {
+        batch.sendRaw(sseData({
+          type: "tool-call",
+          toolCallId: `tool_summary_${id}`,
+          toolName: "shell",
+          input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command } },
+        }));
+      }
+      const summaryGateway = startFakeGateway([batch.response, fakeGatewayFinalText(finalText)]);
       gateway = summaryGateway;
 
       const gatewayEnv = {
@@ -10731,21 +12696,25 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the prepared command summary fixture.");
+      try {
+        await session.waitForText("● Writing 3 commands", TIMEOUT);
+        batch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        batch.close();
+      }
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
 
       const compact = await session.captureFullScrollback();
-      // The no-op cd drops out of the short form; Ctrl-O keeps the full command.
-      // The three commands share one row by their steps, which is the
-      // group's line and counts them; printf ran again after pwd, so it
-      // comes last. Ctrl+O shows each.
-      expect(compact).toContain("● Ran pwd, printf · 3 calls ✓\n");
+      // Live and resumed group all three commands into one compact row.
+      const liveRows = "● Ran pwd, printf · 3 calls ✓";
+      expect(compact).toContain(liveRows);
       expect(withoutWorkspaceStatusline(compact)).not.toContain(workspace);
       expect(compact).not.toContain(`Ran ${firstCommand}`);
 
       await session.resizeWindow(80, 24);
-      await session.waitForText("● Ran pwd, printf · 3 calls ✓", TIMEOUT);
+      await session.waitForText(liveRows, TIMEOUT);
       await session.sendKeys("C-o");
-      const fullAtTail = await session.waitForText(finalText, TIMEOUT);
+      const fullAtTail = await session.waitForAllText([finalText, `● Ran ${thirdCommand}`], TIMEOUT);
       let fullAtNested = fullAtTail;
       for (let page = 0; page < 10 && !fullAtNested.includes(
         "● Ran cd ./vercel/packages/cli/test/fixtures/unit/commands/git/connect/unlink",
@@ -10790,7 +12759,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await session.sendKeys("C-o");
-      await session.waitForText("● Ran pwd, printf · 3 calls ✓", TIMEOUT);
+      await session.waitForText(liveRows, TIMEOUT);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       await session.kill();
@@ -10855,6 +12824,74 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // restore when the link is the row's first content.
       expect(line).toContain("\x1b[38;5;75m");
       expect(line).toContain("\x1b[4m");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a link label shows its bold and code as styles in a paragraph and a table cell",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-link-label-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const stderrPath = join(root, "stderr.log");
+
+      const labelGateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "Opened [**PR #536**](https://example.com/536) end\n\n" +
+            "| Link | Note |\n" +
+            "| --- | --- |\n" +
+            "| [`fx ask --json` tool calls](https://example.com/ask) | code |\n",
+        ),
+      ]);
+      gateway = labelGateway;
+      session = await TmuxSession.create({
+        cwd: workspace,
+        width: 100,
+        height: 30,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-link-label-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: labelGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: labelGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: labelGateway.chatUrl,
+          FX_MODEL: MODEL,
+        },
+      });
+
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("link labels please");
+      await session.waitForText("Note", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const escapes = await session.captureFullScrollbackEscapes();
+      const shown = (line: string) =>
+        line.replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
+      const rows = escapes.split("\n");
+
+      const opened = rows.find((row) => row.includes("Opened")) ?? "";
+      expect(shown(opened)).toBe("  Opened PR #536 end");
+      expect(opened).toContain("\x1b]8;id=fx-");
+      expect(opened).toContain("https://example.com/536");
+      // tmux writes a cell's SGR before the link that holds it.
+      const beforeLabel = opened.slice(opened.indexOf("Opened"), opened.indexOf("PR #536"));
+      const labelSgr = [...beforeLabel.matchAll(/\x1b\[([0-9;]*)m/g)];
+      expect(labelSgr.some((sgr) => sgr[1].split(";").includes("1"))).toBe(true);
+
+      // The column is as wide as the label as shown, without its backticks.
+      const label = "fx ask --json tool calls";
+      const header = rows.find((row) => row.includes("Note")) ?? "";
+      expect(shown(header)).toBe(`  │ ${"Link".padEnd(label.length)} │ Note │`);
+      const cell = rows.find((row) => row.includes("tool calls")) ?? "";
+      expect(shown(cell)).toBe(`  │ ${label} │ code │`);
+      expect(cell).toContain("https://example.com/ask");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
   );
@@ -11600,16 +13637,19 @@ test.skipIf(!tmuxAvailable())("a ping refused for an API key is not sent again",
   expect(readFileSync(stderr, "utf8")).toBe("");
 }, 60_000);
 
+// A running turn's row before its model writes or calls a tool.
+const TURN_WORD_ROW = /Working|Thinking/;
+
 // The first broken rule of a pane that must show every `needle` with a blank
-// row above the thinking row, or null when it holds.
+// row above the turn's row, or null when it holds.
 function steeringGridProblem(grid: string[], needles: string[]): string | null {
   const lines = grid.map((line) => line.trimEnd());
   for (const needle of needles) {
     if (!lines.some((line) => line.includes(needle))) return `missing ${JSON.stringify(needle)}`;
   }
-  const thinking = lines.findIndex((line) => line.includes("Thinking"));
-  if (thinking < 1) return "no thinking row";
-  if (lines[thinking - 1] !== "") return "no blank row above the thinking row";
+  const turnRow = lines.findIndex((line) => TURN_WORD_ROW.test(line));
+  if (turnRow < 1) return "no turn row";
+  if (lines[turnRow - 1] !== "") return "no blank row above the turn row";
   return null;
 }
 
@@ -11803,7 +13843,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     const allShown = beforeReply.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
     if (allShown < 0) problems.push(`${steer.name}: no recorded frame before the reply shows the queued cards`);
     const heldFrames = allShown < 0 ? [] : beforeReply.slice(allShown);
-    const bad = heldFrames.find((rows) => rows.some((row) => row.includes("Thinking")) && steeringGridProblem(rows, steer.needles) !== null);
+    const bad = heldFrames.find((rows) => rows.some((row) => TURN_WORD_ROW.test(row)) && steeringGridProblem(rows, steer.needles) !== null);
     if (bad) problems.push(`${steer.name}: a recorded frame has ${steeringGridProblem(bad, steer.needles)}\n${bad.join("\n")}`);
     rmSync(root, { recursive: true, force: true });
     root = null;
@@ -11978,11 +14018,42 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   }
 }, 60_000);
 
+test.skipIf(!tmuxAvailable())("a provider-run search without an input start appears between the two text segments", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-search-order-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const host = startGateway(() => fakeGatewaySse([
+    { type: "text-delta", id: "opening", delta: "Checking sources. " },
+    { type: "tool-call", toolCallId: "s", toolName: "exa_search", input: { query: "Zig" }, providerExecuted: true },
+    { type: "tool-result", toolCallId: "s", result: { results: [{ url: "https://example.org" }] } },
+    { type: "text-delta", id: "answer", delta: "Found the release." },
+    { type: "finish", finishReason: { unified: "stop" } },
+  ]));
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 70, height: 26, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  await session.waitForStableComposer(TIMEOUT);
+  await session.sendText("Look up the release.");
+  await session.waitForReplyAndTurnEnd("Found the release.", TIMEOUT);
+  for (const width of [70, 48, 110]) {
+    if (width !== 70) await session.resizeWindow(width, 26);
+    const screen = (await session.capturePaneGrid()).join("\n");
+    expect(screen).toMatch(/Checking sources\.[\s\S]*Searched[\s\S]*Found the release\./);
+  }
+}, 60_000);
+
 // AI Gateway runs its own searches, so one reply streams the searches, their
 // results, and then the whole answer. Rows after a live search row stay out
 // of terminal history, so each search row must end when its result streams
 // in: otherwise the answer rows that scroll off the top show nowhere until
-// the reply ends (FXC-3544).
+// the reply ends.
 test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches reaches scrollback while the reply streams", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-scrollback-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -12041,3 +14112,2210 @@ test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches re
   expect(scrollback.split("Searched the web · 3 queries").length - 1).toBe(1);
   expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
 }, 60_000);
+
+// A steer typed while a reply streams after a provider-run search waits for the
+// search, then joins the turn as the reply ends: no tool of fx's runs, so the
+// turn takes it there instead of running it as a turn of its own.
+test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provider-run search joins the turn", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-steer-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  const tracePath = join(root, "trace.log"), stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const steer = "STEER_DURING_PROVIDER_SEARCH";
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const turnBodies: string[] = [];
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Provider search steer title");
+    turnBodies.push(raw);
+    if (turnBodies.length > 1) return fakeGatewayFinalText("STEERED_AFTER_SEARCH_DONE");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        const id = "provider_search", input = { query: "STEER_SEARCH_QUERY" };
+        controller.enqueue(frame({ type: "text-delta", id: "intro", delta: "STEER_SEARCH_INTRO\n" }));
+        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+        controller.enqueue(frame({ type: "tool-input-end", id }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SEARCH\n" }));
+        await released;
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "SEARCH_ANSWER_DONE\n" }));
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 30, isolated: true, stderrPath,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search-steer", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker",
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("Search for the steer fixture.");
+    await session.waitForText("HELD_AFTER_SEARCH", TIMEOUT);
+    await session.sendText(steer);
+    // The search's start holds the steer: it waits while the reply streams.
+    await session.waitForText(`┋ ${steer}`, TIMEOUT);
+    expect(turnBodies).toHaveLength(1);
+  } finally {
+    release();
+  }
+  await session.waitForReplyAndTurnEnd("STEERED_AFTER_SEARCH_DONE", TIMEOUT);
+  expect(turnBodies).toHaveLength(2);
+  expect(turnBodies[1]).toContain("SEARCH_ANSWER_DONE");
+  const replies = JSON.parse(turnBodies[1]).prompt.filter((message: any) => message.role === "assistant");
+  expect(replies.map((message: any) => message.content.map((part: any) => part.text ?? part.toolCallId))).toEqual([
+    ["STEER_SEARCH_INTRO\n", "provider_search"],
+    ["HELD_AFTER_SEARCH\nSEARCH_ANSWER_DONE\n"],
+  ]);
+  expect(turnBodies[1]).toContain("<user_steering>");
+  expect(turnBodies[1]).toContain(steer);
+  expect(readFileSync(tracePath, "utf8")).not.toContain("event=steering_deferred_to_next_turn");
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+// A reply is refused whole when any call in it breaks admission, here a
+// call whose id is not a string. A valid provider-run search after it in
+// the same reply must not end early: its row would read as done, and its
+// large result would be stored, before fx refuses the reply.
+test.skipIf(!tmuxAvailable())("a provider-run search after a refused call of the same reply never ends early", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-refused-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Refused search title");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "tool-call", toolCallId: 123, toolName: "exa_search", input: { query: "REFUSED_FIRST" }, providerExecuted: true }));
+        const id = "valid_second", input = { query: "VALID_SECOND_QUERY" };
+        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+        controller.enqueue(frame({ type: "tool-input-end", id }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "big", text: "r".repeat(70 * 1024) }] } }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_REFUSED_SEARCH\n" }));
+        await released;
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("search twice");
+    await session.waitForText("HELD_AFTER_REFUSED_SEARCH", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  } finally {
+    release();
+  }
+  await session.waitForText("Request failed", TIMEOUT);
+  expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  const sessionsRoot = join(home, ".fx", "sessions", "v2");
+  const stored = existsSync(sessionsRoot)
+    ? readdirSync(sessionsRoot, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile() && entry.parentPath.endsWith("blobs"))
+    : [];
+  expect(stored.filter((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8").includes("r".repeat(1024)))).toEqual([]);
+}, 60_000);
+
+// A call sent again with an earlier turn's id, tool, and arguments takes that
+// id back, so a provider-run search with the same id makes the reply hold it
+// twice, and fx refuses the reply whole. A search later in that reply must not
+// end early: it would read as done, and its large result would be stored,
+// before fx refuses the reply.
+test.skipIf(!tmuxAvailable())("a provider-run search after a call sent again under a taken id never ends early", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-sent-again-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "a.txt"), "first read\n");
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  let replies = 0;
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Sent again title");
+    replies += 1;
+    if (replies === 1) return fakeGatewayToolCall("dup_call", "read_file", { path: "a.txt" });
+    if (replies === 2) return fakeGatewayFinalText("TURN_ONE_DONE");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "tool-call", toolCallId: "dup_call", toolName: "read_file", input: { path: "a.txt" } }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: "dup_call", toolName: "exa_search", input: { query: "COLLIDING_QUERY" }, providerExecuted: true }));
+        const id = "c3", input = { query: "LATER_QUERY" };
+        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+        controller.enqueue(frame({ type: "tool-input-end", id }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "big", text: "s".repeat(70 * 1024) }] } }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SENT_AGAIN\n" }));
+        await released;
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("read the file");
+    await session.waitForReplyAndTurnEnd("TURN_ONE_DONE", TIMEOUT);
+    await session.sendText("read it again and search");
+    await session.waitForText("HELD_AFTER_SENT_AGAIN", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  } finally {
+    release();
+  }
+  await session.waitForText("Request failed", TIMEOUT);
+  expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  const sessionsRoot = join(home, ".fx", "sessions", "v2");
+  const stored = existsSync(sessionsRoot)
+    ? readdirSync(sessionsRoot, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile() && entry.parentPath.endsWith("blobs"))
+    : [];
+  expect(stored.filter((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8").includes("s".repeat(1024)))).toEqual([]);
+}, 60_000);
+
+const COMMITTED_FRAME_RE = /attempt_end outcome=committed reasons=(\S+)/g;
+
+async function startLateCommandLiveReplySession(options: {
+  prefix: string;
+  width: number;
+  height: number;
+  emitLines: boolean;
+  heldText: string;
+  visiblePrefix: string;
+  extraResponses?: FakeGatewayResponse[];
+}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), options.prefix)));
+  const home = join(dir, "home");
+  const workspace = join(dir, "workspace");
+  const trace = join(dir, "trace.log");
+  const tape = join(dir, "tape.fxtp");
+  const stderr = join(dir, "stderr.log");
+  const started = join(workspace, "started");
+  const gate = join(workspace, "gate");
+  const done = join(workspace, "done");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: MODEL }));
+
+  const body = options.emitLines ? "printf 'LATE_WARN_1\\nLATE_WARN_2\\nLATE_WARN_3\\n'" : ":";
+  const bgCmd =
+    `touch ${shellQuote(started)}; ` +
+    `i=0; while [ ! -f ${shellQuote(gate)} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; ` +
+    `${body}; touch ${shellQuote(done)}`;
+
+  const held = heldFakeGatewayFinalText();
+  held.send(options.heldText);
+  const host = startFakeGateway([
+    fakeShellRun("bg_cmd_1", bgCmd, { profile: "clean", yield_time_ms: 100 }),
+    held.response,
+    ...(options.extraResponses ?? []),
+  ]);
+
+  let tmuxSession: TmuxSession | null = null;
+  const cleanup = async () => {
+    held.dispose();
+    if (tmuxSession) {
+      await tmuxSession.kill();
+      tmuxSession = null;
+    }
+    host.stop();
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  try {
+    tmuxSession = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath: stderr,
+      width: options.width,
+      height: options.height,
+      isolated: true,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-late-cmd-live-reply",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_RECORD: tape,
+        FX_DEBUG_RECORD_SILENT_BANNER: "1",
+        FX_TRACE_LOG: trace,
+        FX_TRACE_SCOPES: "frame_schedule",
+      },
+    });
+
+    await tmuxSession.waitForStableComposer(TIMEOUT);
+    await tmuxSession.sendText("run the background command and report");
+    await waitForPath(started, TIMEOUT);
+    await tmuxSession.waitForText(options.visiblePrefix, TIMEOUT);
+
+    // Wait for a non-transcript committed frame so earlier pacer reveals settle before opening the gate.
+    const settledStart = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+    await waitForCondition(() => {
+      if (!existsSync(trace)) return false;
+      for (const match of readFileSync(trace, "utf8").slice(settledStart).matchAll(COMMITTED_FRAME_RE)) {
+        if (!match[1].includes("transcript")) return true;
+      }
+      return false;
+    }, "idle frame after held reply reveal", TIMEOUT);
+
+    const traceBeforeGate = readFileSync(trace, "utf8").length;
+    writeFileSync(gate, "");
+    await waitForPath(done, TIMEOUT);
+
+    if (options.emitLines) {
+      await waitForCondition(
+        () => /attempt_end outcome=committed reasons=\S*transcript/.test(readFileSync(trace, "utf8").slice(traceBeforeGate)),
+        "committed transcript frame for late command output",
+        TIMEOUT,
+      );
+    }
+    const traceAfterDone = readFileSync(trace, "utf8").length;
+    await waitForCondition(
+      () => /attempt_end outcome=committed/.test(readFileSync(trace, "utf8").slice(traceAfterDone)),
+      "committed frame after background command exit",
+      TIMEOUT,
+    );
+
+    return {
+      session: tmuxSession,
+      held,
+      tape,
+      closeSession: async () => {
+        if (!tmuxSession) return;
+        await tmuxSession.sendText("/quit");
+        expect(await tmuxSession.waitForSessionEnd(10_000)).toBe(true);
+        tmuxSession = null;
+      },
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
+for (const size of [
+  { label: "80x24", width: 80, height: 24 },
+  { label: "155x79", width: 155, height: 79 },
+] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `earlier yielded command output keeps held live reply visible on every frame at ${size.label} and matches silent completion`,
+    async () => {
+      const runVariant = async (variant: "three-lines" | "silent") => {
+        const run = await startLateCommandLiveReplySession({
+          prefix: `fx-late-cmd-live-reply-${variant}-`,
+          width: size.width,
+          height: size.height,
+          emitLines: variant === "three-lines",
+          heldText: "HELD_LIVE_REPLY_VISIBLE keeps reading while command runs and more ",
+          visiblePrefix: "HELD_LIVE_REPLY_VISIBLE keeps reading while command",
+        });
+        try {
+          expect(await run.session.capturePane()).toContain("HELD_LIVE_REPLY_VISIBLE");
+
+          run.held.release("FINAL_TAIL_MARKER\n");
+          await run.session.waitForReplyAndTurnEnd("FINAL_TAIL_MARKER", TIMEOUT);
+          const scrollback = await run.session.captureFullScrollback();
+          expect(scrollback.split("HELD_LIVE_REPLY_VISIBLE").length - 1).toBe(1);
+          expect(scrollback.split("FINAL_TAIL_MARKER").length - 1).toBe(1);
+
+          await run.closeSession();
+          const replay = bunSpawnFxSync(["replay", run.tape, "--frames"], { stdout: "pipe", stderr: "pipe" });
+          expect(replay.exitCode).toBe(0);
+          expect(new TextDecoder().decode(replay.stderr)).toBe("");
+          const frames = new TextDecoder()
+            .decode(replay.stdout)
+            .split(/^--- frame \d+ .*$/m)
+            .filter((chunk) => chunk.trim().length > 0);
+          const firstSeen = frames.findIndex((chunk) => chunk.includes("HELD_LIVE_REPLY_VISIBLE"));
+          const settledAt = frames.findIndex((chunk, idx) => idx >= firstSeen && chunk.includes("FINAL_TAIL_MARKER"));
+          expect(firstSeen).toBeGreaterThanOrEqual(0);
+          expect(settledAt).toBeGreaterThanOrEqual(firstSeen);
+          const windowFrames = frames.slice(firstSeen, settledAt + 1);
+          const missing = windowFrames.filter((chunk) => !chunk.includes("HELD_LIVE_REPLY_VISIBLE"));
+          const doubled = windowFrames.filter(
+            (chunk) => (chunk.match(/HELD_LIVE_REPLY_VISIBLE/g) ?? []).length !== 1,
+          );
+          expect({
+            variant,
+            size: size.label,
+            missingCount: missing.length,
+            doubledCount: doubled.length,
+            sample: missing[0] ?? doubled[0] ?? "",
+          }).toEqual({
+            variant,
+            size: size.label,
+            missingCount: 0,
+            doubledCount: 0,
+            sample: "",
+          });
+          return scrollback;
+        } finally {
+          await run.cleanup();
+        }
+      };
+
+      const withOutput = await runVariant("three-lines");
+      const silent = await runVariant("silent");
+      expect(withOutput).toContain("HELD_LIVE_REPLY_VISIBLE");
+      expect(silent).toContain("HELD_LIVE_REPLY_VISIBLE");
+      expect(withOutput).toContain("FINAL_TAIL_MARKER");
+      expect(silent).toContain("FINAL_TAIL_MARKER");
+    },
+    90_000,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "cancelling a held reply after earlier command output preserves partial text and keeps the next turn clean",
+  async () => {
+    const run = await startLateCommandLiveReplySession({
+      prefix: "fx-late-cmd-cancel-",
+      width: 80,
+      height: 24,
+      emitLines: true,
+      heldText: "PARTIAL_HELD_BEFORE_ESC keeps visible while background emits and more ",
+      visiblePrefix: "PARTIAL_HELD_BEFORE_ESC keeps visible while background",
+      extraResponses: [fakeGatewayFinalText("NEXT_TURN_CLEAN_REPLY")],
+    });
+    try {
+      expect(await run.session.capturePane()).toContain("PARTIAL_HELD_BEFORE_ESC");
+
+      await run.session.sendInterruptEscapePair(TIMEOUT);
+      await run.session.waitForText("Cancelled", TIMEOUT);
+      const afterEsc = await run.session.captureFullScrollback();
+      expect(afterEsc.split("PARTIAL_HELD_BEFORE_ESC").length - 1).toBe(1);
+      expect(afterEsc).toContain("Cancelled");
+
+      run.held.release("STALE_AFTER_CANCEL\n");
+      await run.session.sendText("second turn");
+      await run.session.waitForReplyAndTurnEnd("NEXT_TURN_CLEAN_REPLY", TIMEOUT);
+      const finalScrollback = await run.session.captureFullScrollback();
+      expect(finalScrollback).toContain("PARTIAL_HELD_BEFORE_ESC");
+      expect(finalScrollback).toContain("NEXT_TURN_CLEAN_REPLY");
+      expect(finalScrollback).not.toContain("STALE_AFTER_CANCEL");
+    } finally {
+      await run.cleanup();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "complete paragraph appears in one frame and following tool header appears without timer delay",
+  async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-no-word-pacing-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const tracePath = join(root, "trace.log");
+    const tapePath = join(root, "session.fxtape");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    writeFileSync(join(workspace, "README.md"), "Run zig build test.\n");
+    writeFileSync(tracePath, "");
+    writeFileSync(stderrPath, "");
+
+    const paraWords = Array.from({ length: 24 }, (_, i) => `npw${String(i + 1).padStart(2, "0")}`);
+    const paragraph = `${paraWords.join(" ")}\n\n`;
+    const encoder = new TextEncoder();
+    const sse = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+    let releaseFinish!: () => void;
+    const finishReleased = new Promise<void>((resolve) => {
+      releaseFinish = resolve;
+    });
+    let calls = 0;
+    const host = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Next-frame reply");
+      calls += 1;
+      if (calls === 1) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(sse({ type: "text-start", id: "t1" }));
+              controller.enqueue(sse({ type: "text-delta", id: "t1", delta: paragraph }));
+              controller.enqueue(sse({ type: "text-end", id: "t1" }));
+              controller.enqueue(sse({ type: "tool-input-start", id: "read_immediate", toolName: "read_file" }));
+              controller.enqueue(
+                sse({ type: "tool-input-delta", id: "read_immediate", delta: JSON.stringify({ path: "README.md" }) }),
+              );
+              controller.enqueue(sse({ type: "tool-input-end", id: "read_immediate" }));
+              controller.enqueue(
+                sse({
+                  type: "tool-call",
+                  toolCallId: "read_immediate",
+                  toolName: "read_file",
+                  input: { path: "README.md" },
+                }),
+              );
+              await finishReleased;
+              controller.enqueue(
+                sse({
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool-calls" },
+                  usage: { inputTokens: { total: 10 }, outputTokens: { total: 25 } },
+                }),
+              );
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return fakeGatewayFinalText("NEXT_FRAME_TOOL_FOLLOWUP_DONE");
+    });
+    gateway = host;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      width: 155,
+      height: 79,
+      isolated: true,
+      remainOnExit: true,
+      stderrPath,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-no-word-pacing",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "pacer,worker",
+        FX_RECORD: tapePath,
+        FX_SYNC_UPDATES: "1",
+        NO_COLOR: "1",
+      },
+    });
+
+    try {
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("Check the readme without pacing.");
+      // Both the entire 24-word paragraph and the following tool header must
+      // appear while the gateway response is still held open before finish.
+      await session.waitForText("npw24", TIMEOUT);
+      await session.waitForText("README.md", TIMEOUT);
+      const heldPane = await session.capturePane();
+      expect(heldPane).toContain("npw01");
+      expect(heldPane).toContain("npw24");
+      expect(heldPane).toContain("README.md");
+    } finally {
+      releaseFinish();
+    }
+
+    await session.waitForReplyAndTurnEnd("NEXT_FRAME_TOOL_FOLLOWUP_DONE", TIMEOUT);
+    const frames = await readWholeStdoutFrames(tapePath, TIMEOUT);
+    const joined = Buffer.concat(frames.map((f) => f.payload)).toString("utf8");
+    const syncBegin = "\x1b[?2026h";
+    const syncEnd = "\x1b[?2026l";
+    const paints: string[] = [];
+    let at = 0;
+    while (at < joined.length) {
+      const start = joined.indexOf(syncBegin, at);
+      if (start < 0) break;
+      const end = joined.indexOf(syncEnd, start + syncBegin.length);
+      if (end < 0) break;
+      paints.push(withoutEscapes(joined.slice(start + syncBegin.length, end)));
+      at = end + syncEnd.length;
+    }
+    const firstParagraphPaint = paints.find((paint) => paint.includes("npw01"));
+    expect(firstParagraphPaint).toBeDefined();
+    for (const word of paraWords) {
+      expect(firstParagraphPaint!).toContain(word);
+    }
+
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).not.toContain("assistant_text_drain_blocked");
+
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session.paneStatus().status).toBe(0);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "full-screen scrollback burst shows every row once and in order",
+  async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-scrollback-burst-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    writeFileSync(stderrPath, "");
+
+    const leadRows = Array.from({ length: 24 }, (_, i) => `LEAD_ROW_${String(i + 1).padStart(2, "0")}`);
+    const burstRows = Array.from({ length: 45 }, (_, i) => `BURST_ROW_${String(i + 1).padStart(2, "0")}`);
+    let calls = 0;
+    const host = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Scrollback burst");
+      calls += 1;
+      if (calls === 1) return fakeGatewayFinalText(`${leadRows.join("\n")}\n\n`);
+      return fakeGatewayFinalText(`${burstRows.join("\n")}\n\n`);
+    });
+    gateway = host;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      width: 80,
+      height: 24,
+      isolated: true,
+      remainOnExit: true,
+      stderrPath,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-scrollback-burst",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      },
+    });
+
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("Fill the screen.");
+    await session.waitForReplyAndTurnEnd("LEAD_ROW_24", TIMEOUT);
+
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("Send the burst.");
+    await session.waitForReplyAndTurnEnd("BURST_ROW_45", TIMEOUT);
+
+    const scrollback = await session.captureFullScrollback();
+    let prevPos = -1;
+    for (const token of burstRows) {
+      const first = scrollback.indexOf(token);
+      const last = scrollback.lastIndexOf(token);
+      expect(first).toBeGreaterThan(prevPos);
+      expect(last).toBe(first);
+      prevPos = first;
+    }
+
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session.paneStatus().status).toBe(0);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows once on unclosed EOF and stream failure", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-paused-block-end-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  const tracePath = join(root, "trace.log"), stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), "{}");
+  writeFileSync(tracePath, "");
+  writeFileSync(stderrPath, "");
+
+  const makeGate = () => {
+    let done = false;
+    let resolveFn!: () => void;
+    const promise = new Promise<void>((resolve) => { resolveFn = resolve; });
+    return {
+      wait: () => promise,
+      release: () => {
+        if (done) return;
+        done = true;
+        resolveFn();
+      },
+    };
+  };
+  const eofOverflowGate = makeGate();
+  const eofEndGate = makeGate();
+  const failOverflowGate = makeGate();
+  const failEndGate = makeGate();
+
+  const encoder = new TextEncoder();
+  const heldSse = (
+    gates: Array<{ release: () => void }>,
+    run: (send: (event: object) => void, closeWithDone: () => void, isClosed: () => boolean) => Promise<void>,
+  ) => {
+    let closed = false;
+    const stop = () => {
+      closed = true;
+      for (const g of gates) g.release();
+    };
+    return new Response(new ReadableStream({
+      start(controller) {
+        const send = (event: object) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          } catch {
+            stop();
+          }
+        };
+        const closeWithDone = () => {
+          if (closed) return;
+          closed = true;
+          try {
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          } catch {
+            // Cancelled or already closed.
+          }
+        };
+        void run(send, closeWithDone, () => closed)
+          .catch(() => stop())
+          .finally(() => {
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                // Already closed.
+              }
+            }
+          });
+      },
+      cancel() {
+        stop();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+  const codeLines = (prefix: string, start: number, end: number) =>
+    Array.from({ length: end - start + 1 }, (_, i) => `const ${prefix}${String(start + i).padStart(2, "0")} = ${start + i};\n`).join("");
+
+  let failAttempts = 0;
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Stream end title");
+    if (raw.includes("TURN3_CLEAN_PROMPT")) return fakeGatewayFinalText("NEXT_TURN_OK");
+    if (raw.includes("TURN2_FAIL_PROMPT")) {
+      failAttempts += 1;
+      if (failAttempts === 1) {
+        return heldSse([failOverflowGate, failEndGate], async (send, _done, isClosed) => {
+          send({ type: "text-delta", id: "err_1", delta: "Error intro.\n\n```zig\n" + codeLines("FEND", 1, 5) });
+          await failOverflowGate.wait();
+          if (isClosed()) return;
+          send({ type: "text-delta", id: "err_1", delta: codeLines("FEND", 6, 28) });
+          await failEndGate.wait();
+          if (isClosed()) return;
+          send({ type: "error", errorText: "provider stream terminated" });
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: "provider stream terminated", type: "invalid_request_error" } }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return heldSse([eofOverflowGate, eofEndGate], async (send, closeWithDone, isClosed) => {
+      send({ type: "text-delta", id: "eof_1", delta: "Unclosed intro.\n\n```zig\n" + codeLines("UEND", 1, 5) });
+      await eofOverflowGate.wait();
+      if (isClosed()) return;
+      send({ type: "text-delta", id: "eof_1", delta: codeLines("UEND", 6, 30) });
+      await eofEndGate.wait();
+      if (isClosed()) return;
+      send({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 4 }, outputTokens: { total: 30 } } });
+      closeWithDone();
+    });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace,
+    width: 80,
+    height: 24,
+    isolated: true,
+    stderrPath,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-paused-block-end",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_MODEL: MODEL,
+      FX_PERMISSION_MODE: "ask",
+      FX_GATEWAY_BASE_URL: host.baseUrl,
+      FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "transcript",
+      NO_COLOR: "1",
+    },
+  });
+
+  const extractIds = (text: string, prefix: string) =>
+    [...text.matchAll(new RegExp(`${prefix}(\\d{2})`, "g"))].map((m) => Number(m[1]));
+
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+
+    // Turn 1: unclosed fence ends at EOF -> all 30 received lines appear once in order.
+    await session.sendText("stream unclosed code block");
+    await session.waitForText("UEND05", TIMEOUT);
+    eofOverflowGate.release();
+    await waitForFileState(tracePath, (text) => (text ?? "").includes("tail block preview paused"), TIMEOUT);
+    const eofPaused = await session.capturePane();
+    expect(eofPaused).toContain("UEND01");
+    expect(eofPaused).not.toContain("UEND30");
+    eofEndGate.release();
+    await session.waitForPane(
+      (text) => text.includes("UEND30") && turnSettled(text) && hasEmptyComposer(text),
+      TIMEOUT,
+    );
+    expect(extractIds(await session.captureFullScrollback(), "UEND")).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+
+    // Turn 2: stream failure mid-block -> all 28 received lines appear once in order with error notice.
+    const beforeFail = readFileSync(tracePath, "utf8").length;
+    await session.sendText("TURN2_FAIL_PROMPT");
+    await session.waitForText("FEND05", TIMEOUT);
+    failOverflowGate.release();
+    await waitForFileState(tracePath, (text) => (text ?? "").slice(beforeFail).includes("tail block preview paused"), TIMEOUT);
+    const failPaused = await session.capturePane();
+    expect(failPaused).toContain("FEND01");
+    expect(failPaused).not.toContain("FEND28");
+    failEndGate.release();
+    await session.waitForPane(
+      (text) => text.includes("provider stream terminated") && hasEmptyComposer(text),
+      TIMEOUT,
+    );
+    expect(extractIds(await session.captureFullScrollback(), "FEND")).toEqual(Array.from({ length: 28 }, (_, i) => i + 1));
+
+    // Turn 3: next turn stays clean.
+    await session.sendText("TURN3_CLEAN_PROMPT");
+    await session.waitForReplyAndTurnEnd("NEXT_TURN_OK", TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    eofOverflowGate.release();
+    eofEndGate.release();
+    failOverflowGate.release();
+    failEndGate.release();
+  }
+}, 90_000);
+
+describe("root-chat model-switch recovery after definitive model_not_found", () => {
+  const ALPHA = "alpha-provider/model-alpha";
+  const BETA = "beta-provider/model-beta";
+  const GAMMA = "gamma-provider/model-gamma";
+  const SYNTH_LOGIN_LABEL = "a1";
+  const SYNTH_TOKEN = `tok-${SYNTH_LOGIN_LABEL}-1`;
+
+  function modelEntry(id: string, vision = false): FakeGatewayModel {
+    return {
+      id,
+      type: "language",
+      tags: ["reasoning", "tool-use", ...(vision ? ["vision", "file-input"] : [])],
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      fast_options: [{ type: "toggle" }],
+    };
+  }
+
+  function modelNotFound(model: string): Response {
+    return new Response(
+      JSON.stringify({
+        error: {
+          message: `Model '${model}' not found`,
+          type: "model_not_found",
+          code: "model_not_found",
+        },
+      }),
+      { status: 404, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  function loginLabel(headers: Headers): string {
+    const token = bearer(headers);
+    return token.match(/^tok-([a-z0-9]+)-\d+$/)?.[1] ?? "unknown";
+  }
+
+  async function launchModelRecoveryTui(
+    name: string,
+    options: {
+      denyAlpha: () => boolean;
+      catalogHasAlpha: () => boolean;
+      onRequest?: (req: { body: string; headers: Headers; model: string; team: string; login: string }) => Response | null | undefined;
+      /** The fake Vercel issuer's options, such as userinfo. */
+      issuer?: Parameters<typeof startFakeIssuer>[0];
+      /** The saved login starts past its refresh deadline, so the first
+       * prompt renews it. */
+      expiredLogin?: boolean;
+      /** Every model in the catalog takes images. */
+      vision?: boolean;
+      /** fx's pane stays after fx ends, so a test can end it and open the
+       * session again in the same profile (`end`, `reopen`). */
+      relaunchable?: boolean;
+    },
+  ) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-${name}-`)));
+    const home = join(dir, "home");
+    const workspace = join(dir, "workspace");
+    const stderrPath = join(dir, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
+
+    const issuer = startFakeIssuer(options.issuer);
+    writeFxLogin(home, issuer.issuerUrl, SYNTH_TOKEN, options.expiredLogin ? { expiresAtMs: Date.now() - 60_000 } : {});
+    const sent: Array<{ model: string; team: string; login: string; status: number; body: string }> = [];
+    let catalogResponsesWithoutAlpha = 0;
+
+    const host = startDynamicFakeGateway(
+      async (body) => {
+        const req = host.requests.at(-1)!;
+        const model = req.headers.get("ai-language-model-id") ?? "";
+        const team = req.headers.get("x-vercel-ai-gateway-team") ?? "";
+        const login = loginLabel(req.headers);
+        const custom = options.onRequest?.({ body, headers: req.headers, model, team, login });
+        if (custom) {
+          sent.push({ model, team, login, status: custom.status, body });
+          return custom;
+        }
+        if (options.denyAlpha() && model === ALPHA) {
+          sent.push({ model, team, login, status: 404, body });
+          return modelNotFound(ALPHA);
+        }
+        sent.push({ model, team, login, status: 200, body });
+        return fakeGatewayFinalText(`REPLY_${sent.length}_${model}`);
+      },
+      {
+        models: () => {
+          const hasAlpha = options.catalogHasAlpha();
+          if (!hasAlpha) catalogResponsesWithoutAlpha += 1;
+          return [
+            ...(hasAlpha ? [modelEntry(ALPHA, options.vision)] : []),
+            modelEntry(BETA, options.vision),
+            modelEntry(GAMMA, options.vision),
+          ];
+        },
+        classifierDecision: "clear",
+      },
+    );
+
+    /** Starts fx and waits for its composer, empty unless `restores`. */
+    const launch = async (args: string, restores = false) => {
+      const launched = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} ${args}`,
+        cwd: workspace,
+        width: 140,
+        height: 40,
+        stderrPath,
+        isolated: true,
+        remainOnExit: options.relaunchable ?? false,
+        env: {
+          HOME: home,
+          TMPDIR: dir,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_E2E_DISABLE_DOTENV: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_PERMISSION_MODE: "full-access",
+          FX_GATEWAY_BASE_URL: host.baseUrl,
+          FX_GATEWAY_CHAT_URL: host.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_NO_OPEN_BROWSER: "1",
+        },
+      });
+      if (restores) await launched.waitForPane((pane) => pane.split("\n").some(isComposerLine), TIMEOUT);
+      else await launched.waitForComposer(TIMEOUT);
+      return launched;
+    };
+    const current = { session: await launch(`--model ${shellQuote(ALPHA)}`) };
+
+    const cleanup = async () => {
+      await current.session.kill();
+      host.stop();
+      issuer.stop();
+      rmSync(dir, { recursive: true, force: true });
+    };
+
+    /** Ends fx: a crash kills it, so no exit write runs; a close ends its
+     * terminal, as closing the window does. */
+    const end = async (how: "crash" | "close") => {
+      if (how === "crash") {
+        process.kill(current.session.processPid(), "SIGKILL");
+        await current.session.waitForPane(() => current.session.paneStatus().dead, TIMEOUT);
+      }
+      await current.session.kill();
+    };
+
+    /** Opens the session `id` again in the same profile and workspace. */
+    const reopen = async (id: string) => {
+      current.session = await launch(`--resume ${shellQuote(id)}`, true);
+    };
+
+    return {
+      get tmuxSession() {
+        return current.session;
+      },
+      host,
+      sent,
+      home,
+      issuer,
+      workspace,
+      catalogResponsesWithoutAlpha: () => catalogResponsesWithoutAlpha,
+      stderrPath,
+      cleanup,
+      end,
+      reopen,
+    };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "typed /model during definitive 404 model_not_found (alpha absent from catalog) resumes failed call once, handles second 404 without looping, and never sends on same or invalid model",
+    async () => {
+      let denyAlpha = false;
+      let denyBeta = false;
+      const run = await launchModelRecoveryTui("design-b-typed", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        onRequest: ({ model }) => {
+          if (denyBeta && model === BETA) return modelNotFound(BETA);
+          return undefined;
+        },
+      });
+      try {
+        // Control: initial turn on team A with alpha succeeds.
+        await run.tmuxSession.sendText("MREC_B_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        // Definitive 404 model_not_found on alpha (also absent from returned catalog).
+        denyAlpha = true;
+        const prompt1 = "MREC_B_TYPED_PROMPT";
+        await run.tmuxSession.sendText(prompt1);
+        await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(2);
+
+        // Opening and cancelling /model picker proves catalog without ALPHA was fetched and sends nothing.
+        await run.tmuxSession.sendText("/model");
+        const pickerPane = await run.tmuxSession.waitForAllText(["esc close", BETA, GAMMA], TIMEOUT);
+        expect(run.catalogResponsesWithoutAlpha()).toBeGreaterThanOrEqual(1);
+        const pickerSection = pickerPane.slice(pickerPane.lastIndexOf("models"));
+        expect(pickerSection).toContain(BETA);
+        expect(pickerSection).toContain(GAMMA);
+        expect(pickerSection).not.toContain(ALPHA);
+        await run.tmuxSession.sendKeys("Escape");
+        await run.tmuxSession.waitForPane((pane) => !pane.includes("esc close") && hasEmptyComposer(pane), TIMEOUT);
+        expect(run.sent).toHaveLength(2);
+
+        // Choosing the SAME rejected model or an UNLISTED/INVALID typed model sends NOTHING.
+        await run.tmuxSession.sendText(`/model ${ALPHA}`);
+        await run.tmuxSession.waitForText(`Next turn will use ${ALPHA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("/model invalid-provider/not-in-catalog");
+        await run.tmuxSession.waitForText("Next turn will use invalid-provider/not-in-catalog (", TIMEOUT);
+        expect(run.sent).toHaveLength(2);
+
+        // Deliberate valid DIFFERENT model (beta) resumes the failed call ONCE on the same turn — no Esc, no second Enter!
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const resumedPane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_3_${BETA}`, TIMEOUT);
+        expect(resumedPane).toContain(`Continuing with ${BETA} (`);
+        expect(resumedPane).not.toContain(`Next turn will use ${BETA} (`);
+        expect(resumedPane).not.toContain("Waiting request still targets");
+        expect(resumedPane).not.toContain("Model unavailable · Enter retries");
+
+        expect(run.sent.map((c) => `${c.login}/${c.team}/${c.model}/${c.status}`)).toEqual([
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/200`,
+        ]);
+        expect(run.sent[2]!.body).toContain(prompt1);
+
+        // Second model rejection: beta ALSO fails with 404 -> waits again (no loop!) -> deliberate pick of gamma succeeds once.
+        denyBeta = true;
+        const prompt2 = "MREC_B_SECOND_404";
+        await run.tmuxSession.sendText(prompt2);
+        await run.tmuxSession.waitForAllText(
+          [`Model '${BETA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(4);
+        // Picking gamma resumes step 0 once on gamma.
+        await run.tmuxSession.sendText(`/model ${GAMMA} low normal`);
+        const gammaPane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_5_${GAMMA}`, TIMEOUT);
+        expect(gammaPane).toContain(`Continuing with ${GAMMA} (`);
+        expect(gammaPane).not.toContain(`Next turn will use ${GAMMA} (`);
+        expect(run.sent.map((c) => `${c.login}/${c.team}/${c.model}/${c.status}`)).toEqual([
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${GAMMA}/200`,
+        ]);
+        expect(run.sent[4]!.body).toContain(prompt2);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  // An older fx shares the same login and rewrites it while the turn waits
+  // for a model pick: fx checks the account before the turn goes on
+  // (`LoginPerTeam.tla` NoSilentAccountSwitch, NoSilentMove).
+  const accountOf = (token: string): string | null =>
+    token.startsWith("tok-a1-") || token.startsWith("tok-c1-") ? "user_x" : token.startsWith("tok-b1-") ? "user_y" : null;
+
+  function olderFxRewritesLogin(home: string, accessToken: string, teamId: string, issuerUrl: string): void {
+    const path = join(home, ".fx", "auth.json");
+    writeFileSync(`${path}.older`, JSON.stringify({
+      version: 1,
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: accessToken,
+      refresh_token: `${accessToken}-refresh`,
+      expires_at_ms: Date.now() + 60 * 60 * 1000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: teamId,
+    }) + "\n", { mode: 0o600 });
+    renameSync(`${path}.older`, path);
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a 404 goes on with the chat's own team when an older fx renewed the same account's login and picked another team",
+    async () => {
+      let denyAlpha = false;
+      let refuseRenewedToken = false;
+      const run = await launchModelRecoveryTui("older-fx-same-account", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        expiredLogin: true,
+        issuer: { refresh: (count) => `tok-a1-${count + 1}`, userinfo: accountOf },
+        onRequest: ({ headers }) => (refuseRenewedToken && bearer(headers) === "tok-a1-2" ? unauthorized() : undefined),
+      });
+      try {
+        // The first prompt renews the old login, which learns its account.
+        await run.tmuxSession.sendText("MREC_OLDER_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).fx_account).toBe("user_x");
+
+        denyAlpha = true;
+        const prompt = "MREC_OLDER_SAME_ACCOUNT";
+        await run.tmuxSession.sendText(prompt);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+
+        // While the turn waits, the older fx renews the login and picks
+        // another team; the gateway no longer takes this chat's token.
+        olderFxRewritesLogin(run.home, "tok-a1-9", "team_other", run.issuer.issuerUrl);
+        refuseRenewedToken = true;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const pane = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(pane).toContain(`Continuing with ${BETA} (`);
+        expect(pane).not.toContain("An older fx changed the login");
+
+        const last = run.sent.at(-1)!;
+        expect(`${last.login}/${last.team}/${last.model}/${last.status}`).toBe(`a1/${FX_LOGIN_TEAM_ID}/${BETA}/200`);
+        expect(bearer(run.host.requests.at(-1)!.headers)).toBe("tok-a1-9");
+        expect(last.body).toContain(prompt);
+        expect(run.sent.some((call) => call.team === "team_other")).toBe(false);
+        // The older fx keeps its login and team; fx only noted the account.
+        const record = JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8"));
+        expect(record.access_token).toBe("tok-a1-9");
+        expect(record.team_id).toBe("team_other");
+        expect(record.fx_account).toBe("user_x");
+        expect(run.issuer.refreshes).toHaveLength(1);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a post-tool 404 pauses when an older fx signed in as another account, and after the sign-in the turn goes on with the picked model and runs its tool once",
+    async () => {
+      let denyAlpha = false;
+      let refuseRenewedToken = false;
+      let phase: "idle" | "emit_write" | "after_tool" = "idle";
+      let writeToolCalls = 0;
+      const run = await launchModelRecoveryTui("older-fx-other-account", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        expiredLogin: true,
+        issuer: { refresh: (count) => `tok-a1-${count + 1}`, userinfo: accountOf, deviceSignIn: { accessToken: "tok-c1-1" } },
+        onRequest: ({ body, headers, model }) => {
+          if (refuseRenewedToken && bearer(headers) === "tok-a1-2") return unauthorized();
+          if (phase === "emit_write" && body.includes("MREC_OLDER_TOOL_PROMPT")) {
+            phase = "after_tool";
+            writeToolCalls += 1;
+            return fakeGatewayToolCall("call_write_older", "write_file", { path: "older.txt", content: "OLDER_V1\n" });
+          }
+          if (phase === "after_tool" && model === ALPHA) return modelNotFound(ALPHA);
+          return undefined;
+        },
+      });
+      try {
+        await run.tmuxSession.sendText("MREC_OLDER_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        // The tool runs once, then the next request on alpha gets a 404.
+        phase = "emit_write";
+        await run.tmuxSession.sendText("MREC_OLDER_TOOL_PROMPT");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+        const writtenPath = join(run.workspace, "older.txt");
+        expect(readFileSync(writtenPath, "utf8")).toBe("OLDER_V1\n");
+        writeFileSync(writtenPath, "OLDER_V1\nSENTINEL_AFTER_404\n");
+
+        // While the turn waits, an older fx signs in as another account.
+        olderFxRewritesLogin(run.home, "tok-b1-1", "team_other", run.issuer.issuerUrl);
+        refuseRenewedToken = true;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForText("An older fx changed the login. Confirm your account to continue.", TIMEOUT);
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+
+        // fx opens the sign-in itself; confirming the account continues the
+        // same turn on the picked model, with the tool's result.
+        const resumed = await run.tmuxSession.waitForPane(
+          (pane) => pane.includes("Example Team") || pane.includes("POST_OLDER_RESUMED") || /REPLY_\d+_beta/.test(pane),
+          TIMEOUT,
+        );
+        if (resumed.includes("Example Team") && !/REPLY_\d+_/.test(resumed.slice(resumed.lastIndexOf("Example Team")))) {
+          await run.tmuxSession.sendKeys("Enter");
+        }
+        const done = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(done).toContain("REPLY_");
+        const last = run.sent.at(-1)!;
+        expect(`${last.login}/${last.team}/${last.model}/${last.status}`).toBe(`c1/${FX_LOGIN_TEAM_ID}/${BETA}/200`);
+        expect(last.body).toContain("call_write_older");
+        expect(writeToolCalls).toBe(1);
+        expect(readFileSync(writtenPath, "utf8")).toBe("OLDER_V1\nSENTINEL_AFTER_404\n");
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+        // The older fx keeps its login.
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).access_token).toBe("tok-b1-1");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  // A chat that never renewed the old login never learned its account. A
+  // model pick after an older fx renewed it learns the account of the turn's
+  // own token, then checks the new token against it, instead of stopping.
+  for (const olderFx of [
+    { account: "the same account", token: "tok-a1-9", sends: "tok-a1-9" },
+    { account: "another account", token: "tok-b1-1", sends: SYNTH_TOKEN },
+  ] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `a model pick after a 404 goes on without a stop when an older fx renewed an unlearned login as ${olderFx.account}`,
+      async () => {
+        let denyAlpha = false;
+        const userinfoTokens: string[] = [];
+        const run = await launchModelRecoveryTui(`older-fx-unlearned-${olderFx.token}`, {
+          denyAlpha: () => denyAlpha,
+          catalogHasAlpha: () => false,
+          issuer: {
+            userinfo: (token) => {
+              userinfoTokens.push(token);
+              return accountOf(token);
+            },
+          },
+        });
+        try {
+          await run.tmuxSession.sendText("MREC_UNLEARNED_INIT");
+          await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+          expect(userinfoTokens).toEqual([]);
+
+          denyAlpha = true;
+          const prompt = "MREC_UNLEARNED_PICK";
+          await run.tmuxSession.sendText(prompt);
+          await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+
+          // While the turn waits, the older fx renews the login on the same team.
+          olderFxRewritesLogin(run.home, olderFx.token, FX_LOGIN_TEAM_ID, run.issuer.issuerUrl);
+          await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+          const pane = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+          expect(pane).toContain(`Continuing with ${BETA} (`);
+          expect(pane).not.toContain("model error");
+          expect(pane).not.toContain("An older fx changed the login");
+
+          const last = run.sent.at(-1)!;
+          expect(`${last.team}/${last.model}/${last.status}`).toBe(`${FX_LOGIN_TEAM_ID}/${BETA}/200`);
+          expect(last.body).toContain(prompt);
+          expect(bearer(run.host.requests.at(-1)!.headers)).toBe(olderFx.sends);
+          expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+          // fx asked who the turn's token belongs to, then who the new one does.
+          expect(userinfoTokens).toEqual([SYNTH_TOKEN, olderFx.token]);
+          expect(run.issuer.refreshes).toHaveLength(0);
+          // The older fx keeps its login.
+          expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).access_token).toBe(olderFx.token);
+          expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+        } finally {
+          await run.cleanup();
+        }
+      },
+      TIMEOUT * 3,
+    );
+  }
+
+  // The finding behind the rule: the turn's own token expired during the
+  // wait, so the issuer will not name its account, and another account's
+  // login is saved on the same team. fx must neither send that login nor
+  // keep a token whose 401 would renew to it.
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a 404 stops and says why when the turn's own token can no longer be named and another account's login is saved",
+    async () => {
+      let denyAlpha = false;
+      let turnTokenExpired = false;
+      const userinfoTokens: string[] = [];
+      const run = await launchModelRecoveryTui("older-fx-unnamed-turn", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        issuer: {
+          userinfo: (token) => {
+            userinfoTokens.push(token);
+            return turnTokenExpired && token === SYNTH_TOKEN ? null : accountOf(token);
+          },
+        },
+        onRequest: ({ headers }) => (turnTokenExpired && bearer(headers) === SYNTH_TOKEN ? unauthorized() : undefined),
+      });
+      try {
+        await run.tmuxSession.sendText("MREC_UNNAMED_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        denyAlpha = true;
+        const prompt = "MREC_UNNAMED_PICK";
+        await run.tmuxSession.sendText(prompt);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+
+        // While the turn waits, its token expires and an older fx signs in
+        // as another account on the same team.
+        turnTokenExpired = true;
+        olderFxRewritesLogin(run.home, "tok-b1-1", FX_LOGIN_TEAM_ID, run.issuer.issuerUrl);
+        const sentBefore = run.host.requests.length;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const stopped = await run.tmuxSession.waitForPane(
+          (pane) =>
+            pane.includes("fx could not confirm the login's account, so this turn stopped.") &&
+            (lastComposerLine(pane)?.includes(prompt) ?? false),
+          TIMEOUT,
+        );
+        expect(stopped).toContain("Your prompt is back in the composer. Send it again to continue.");
+        expect(run.host.requests).toHaveLength(sentBefore);
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+        expect(userinfoTokens).toEqual([SYNTH_TOKEN]);
+        expect(run.issuer.refreshes).toHaveLength(0);
+        // The older fx keeps its login.
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).access_token).toBe("tok-b1-1");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  type RecoveryRun = Awaited<ReturnType<typeof launchModelRecoveryTui>>;
+  const WAITING_STATUS = "The provider rejected this request · press Esc";
+
+  async function waitForModelRejection(run: RecoveryRun, model: string): Promise<string> {
+    return run.tmuxSession.waitForAllText([`Model '${model}' not found`, WAITING_STATUS], TIMEOUT);
+  }
+
+  /** Picks `model` in the interactive picker, filtering by `filter`, and
+   * accepts the effort and speed rows the picker offers. */
+  async function pickInPicker(run: RecoveryRun, model: string, filter: string): Promise<void> {
+    await run.tmuxSession.sendText("/model");
+    await run.tmuxSession.waitForAllText(["esc close", model], TIMEOUT);
+    await run.tmuxSession.sendLiteral(filter);
+    await run.tmuxSession.waitForAllText(["esc close", model], TIMEOUT);
+    await run.tmuxSession.sendKeys("Enter");
+    await run.tmuxSession.waitForPane(
+      (pane) => (lastComposerLine(pane)?.includes(`/model ${model}`) ?? false) && pane.includes("high"),
+      TIMEOUT,
+    );
+    const effortLine = lastComposerLine(await run.tmuxSession.capturePane()) ?? "";
+    await run.tmuxSession.sendKeys("Enter");
+    await run.tmuxSession.waitForPane(
+      (pane) => (lastComposerLine(pane) ?? "") !== effortLine && pane.includes("fast"),
+      TIMEOUT,
+    );
+    await run.tmuxSession.sendKeys("Enter");
+  }
+
+  /** Esc ends the wait; the prompt must come back to the composer, and
+   * nothing is sent again. */
+  async function cancelAndExpectPrompt(run: RecoveryRun, prompt: string): Promise<void> {
+    const callsBeforeEsc = run.sent.length;
+    await run.tmuxSession.sendKeys("Escape");
+    const pane = await run.tmuxSession.waitForPane((p) => !p.includes(WAITING_STATUS) && p.includes("Cancelled"), TIMEOUT);
+    // The prompt comes back in the same drain as the cancel notice.
+    const restored = await run.tmuxSession
+      .waitForPane((p) => lastComposerLine(p)?.includes(prompt) ?? false, 10_000)
+      .catch(() => pane);
+    expect(lastComposerLine(restored) ?? "").toContain(prompt);
+    expect(run.sent).toHaveLength(callsBeforeEsc);
+  }
+
+  /** Ctrl-C empties a composer that holds a draft, all of its lines. */
+  async function clearComposer(run: RecoveryRun): Promise<void> {
+    await run.tmuxSession.sendKeys("C-c");
+    await run.tmuxSession.waitForPane((pane) => lastComposerLine(pane)?.trim() === "┃", TIMEOUT);
+  }
+
+  /** How many user messages of the model request `body` hold `marker`. */
+  function userCopies(body: string, marker: string): number {
+    return parseGatewayRequest(body).prompt.filter((m) => m.role === "user" && contentText(m.content).includes(marker)).length;
+  }
+
+  /** How many interruption notes the model request `body` carries. */
+  function interruptionNotes(body: string): number {
+    return userCopies(body, "<turn_aborted>");
+  }
+
+  for (const how of ["typed", "picker"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `Esc on a later 404 after a ${how} model-pick recovery gives the prompt back`,
+      async () => {
+        let denyAlpha = false;
+        let denyBeta = false;
+        const run = await launchModelRecoveryTui(`esc-after-${how}-recovery`, {
+          denyAlpha: () => denyAlpha,
+          catalogHasAlpha: () => true,
+          onRequest: ({ model }) => (denyBeta && model === BETA ? modelNotFound(BETA) : undefined),
+        });
+        try {
+          await run.tmuxSession.sendText("MREC_LATER_INIT");
+          await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+          denyAlpha = true;
+          await run.tmuxSession.sendText("MREC_LATER_FIRST");
+          await waitForModelRejection(run, ALPHA);
+          if (how === "typed") await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+          else await pickInPicker(run, BETA, "model-beta");
+          await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_3_${BETA}`, TIMEOUT);
+
+          denyBeta = true;
+          const prompt = `MREC_LATER_SECOND_${how.toUpperCase()}`;
+          await run.tmuxSession.sendText(prompt);
+          await waitForModelRejection(run, BETA);
+          expect(run.sent.map((c) => `${c.model}/${c.status}`)).toEqual([
+            `${ALPHA}/200`,
+            `${ALPHA}/404`,
+            `${BETA}/200`,
+            `${BETA}/404`,
+          ]);
+          await cancelAndExpectPrompt(run, prompt);
+        } finally {
+          await run.cleanup();
+        }
+      },
+      TIMEOUT * 4,
+    );
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "Esc on a 404 gives the prompt back after effort and speed changes, made idle or while an earlier request waited",
+    async () => {
+      const run = await launchModelRecoveryTui("esc-after-settings", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+      });
+      try {
+        // An effort change before the first prompt.
+        await run.tmuxSession.sendText("/effort high");
+        await run.tmuxSession.waitForText(`Reasoning effort set to high for ${ALPHA}`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_SETTINGS_FIRST");
+        await waitForModelRejection(run, ALPHA);
+        // An effort change while that request waits applies to the next turn.
+        await run.tmuxSession.sendText("/effort low");
+        await run.tmuxSession.waitForText(`Next turn will use reasoning effort low for ${ALPHA}`, TIMEOUT);
+        await cancelAndExpectPrompt(run, "MREC_SETTINGS_FIRST");
+        await clearComposer(run);
+
+        // This turn starts with fx's note of the effort change.
+        await run.tmuxSession.sendText("MREC_SETTINGS_AFTER_EFFORT");
+        await waitForModelRejection(run, ALPHA);
+        await run.tmuxSession.sendText("/fast");
+        await run.tmuxSession.waitForText("fast: on", TIMEOUT);
+        await cancelAndExpectPrompt(run, "MREC_SETTINGS_AFTER_EFFORT");
+        await clearComposer(run);
+
+        // And this one after the speed change.
+        await run.tmuxSession.sendText("MREC_SETTINGS_AFTER_FAST");
+        await waitForModelRejection(run, ALPHA);
+        await cancelAndExpectPrompt(run, "MREC_SETTINGS_AFTER_FAST");
+        expect(run.sent.every((call) => call.model === ALPHA && call.status === 404)).toBe(true);
+        expect(run.sent).toHaveLength(3);
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "Esc on a 404 gives back a multiline prompt with its lines and a large pasted prompt whole",
+    async () => {
+      const run = await launchModelRecoveryTui("esc-multiline", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+      });
+      try {
+        // Sending the restored text again proves it came back unchanged: the
+        // second request carries exactly the bytes of the first.
+        const multiline = "MREC_ML_FIRST\n  MREC_ML_INDENTED\n\nMREC_ML_LAST";
+        await run.tmuxSession.pasteText(multiline);
+        await run.tmuxSession.sendKeys("Enter");
+        await waitForModelRejection(run, ALPHA);
+        expect(run.sent.at(-1)!.body).toContain(JSON.stringify(multiline).slice(1, -1));
+        await cancelAndExpectPrompt(run, "MREC_ML_LAST");
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(() => run.sent.length === 2, TIMEOUT);
+        await waitForModelRejection(run, ALPHA);
+        expect(run.sent[1]!.body).toContain(JSON.stringify(multiline).slice(1, -1));
+        // The given-back prompt left the conversation: the resend carries it once.
+        expect(userCopies(run.sent[1]!.body, "MREC_ML_LAST")).toBe(1);
+        expect(interruptionNotes(run.sent[1]!.body)).toBe(0);
+        await cancelAndExpectPrompt(run, "MREC_ML_LAST");
+        await clearComposer(run);
+
+        const large = Array.from({ length: 400 }, (_, i) => `MREC_PASTE_LINE_${String(i).padStart(4, "0")} ${"x".repeat(60)}`).join("\n");
+        await run.tmuxSession.pasteText(large);
+        await run.tmuxSession.sendKeys("Enter");
+        await waitForModelRejection(run, ALPHA);
+        expect(run.sent.at(-1)!.body).toContain(JSON.stringify(large).slice(1, -1));
+        await cancelAndExpectPrompt(run, "MREC_PASTE_LINE_0399");
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(() => run.sent.length === 4, TIMEOUT);
+        expect(run.sent[3]!.body).toContain(JSON.stringify(large).slice(1, -1));
+        expect(userCopies(run.sent[3]!.body, "MREC_PASTE_LINE_0399")).toBe(1);
+        expect(userCopies(run.sent[3]!.body, "MREC_ML_LAST")).toBe(0);
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  /** The effort and speed one outgoing request asked for. */
+  function requestSettings(body: string): { reasoning?: string; speed?: string } {
+    const request = JSON.parse(body) as { reasoning?: string; providerOptions?: { gateway?: { speed?: string } } };
+    return { reasoning: request.reasoning, speed: request.providerOptions?.gateway?.speed };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "the continued request carries the effort and speed picked with the replacement model, typed or in the picker",
+    async () => {
+      let denyBeta = false;
+      const run = await launchModelRecoveryTui("continue-settings", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        onRequest: ({ model }) => (denyBeta && model === BETA ? modelNotFound(BETA) : undefined),
+      });
+      try {
+        const rejection = ["The provider rejected this request · press Esc"];
+        // Low and fast on alpha; the typed pick asks for high and normal.
+        await run.tmuxSession.sendText(`/model ${ALPHA} low fast`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_SETTINGS_TYPED_DOWN");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, ...rejection], TIMEOUT);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: "fast" });
+        await run.tmuxSession.sendText(`/model ${BETA} high normal`);
+        const continued = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(continued).toContain(`Continuing with ${BETA} (effort: high, speed: normal)`);
+        expect(run.sent.at(-1)!.model).toBe(BETA);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "high", speed: undefined });
+
+        // High and normal on beta; the typed pick asks for low and fast.
+        denyBeta = true;
+        await run.tmuxSession.sendText("MREC_SETTINGS_TYPED_UP");
+        await run.tmuxSession.waitForAllText([`Model '${BETA}' not found`, ...rejection], TIMEOUT);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "high", speed: undefined });
+        await run.tmuxSession.sendText(`/model ${GAMMA} low fast`);
+        await run.tmuxSession.waitForReplyAndTurnEnd(`_${GAMMA}`, TIMEOUT);
+        expect(run.sent.at(-1)!.model).toBe(GAMMA);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: "fast" });
+
+        // The picker: the request asks for the effort and speed it announces,
+        // not the ones the rejected request had.
+        await run.tmuxSession.sendText(`/model ${BETA} low fast`);
+        await run.tmuxSession.waitForText(`Switched to ${BETA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_SETTINGS_PICKER");
+        await run.tmuxSession.waitForAllText([`Model '${BETA}' not found`, ...rejection], TIMEOUT);
+        const rejectedSettings = requestSettings(run.sent.at(-1)!.body);
+        expect(rejectedSettings).toEqual({ reasoning: "low", speed: "fast" });
+        await run.tmuxSession.sendText("/model");
+        await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
+        await run.tmuxSession.sendLiteral("model-gamma");
+        await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => (lastComposerLine(pane)?.includes(`/model ${GAMMA}`) ?? false) && pane.includes("high"),
+          TIMEOUT,
+        );
+        // Move off the current effort and speed in both rows.
+        const effortStage = await run.tmuxSession.capturePane();
+        const effortLine = lastComposerLine(effortStage) ?? "";
+        await run.tmuxSession.sendKeys("Down");
+        await run.tmuxSession.waitForPane((pane) => pane !== effortStage, TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        const speedStage = await run.tmuxSession.waitForPane(
+          (pane) => (lastComposerLine(pane) ?? "") !== effortLine && pane.includes("fast"),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("Down");
+        await run.tmuxSession.waitForPane((pane) => pane !== speedStage, TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        const picked = await run.tmuxSession.waitForReplyAndTurnEnd(`_${GAMMA}`, TIMEOUT);
+        const announced = [...picked.matchAll(new RegExp(`Continuing with ${GAMMA} \\(effort: (\\w+), speed: (\\w+)\\)`, "g"))].at(-1);
+        expect(announced).toBeDefined();
+        const [, effort, speed] = announced!;
+        const pickedSettings = { reasoning: effort, speed: speed === "fast" ? "fast" : undefined };
+        expect(pickedSettings).not.toEqual(rejectedSettings);
+        expect(run.sent.at(-1)!.model).toBe(GAMMA);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual(pickedSettings);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  /** The PNG images one outgoing request carries. */
+  function pngsIn(body: string): number {
+    return (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+      .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a 404 for a missing model on a prompt with an image waits for a model pick at once, and the picked model gets the image",
+    async () => {
+      const run = await launchModelRecoveryTui("missing-model-image", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        vision: true,
+      });
+      try {
+        writeFileSync(join(run.workspace, "pixel.png"), solidPng(4, 4));
+        await run.tmuxSession.sendText("MREC_IMAGE_PROMPT @pixel.png please");
+        const waiting = await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        // The image was not the cause, so no request goes out without it.
+        expect(waiting).not.toContain("so fx sent it again without the image");
+        expect(run.sent.map((call) => `${call.model}/${call.status}/${pngsIn(call.body)}`)).toEqual([`${ALPHA}/404/1`]);
+
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${BETA}`, TIMEOUT);
+        expect(run.sent.map((call) => `${call.model}/${call.status}/${pngsIn(call.body)}`)).toEqual([
+          `${ALPHA}/404/1`,
+          `${BETA}/200/1`,
+        ]);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  for (const ending of ["Esc on a 404", "a provider refusal"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `${ending} gives a prompt with an image back to the composer as its text`,
+      async () => {
+        let refuse = ending === "a provider refusal";
+        const run = await launchModelRecoveryTui(`image-copy-${refuse ? "refusal" : "esc"}`, {
+          denyAlpha: () => ending === "Esc on a 404",
+          catalogHasAlpha: () => true,
+          vision: true,
+          onRequest: () => {
+            if (!refuse) return undefined;
+            refuse = false;
+            return fakeGatewaySse([
+              { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+              { type: "finish", finishReason: { unified: "error" } },
+            ]);
+          },
+        });
+        try {
+          writeFileSync(join(run.workspace, "pixel.png"), solidPng(4, 4));
+          await run.tmuxSession.sendText("MREC_IMAGE_COPY @pixel.png please");
+          const copy = "MREC_IMAGE_COPY [Image #1] please";
+          if (ending === "Esc on a 404") {
+            await waitForModelRejection(run, ALPHA);
+            await cancelAndExpectPrompt(run, copy);
+          } else {
+            await run.tmuxSession.waitForPane(
+              (pane) =>
+                pane.replace(/\s+/g, " ").includes("The provider refused the request") &&
+                (lastComposerLine(pane)?.includes(copy) ?? false),
+              TIMEOUT,
+            );
+          }
+          // The composer cannot hold the image, so the turn keeps the
+          // prompt with it, and nothing went again on its own.
+          expect(run.sent.map((call) => `${call.status}/${pngsIn(call.body)}`)).toEqual([ending === "Esc on a 404" ? "404/1" : "200/1"]);
+        } finally {
+          await run.cleanup();
+        }
+      },
+      TIMEOUT * 3,
+    );
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a 404 that says the model refuses image input still goes again once without the image",
+    async () => {
+      const run = await launchModelRecoveryTui("image-input-refusal", {
+        denyAlpha: () => false,
+        catalogHasAlpha: () => true,
+        vision: true,
+        // The model is there and refuses the image, so the image, not the model, is the cause.
+        onRequest: ({ body, model }) =>
+          model === ALPHA && pngsIn(body) > 0
+            ? new Response(
+              JSON.stringify({ error: { message: `Model '${ALPHA}' is not available for image input`, type: "not_found_error" } }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            )
+            : null,
+      });
+      try {
+        writeFileSync(join(run.workspace, "pixel.png"), solidPng(4, 4));
+        await run.tmuxSession.sendText("MREC_IMAGE_INPUT_PROMPT @pixel.png please");
+        const pane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${ALPHA}`, TIMEOUT);
+        expect(pane).toContain("so fx sent it again without the image");
+        expect(pane).not.toContain("The provider rejected this request · press Esc");
+        expect(run.sent.map((call) => `${call.model}/${call.status}/${pngsIn(call.body)}`)).toEqual([
+          `${ALPHA}/404/1`,
+          `${ALPHA}/200/0`,
+        ]);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a prompt Esc gives back after a 404 is the person's alone: a resend, an edit, and five rounds each send one instruction, two sends on purpose both stay, and a resume adds no copy",
+    async () => {
+      let denyAlpha = true;
+      const run = await launchModelRecoveryTui("esc-gives-prompt-back-once", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => true,
+        relaunchable: true,
+      });
+      try {
+        // Sent again unchanged: one copy, and no note of a stopped turn.
+        await run.tmuxSession.sendText("MREC_ONCE_UNCHANGED");
+        await waitForModelRejection(run, ALPHA);
+        await cancelAndExpectPrompt(run, "MREC_ONCE_UNCHANGED");
+        denyAlpha = false;
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${ALPHA}`, TIMEOUT);
+        expect(userCopies(run.sent[1]!.body, "MREC_ONCE_UNCHANGED")).toBe(1);
+        expect(interruptionNotes(run.sent[1]!.body)).toBe(0);
+
+        // Replaced before it goes again: only the final instruction goes.
+        denyAlpha = true;
+        await run.tmuxSession.sendText("MREC_ONCE_DELETE_THE_MODULE");
+        await waitForModelRejection(run, ALPHA);
+        await cancelAndExpectPrompt(run, "MREC_ONCE_DELETE_THE_MODULE");
+        await clearComposer(run);
+        denyAlpha = false;
+        await run.tmuxSession.sendText("MREC_ONCE_INVESTIGATE_ONLY");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_4_${ALPHA}`, TIMEOUT);
+        expect(userCopies(run.sent[3]!.body, "MREC_ONCE_DELETE_THE_MODULE")).toBe(0);
+        expect(userCopies(run.sent[3]!.body, "MREC_ONCE_INVESTIGATE_ONLY")).toBe(1);
+        expect(userCopies(run.sent[3]!.body, "MREC_ONCE_UNCHANGED")).toBe(1);
+
+        // Five rounds of a 404 and Esc leave one instruction.
+        denyAlpha = true;
+        await run.tmuxSession.sendText("MREC_ONCE_FIVE_ROUNDS");
+        for (let round = 1; round <= 5; round++) {
+          await waitForModelRejection(run, ALPHA);
+          await cancelAndExpectPrompt(run, "MREC_ONCE_FIVE_ROUNDS");
+          if (round === 5) denyAlpha = false;
+          const before = run.sent.length;
+          await run.tmuxSession.sendKeys("Enter");
+          await run.tmuxSession.waitForPane(() => run.sent.length === before + 1, TIMEOUT);
+        }
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_10_${ALPHA}`, TIMEOUT);
+        expect(userCopies(run.sent[9]!.body, "MREC_ONCE_FIVE_ROUNDS")).toBe(1);
+        expect(interruptionNotes(run.sent[9]!.body)).toBe(0);
+
+        // The same prompt sent on purpose in two turns stays twice.
+        await run.tmuxSession.sendText("MREC_ONCE_ON_PURPOSE");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_11_${ALPHA}`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_ONCE_ON_PURPOSE");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_12_${ALPHA}`, TIMEOUT);
+        expect(userCopies(run.sent[11]!.body, "MREC_ONCE_ON_PURPOSE")).toBe(2);
+
+        // A resume brings back no given-back prompt and sends each
+        // instruction as the conversation kept it.
+        const id = rootSessionIds(run.home)[0]!;
+        await run.end("close");
+        await run.reopen(id);
+        expect(hasEmptyComposer(await run.tmuxSession.capturePane())).toBe(true);
+        await run.tmuxSession.sendText("MREC_ONCE_AFTER_RESUME");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_13_${ALPHA}`, TIMEOUT);
+        const resumed = run.sent[12]!.body;
+        const counts = ["MREC_ONCE_UNCHANGED", "MREC_ONCE_DELETE_THE_MODULE", "MREC_ONCE_INVESTIGATE_ONLY", "MREC_ONCE_FIVE_ROUNDS", "MREC_ONCE_ON_PURPOSE"].map(
+          (marker) => `${marker}=${userCopies(resumed, marker)}`,
+        );
+        expect(counts).toEqual([
+          "MREC_ONCE_UNCHANGED=1",
+          "MREC_ONCE_DELETE_THE_MODULE=0",
+          "MREC_ONCE_INVESTIGATE_ONLY=1",
+          "MREC_ONCE_FIVE_ROUNDS=1",
+          "MREC_ONCE_ON_PURPOSE=2",
+        ]);
+        expect(interruptionNotes(resumed)).toBe(0);
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 8,
+  );
+
+  for (const how of ["crash", "close"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `a ${how} right after Esc on a 404 brings the prompt back once at the reopen, sends nothing on its own, and a resend carries one copy`,
+      async () => {
+        let denyAlpha = true;
+        const run = await launchModelRecoveryTui(`esc-then-${how}`, {
+          denyAlpha: () => denyAlpha,
+          catalogHasAlpha: () => true,
+          relaunchable: true,
+        });
+        try {
+          const prompt = `MREC_REOPEN_AFTER_ESC_${how.toUpperCase()}`;
+          await run.tmuxSession.sendText(prompt);
+          await waitForModelRejection(run, ALPHA);
+          await cancelAndExpectPrompt(run, prompt);
+          const id = rootSessionIds(run.home)[0]!;
+          await run.end(how);
+          denyAlpha = false;
+          await run.reopen(id);
+          const pane = await run.tmuxSession.waitForPane((p) => lastComposerLine(p)?.includes(prompt) ?? false, TIMEOUT);
+          // The given-back turn left the conversation, so only the composer shows the prompt.
+          expect(pane.split("\n").filter((row) => row.includes(prompt))).toHaveLength(1);
+          expect(run.sent).toHaveLength(1);
+          await run.tmuxSession.sendKeys("Enter");
+          await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${ALPHA}`, TIMEOUT);
+          expect(userCopies(run.sent[1]!.body, prompt)).toBe(1);
+          expect(interruptionNotes(run.sent[1]!.body)).toBe(0);
+        } finally {
+          await run.cleanup();
+        }
+      },
+      TIMEOUT * 4,
+    );
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a provider refusal gives the prompt back once: a resend carries one copy and no note of a stopped turn",
+    async () => {
+      let refuse = true;
+      const run = await launchModelRecoveryTui("refusal-gives-back-once", {
+        denyAlpha: () => false,
+        catalogHasAlpha: () => true,
+        onRequest: () => {
+          if (!refuse) return undefined;
+          refuse = false;
+          return fakeGatewaySse([
+            { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+            { type: "finish", finishReason: { unified: "error" } },
+          ]);
+        },
+      });
+      try {
+        await run.tmuxSession.sendText("MREC_REFUSED_ONCE");
+        await run.tmuxSession.waitForPane(
+          (pane) =>
+            pane.replace(/\s+/g, " ").includes("The provider refused the request") &&
+            (lastComposerLine(pane)?.includes("MREC_REFUSED_ONCE") ?? false),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${ALPHA}`, TIMEOUT);
+        expect(userCopies(run.sent[1]!.body, "MREC_REFUSED_ONCE")).toBe(1);
+        expect(interruptionNotes(run.sent[1]!.body)).toBe(0);
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "post-tool 404 via interactive picker runs tool once, plus Esc prompt/draft preservation and ordinary 400 / transient 503 / idle controls",
+    async () => {
+      let denyAlpha = false;
+      let ordinaryBadRequest = false;
+      let transientDropsLeft = 0;
+      let toolPhase: "idle" | "emit_write" | "fail_step1" | "done" = "idle";
+      let writeToolCalls = 0;
+      const run = await launchModelRecoveryTui("design-b-picker-and-controls", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => true,
+        onRequest: ({ body, model }) => {
+          if (toolPhase === "emit_write" && body.includes("MREC_B_TOOL_PROMPT")) {
+            toolPhase = "fail_step1";
+            writeToolCalls += 1;
+            return fakeGatewayToolCall("call_write_once", "write_file", {
+              path: "edited.txt",
+              content: "ATLAS_TITLE_V1\n",
+            });
+          }
+          if (toolPhase === "fail_step1" && model === ALPHA) {
+            return modelNotFound(ALPHA);
+          }
+          if (toolPhase === "fail_step1" && model === BETA) {
+            toolPhase = "done";
+            return fakeGatewayFinalText("POST_TOOL_RESUMED_ON_BETA");
+          }
+          if (ordinaryBadRequest) {
+            ordinaryBadRequest = false;
+            return new Response(
+              JSON.stringify({ error: { message: "unsupported parameter" } }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (transientDropsLeft > 0) {
+            transientDropsLeft -= 1;
+            return new Response("upstream unavailable", { status: 503 });
+          }
+          return undefined;
+        },
+      });
+      try {
+        // Control 1: idle switch works cleanly.
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${BETA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_B_IDLE");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${BETA}`, TIMEOUT);
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        // Control 2: ordinary HTTP 400 non-model rejection + /model switch does NOT auto-resume and keeps canonical notice/status.
+        ordinaryBadRequest = true;
+        await run.tmuxSession.sendText("MREC_B_ORDINARY_400");
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        const callsBeforeOrdinarySwitch = run.sent.length;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForPane(
+          (pane) =>
+            pane.includes(`Next turn will use ${BETA} (`) &&
+            pane.includes("The provider rejected this request · press Esc"),
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(callsBeforeOrdinarySwitch);
+        await run.tmuxSession.sendKeys("Escape");
+        const afterOrdinaryEsc = await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            hasEmptyComposer(pane),
+          TIMEOUT,
+        );
+        expect(lastComposerLine(afterOrdinaryEsc)).not.toContain("MREC_B_ORDINARY_400");
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        // Control 3: transient 503 recovers normally without model-missing treatment.
+        transientDropsLeft = 1;
+        await run.tmuxSession.sendText("MREC_B_TRANSIENT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_4_${ALPHA}`, TIMEOUT);
+
+        // Post-tool 404 recovery via interactive /model picker: step 0 writes edited.txt ONCE,
+        // step 1 hits 404 on ALPHA, interactive pick of BETA finishes step 1 WITHOUT re-running write_file!
+        toolPhase = "emit_write";
+        const callsBeforeToolTurn = run.sent.length;
+        await run.tmuxSession.sendText("MREC_B_TOOL_PROMPT");
+        await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(writeToolCalls).toBe(1);
+        const editedPath = join(run.workspace, "edited.txt");
+        expect(readFileSync(editedPath, "utf8")).toBe("ATLAS_TITLE_V1\n");
+        expect(run.sent).toHaveLength(callsBeforeToolTurn + 2);
+        // Append a sentinel line after step 0's write so any replay of write_file
+        // during recovery would overwrite it.
+        writeFileSync(editedPath, "ATLAS_TITLE_V1\nSENTINEL_AFTER_404\n");
+
+        // Pick BETA via the interactive /model picker with positive stage waits
+        // so no stray Enter can land on an empty composer after the picker closes.
+        await run.tmuxSession.sendText("/model");
+        await run.tmuxSession.waitForAllText(["esc close", BETA], TIMEOUT);
+        await run.tmuxSession.sendLiteral("model-beta");
+        await run.tmuxSession.waitForAllText(["esc close", BETA], TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => (lastComposerLine(pane)?.includes(`/model ${BETA}`) ?? false) && pane.includes("high"),
+          TIMEOUT,
+        );
+        const effortLine = lastComposerLine(await run.tmuxSession.capturePane()) ?? "";
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => ((lastComposerLine(pane) ?? "") !== effortLine) && pane.includes("fast"),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("Enter");
+        const postToolPane = await run.tmuxSession.waitForReplyAndTurnEnd("POST_TOOL_RESUMED_ON_BETA", TIMEOUT);
+        expect(postToolPane).toContain(`Continuing with ${BETA} (`);
+        expect(writeToolCalls).toBe(1);
+        expect(readFileSync(editedPath, "utf8")).toBe("ATLAS_TITLE_V1\nSENTINEL_AFTER_404\n");
+        expect(run.sent.slice(callsBeforeToolTurn).map((c) => `${c.model}/${c.status}`)).toEqual([
+          `${ALPHA}/200`,
+          `${ALPHA}/404`,
+          `${BETA}/200`,
+        ]);
+        const resumedPayload = parseGatewayRequest(run.sent.at(-1)!.body);
+        const hasToolResult = resumedPayload.prompt.some(
+          (message) =>
+            message.role === "tool" &&
+            Array.isArray(message.content) &&
+            message.content.some((part) => (part as { toolCallId?: string }).toolCallId === "call_write_once"),
+        );
+        expect(hasToolResult).toBe(true);
+
+        // Esc on step-0 404 keeps prompt in empty composer and never overwrites an existing draft.
+        denyAlpha = true;
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        const escPrompt = "MREC_B_ESC_KEEP_PROMPT";
+        await run.tmuxSession.sendText(escPrompt);
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.sendKeys("Escape");
+        await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            (lastComposerLine(pane)?.includes(escPrompt) ?? false),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("C-u");
+        await run.tmuxSession.waitForPane((pane) => hasEmptyComposer(pane), TIMEOUT);
+
+        // A draft typed during a 404 wait stays when Esc ends it, and the
+        // given-back prompt follows it, so neither is lost.
+        await run.tmuxSession.sendText("MREC_B_DRAFT_REJECTED");
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.sendLiteral("KEEP_EXISTING_DRAFT");
+        await run.tmuxSession.waitForPane((pane) => lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false, TIMEOUT);
+        await run.tmuxSession.sendKeys("Escape");
+        const afterDraftEsc = await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            composerContains(pane, "KEEP_EXISTING_DRAFT") &&
+            composerContains(pane, "MREC_B_DRAFT_REJECTED"),
+          TIMEOUT,
+        );
+        // The transcript shows the rejected prompt above; the composer's rows are the last ones.
+        const composerRows = afterDraftEsc.split("\n").filter(isComposerLine);
+        expect(composerRows.findLastIndex((row) => row.includes("KEEP_EXISTING_DRAFT"))).toBeLessThan(
+          composerRows.findLastIndex((row) => row.includes("MREC_B_DRAFT_REJECTED")),
+        );
+
+        // Every request stayed on the original synthetic login and team.
+        for (const call of run.sent) {
+          expect(call.login).toBe(SYNTH_LOGIN_LABEL);
+          expect(call.team).toBe(FX_LOGIN_TEAM_ID);
+        }
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "refresh-due fx_login during definitive 404 wait refreshes and resumes for known account_id, and stops with prompt restore and its reason for an unverifiable legacy token rotation",
+    async () => {
+      const cases = [
+        {
+          name: "known",
+          accountId: "acct_x1" as string | undefined,
+          initialToken: "tok-initial-known-1",
+          refreshedToken: (count: number) => `tok-refreshed-known-${count}`,
+          prompt: "MREC_REFRESH_KNOWN_ACCT",
+          sendsRefreshed: true,
+        },
+        {
+          name: "legacy",
+          accountId: undefined as string | undefined,
+          initialToken: "tok-initial-legacy-1",
+          refreshedToken: (count: number) => `tok-unverifiable-legacy-${count}`,
+          prompt: "MREC_REFRESH_LEGACY_FAIL_CLOSED",
+          sendsRefreshed: false,
+        },
+      ];
+
+      for (const tc of cases) {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-refresh-${tc.name}-`)));
+        const home = join(dir, "home");
+        const workspace = join(dir, "workspace");
+        const stderrPath = join(dir, "stderr.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
+
+        const issuer = startFakeIssuer({ refresh: tc.refreshedToken });
+        // Leave enough margin for slow CI startup so request 1 is fresh before crossing the 60s skew.
+        const refreshDueAtMs = Date.now() + 6_000;
+        if (tc.accountId) {
+          signInKeyedFxLogin(home, {
+            issuer: issuer.issuerUrl,
+            client_id: "test-client",
+            access_token: tc.initialToken,
+            refresh_token: "seeded-refresh-token",
+            expires_at_ms: refreshDueAtMs + 60_000,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+            team_id: FX_LOGIN_TEAM_ID,
+            team_slug: "example-team",
+            account_id: tc.accountId,
+          });
+        } else {
+          writeFxLogin(home, issuer.issuerUrl, tc.initialToken, {
+            expiresAtMs: refreshDueAtMs + 60_000,
+          });
+        }
+
+        const sent: Array<{ model: string; team: string; token: string; status: number }> = [];
+        const host = startDynamicFakeGateway(
+          async () => {
+            const req = host.requests.at(-1)!;
+            const model = req.headers.get("ai-language-model-id") ?? "";
+            const team = req.headers.get("x-vercel-ai-gateway-team") ?? "";
+            const token = bearer(req.headers);
+            if (model === ALPHA) {
+              sent.push({ model, team, token, status: 404 });
+              return modelNotFound(ALPHA);
+            }
+            sent.push({ model, team, token, status: 200 });
+            return fakeGatewayFinalText(`REFRESHED_RECOVERY_${model}`);
+          },
+          { models: () => [modelEntry(ALPHA), modelEntry(BETA)], classifierDecision: "clear" },
+        );
+
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(ALPHA)}`,
+          cwd: workspace,
+          width: 140,
+          height: 36,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: host.baseUrl,
+            FX_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            NO_COLOR: "1",
+          },
+        });
+        try {
+          await session.waitForStableComposer(TIMEOUT);
+          await session.sendText(tc.prompt);
+          await session.waitForAllText(
+            [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+            TIMEOUT,
+          );
+          expect(issuer.refreshes.length).toBe(0);
+          expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+
+          await session.waitForPane(() => Date.now() >= refreshDueAtMs + 500, TIMEOUT);
+          await session.sendText(`/model ${BETA} low normal`);
+
+          if (tc.sendsRefreshed) {
+            const resumedPane = await session.waitForReplyAndTurnEnd(`REFRESHED_RECOVERY_${BETA}`, TIMEOUT);
+            expect(resumedPane).toContain(`Continuing with ${BETA} (`);
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([
+              { model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 },
+              { model: BETA, team: FX_LOGIN_TEAM_ID, token: "tok-refreshed-known-1", status: 200 },
+            ]);
+          } else {
+            // The issuer names no account for either token, so fx cannot
+            // prove the rotated login is the turn's account, nor that a 401
+            // on the turn's own token would renew to it: the turn stops,
+            // says why, and the prompt goes back to the composer.
+            const stopped = await session.waitForPane(
+              (pane) =>
+                pane.includes("fx could not confirm the login's account, so this turn stopped.") &&
+                (lastComposerLine(pane)?.includes(tc.prompt) ?? false),
+              TIMEOUT,
+            );
+            expect(stopped).toContain("Your prompt is back in the composer. Send it again to continue.");
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          await session.kill();
+          host.stop();
+          issuer.stop();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 4,
+  );
+});

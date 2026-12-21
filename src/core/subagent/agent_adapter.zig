@@ -20,6 +20,7 @@ const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const toolbox = @import("../tooling/toolbox.zig");
+const permissions = @import("../permissions/permissions.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -29,6 +30,7 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const io_mod = @import("../shared/io.zig");
 const diff_mod = @import("../output/diff.zig");
 const domain = @import("domain.zig");
@@ -61,6 +63,9 @@ pub const Config = struct {
     /// The built-in tools the parent offers through toolbox; the child offers
     /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
+    /// Reads the tool names the child's first toolbox menu lists for the
+    /// servers of its view; null lists them by name.
+    mcp_tool_names: ?toolbox.ToolNamesReader = null,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
     custom_tool_guidance: []const u8 = "",
@@ -96,7 +101,7 @@ pub const CredentialInUse = struct {
 /// The credential for a child's route. ACP gives its main agent's rule
 /// (`server.prepareChildCredentialForRoute`), so a libfx child sends the host
 /// marker on a route its host manages and the host's key on Gateway.
-pub const RouteCredential = struct {
+const RouteCredential = struct {
     context: *anyopaque,
     /// `copy` is the parent's credential as the child holds it, the one it
     /// sends unless its route needs another; null keeps it. A value is the
@@ -153,12 +158,13 @@ const Context = struct {
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
-        // the calls its commands make.
+        // the calls its commands make, nor their status lines or progress.
         result.nested_tool_lifecycle = null;
-        result.web_search_progress_ctx = null;
-        result.on_web_search_progress = null;
-        result.web_fetch_progress_ctx = null;
-        result.on_web_fetch_progress = null;
+        result.command_status = null;
+        result.mcp_progress = null;
+        result.tool_progress = null;
+        result.web_search_progress = null;
+        result.web_fetch_progress = null;
         result.model_capability_resolver = childModelCapabilityResolver(
             result.model_capability_resolver,
         );
@@ -507,6 +513,11 @@ pub fn run(
                 arena_for_toolbox,
                 if (admission.mcp_view) |*view| view else null,
             ),
+            .toolbox_mcp_tools = childMenuTools(
+                config.mcp_tool_names,
+                context.turn.liveToolAuthorityProvider().livePermissionMode(arena_for_toolbox) orelse admission.permission_mode,
+                admission.rules,
+            ),
             .gateway_retry_count = config.tool_context.gateway_retry_count,
             .gateway_chat_url = config.tool_context.gateway_chat_url,
             .advertised_tool_names = child_tool_names,
@@ -523,6 +534,7 @@ pub fn run(
             .root_user_evidence_complete = message.root_user_evidence_complete,
             .session_child_capability = turn.childCapability() catch null,
             .subagent_id = trace_context.subagent_id,
+            .trace_chat = config.tool_context.trace_chat,
             .context_limits = config.tool_context.context_limits,
         },
         prompt,
@@ -587,7 +599,8 @@ pub fn childSystemPrompt(
     const base_prompt = if (profile) |value| try profiles.systemPrompt(alloc, value, base) else base;
     const with_role = try alloc.print(
         "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
-            "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
+            "ends, your output becomes your report, which reaches it on its own unless it asked to hear only of " ++
+            "failures. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
             "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
             "them to it, and its answer comes back as a message.\n</subagent_role>",
@@ -666,6 +679,10 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .resolve_model_capabilities = resolveModelCapabilities,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
+        .admit_model_request = admitChildModelRequest,
+        .deliver_model_request = deliverChildModelRequest,
+        .withdraw_model_request = withdrawChildModelRequest,
+        .confirm_model_request = confirmChildModelRequest,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
@@ -676,6 +693,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
+        .instruction_read_allowed = instructionReadAllowed,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
         .resolve_command_placement = resolveCommandPlacement,
@@ -683,6 +701,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -703,20 +722,21 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
-        .cancel_intent = watchChildCancel(context),
+        .turn_cancel = watchChildCancel(context),
     };
 }
 
 /// The child's own session writes the cancel's durable mark, in the child's
-/// log, by its work's flag (D108): a stop or a cancel that came before the
-/// turn began stays set, which the worker's own flag does not, and the slot
-/// that holds it outlives the session. A hosted run's child agent saves its
+/// log, by its work's record (D108): a stop or a cancel that came before the
+/// turn began asked for the mark of the work's turn, and the slot that holds
+/// the record outlives the session. A hosted run's child agent saves its
 /// turns, and wires its own.
-fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
+fn watchChildCancel(context: *Context) ?agent_runtime.AgentRuntimeDeps.TurnCancel {
     const child = context.turn.child orelse return null;
-    const flag = context.turn.durable_cancel orelse return null;
-    child.watchCancel(flag);
-    return flag;
+    const marks = context.turn.turn_marks orelse return null;
+    child.watchTurns(marks);
+    child.turnBegins(context.turn.host_turn);
+    return .{ .marks = marks, .turn = context.turn.host_turn };
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -779,6 +799,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
             return if (std.mem.eql(u8, model, "child-model")) .{ .supports_vision = true, .image_input_support = .native } else .{};
         }
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+        fn progress(_: *anyopaque, _: types.ToolLifecycleId, _: []const u8) void {}
     };
     const alloc = std.testing.allocator;
     var parent: child_state.TestParent = undefined;
@@ -834,18 +855,28 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .cancel = &cancel,
         .subagent_id = 1,
     };
-    // The work's slot holds its cancel (`managed_owner.zig` Slot.durable_cancel).
-    var work_cancel = std.atomic.Value(bool).init(false);
-    turn.durable_cancel = &work_cancel;
+    // The work's slot holds its cancels (`managed_owner.zig` Slot.turn_marks).
+    const session_adapter = @import("../session/session_adapter.zig");
+    var work_marks: session_adapter.TurnMarks = .{};
+    turn.turn_marks = &work_marks;
+    turn.host_turn = 3;
     const deps = runtimeDeps(&context);
-    // The child's session and the turn's request read the work's flag, never
-    // the worker's in the turn's context: that is freed before the child's
-    // session closes, and the turn's start cleared it after an early stop
-    // (D108).
-    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), deps.cancel_intent);
-    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), child.cancel_intent.load(.acquire));
+    // The child's session and the turn's request read the work's record,
+    // never the worker's in the turn's context: that is freed before the
+    // child's session closes. Both read the work's turn, which a stop that
+    // came before the turn began already named (D108).
+    try std.testing.expectEqual(@as(?*const session_adapter.TurnMarks, &work_marks), deps.turn_cancel.?.marks);
+    try std.testing.expectEqual(@as(u64, 3), deps.turn_cancel.?.turn);
+    try std.testing.expectEqual(@as(?*session_adapter.TurnMarks, &work_marks), child.turn_marks.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 3), child.writer_turn.load(.seq_cst));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
+    // A child's calls are no rows of the parent's, so the parent's rows take
+    // none of their progress.
+    context.config.tool_context.mcp_progress = .{ .context = &fixture, .show_fn = Fixture.progress };
+    context.config.tool_context.tool_progress = .{ .context = &fixture, .show_fn = Fixture.progress };
+    try std.testing.expect(context.toolContext().mcp_progress == null);
+    try std.testing.expect(context.toolContext().tool_progress == null);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));
@@ -877,6 +908,26 @@ fn takeChildSteeringBoundary(
     const context: *Context = @ptrCast(@alignCast(raw));
     if (context.cancel.load(.seq_cst)) return if (kind == .cancelled) .interrupt else .none;
     return context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
+}
+
+fn admitChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().admitModelRequest(turn_id);
+}
+
+fn deliverChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().deliverModelRequest(turn_id);
+}
+
+fn withdrawChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().withdrawModelRequest(turn_id);
+}
+
+fn confirmChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().confirmModelRequest(turn_id);
 }
 
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
@@ -949,18 +1000,14 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
-fn finalizeTurn(
-    raw: *anyopaque,
-    turn_id: u64,
-    outcome: types.TurnPresentationOutcome,
-    disposition: ?types.ProviderCompletionDisposition,
-) !void {
+fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn_outcome = outcome;
-    // The parent hears why, such as a reply cut off at the output limit, in
-    // place of `agent_turn_failed`; a failure set earlier stays first.
+    context.turn_outcome = finished.outcome;
+    // The parent hears why, such as the provider's refusal or a reply cut off
+    // at the output limit, in place of `agent_turn_failed`; a failure set
+    // earlier stays first.
     if (context.turn.failureDiagnostic() == null) {
-        if (types.turnFailureFor(.{ .turn_id = turn_id, .outcome = outcome, .disposition = disposition })) |failure| {
+        if (types.turnFailureFor(finished)) |failure| {
             context.turn.failure_diagnostic = failure;
         }
     }
@@ -973,7 +1020,9 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, me
         .workspace_root = tool_ctx.workspace_root,
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
-        .permission_mode = context.admission.permission_mode,
+        // The mode the child's tool calls resolve now, as its hooks report
+        // it, so a change during the turn reaches the model at its next step.
+        .permission_mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena) orelse context.admission.permission_mode,
         .model = model,
     }, arena, messages);
 }
@@ -987,9 +1036,39 @@ fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayLi
     // toolbox_mcp_servers), so there is no MCP block here.
 }
 
+/// Where the child's first toolbox menu reads its servers' tool names: under
+/// the rules of the mode its tool calls resolve now, as they hide a tool
+/// (`permissions.mcpRules`). `rules` are the admission's, which outlive the turn.
+fn childMenuTools(reader: ?toolbox.ToolNamesReader, mode: types.PermissionMode, rules: types.PermissionRuleSet) ?toolbox.MenuTools {
+    return .{ .reader = reader orelse return null, .rules = permissions.mcpRules(mode, rules) };
+}
+
+test "a subagent's first menu reads its servers' tool names under the rules of its own mode" {
+    const Reader = struct {
+        rules_seen: usize = 0,
+
+        fn read(raw: *anyopaque, _: Allocator, _: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.rules_seen = rules.rules.len;
+            return &.{};
+        }
+    };
+    var reader: Reader = .{};
+    const names: toolbox.ToolNamesReader = .{ .context = &reader, .read_fn = Reader.read };
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("mcp_paper_*"), .pattern = @constCast("*"), .action = .deny }};
+    const rules: types.PermissionRuleSet = .{ .rules = &deny };
+
+    try std.testing.expect(childMenuTools(null, .auto, rules) == null);
+    _ = childMenuTools(names, .auto, rules).?.read(std.testing.allocator, &.{"paper"});
+    try std.testing.expectEqual(@as(usize, 1), reader.rules_seen);
+    // Full access hides no MCP tool, whatever the rules say.
+    _ = childMenuTools(names, .yolo, rules).?.read(std.testing.allocator, &.{"paper"});
+    try std.testing.expectEqual(@as(usize, 0), reader.rules_seen);
+}
+
 /// The names of the MCP servers in the child's captured view, for its
 /// toolbox menu. `alloc` owns the slice and each name.
-fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
+pub fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
     const view = maybe_view orelse return &.{};
     const names = try alloc.alloc([]const u8, view.servers.len);
     var initialized: usize = 0;
@@ -1116,6 +1195,22 @@ fn requestToolPermission(
     );
 }
 
+/// The agent loop has resolved the child's live authority, mode, and grants
+/// for this read (`InstructionReadCheck`); admission judges it as the child's
+/// own `read_file`.
+fn instructionReadAllowed(
+    raw: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    mode: types.PermissionMode,
+    grants: []const types.PermissionGrant,
+    live: ?agent_runtime.LiveToolAuthority,
+) !bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = admissionContext(context, &.{}, null);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live), arena, path, mode, grants);
+}
+
 fn requestPreparedFileMutationPermission(
     raw: *anyopaque,
     arena: Allocator,
@@ -1186,6 +1281,12 @@ fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolC
     return arena.print("{s}: {s}", .{ label, action });
 }
 
+fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !?types.McpPermission {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
+}
+
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
@@ -1231,14 +1332,14 @@ fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
 
 /// Saves each reply's usage in the child's own log, as the root saves its
 /// own (D92). The parent's total leaves the child's out.
-fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
+fn recordUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     // The reply was billed whether or not it is saved, so the run's result
     // counts it first (`usage_ledger.zig`).
-    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, usage);
+    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, reply.usage);
     // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
-    try child.recordUsage(usage);
+    try child.recordUsage(reply);
 }
 
 /// Saves a recovery status in the child's own log, as the root saves its
@@ -1280,7 +1381,7 @@ fn pushLiveToolLifecycle(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     noteCallActivity(context, event);
-    context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
+    context.turn.appendLiveEvent(.{ .tool_lifecycle = &event });
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
@@ -1297,6 +1398,8 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
                 .mcp_tool = started.mcp_tool,
+                .toolbox_entry = started.toolbox_entry,
+                .mcp_server_hint = started.mcp_server_hint,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
@@ -1309,7 +1412,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
             const child_id = context.turn.child_id orelse return;
             context.config.host.noteChildQuiet(child_id, context.turn.child_name orelse child_id, crossing);
         },
-        .provisional, .progress, .turn_finished => {},
+        .provisional, .progress, .command_status, .turn_finished => {},
     }
 }
 
@@ -1319,7 +1422,7 @@ fn pushLiveDiff(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    context.turn.appendLiveEvent(.{ .diff_block = payload });
+    context.turn.appendLiveEvent(.{ .diff_block = &payload });
 }
 
 fn pushLiveCommandOutputComplete(
@@ -1337,7 +1440,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .route_recovery_status = status });
+    context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
 fn captureHttpError(
@@ -1371,11 +1474,11 @@ fn pushLiveOutputChunk(
     text: []const u8,
 ) anyerror!void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .command_output = .{
-        .lifecycle_id = lifecycle_id,
-        .stream = stream,
-        .text = @constCast(text),
-    } });
+    context.turn.appendLiveEvent(.{ .command_output = worker_runtime.CommandOutputChunk.init(
+        lifecycle_id,
+        stream,
+        @constCast(text),
+    ) });
 }
 
 test "a child's system prompt names it and who started it, then wraps the run's overlay" {
@@ -1383,7 +1486,8 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     defer arena.deinit();
     const role: Role = .{ .name = "reviewer", .parent = "main" };
     const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
-        "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
+        "gives you ends, your output becomes your report, which reaches it on its own unless it asked to hear only " ++
+        "of failures. To message it sooner, for example when " ++
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
         "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
         "them to it, and its answer comes back as a message.\n</subagent_role>";
@@ -1463,6 +1567,13 @@ test "a yielded command that prints after its subagent's run returns never reach
         }
     };
 
+    // Last, after the run, its command, and the managed runtime ended: with
+    // the child_cooperation experiment on, the run's command registers with
+    // the bridge, and its end ends the bridge's last registration, whose stop
+    // the test's end collects, as the bridge's owner does at its end.
+    defer if (comptime mcp_call_bridge.supported) {
+        if (!mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000)) std.debug.panic("the fx mcp call bridge did not settle after the subagent's command", .{});
+    };
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

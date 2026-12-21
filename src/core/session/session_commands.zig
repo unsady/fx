@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
 const app_session_runtime = @import("../app/app_session_runtime.zig");
+const app_commands = @import("../app/app_commands.zig");
 const app_agent_runtime = @import("../app/app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("../app/app_hook_gate_runtime.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
@@ -16,10 +17,12 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -33,10 +36,16 @@ const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const session_persistence = @import("session_persistence.zig");
 const info_panel = @import("../input/info_panel.zig");
+const status_note = @import("../output/status_note.zig");
 
 const freeStringList = collections.freeStringList;
 const containsIgnoreCase = text_utils.containsIgnoreCase;
 const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
+
+/// The Gateway endpoint's address for `/status` while the setting is on.
+fn gatewayEndpointBase(provider: model_provider.ProviderId) ?[]const u8 {
+    return if (provider == .gateway) gateway_endpoint.shownBaseUrl() else null;
+}
 
 pub fn reportUserSettingsCommit(
     app: anytype,
@@ -174,6 +183,7 @@ fn postCommitResolutionError(
             .invalid_tool_placement => return error.InvalidSettingsFormat,
             .invalid_additional_directories => return error.InvalidSettingsFormat,
             .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
@@ -183,6 +193,8 @@ fn postCommitResolutionError(
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
+            .invalid_intercom,
+            .older_tool_placement_words,
             .ignored_project_user_only_setting,
             .legacy_workspace_preferences,
             .manual_backup_available,
@@ -344,9 +356,9 @@ pub fn Commands(comptime App: type) type {
                 .model = provider_runtime.modelOf(app, agent),
                 .provider = provider,
                 .provider_endpoint = if (comptime @hasField(App, "provider_selection"))
-                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else null
+                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else gatewayEndpointBase(provider)
                 else
-                    null,
+                    gatewayEndpointBase(provider),
                 .update_channel = update_channel_label(app),
                 .build_channel = if (@hasDecl(App, "build_update_channel")) App.build_update_channel.label() else "stable",
                 .build_revision = if (@hasDecl(App, "build_revision")) App.build_revision else "",
@@ -391,12 +403,25 @@ pub fn Commands(comptime App: type) type {
             var arena = std.heap.ArenaAllocator.init(app.alloc);
             errdefer arena.deinit();
             const alloc = arena.allocator();
+            var mcp_permission_names: []const []const u8 = &.{};
+            var mcp_permission_only_names: []const []const u8 = &.{};
+            var mcp_servers: []const []const u8 = &.{};
+            if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "permissionNames")) {
+                mcp_permission_names = try app.mcp.permissionNames(alloc);
+                mcp_servers = try app.mcp.serverNames(alloc);
+                const exact_allows = try @import("../mcp/tool_names.zig").exactAllowNames(alloc, app.permission_engine.rules);
+                mcp_permission_only_names = try app.mcp.permissionOnlyNames(alloc, exact_allows);
+            }
             const snapshot: output_contracts.PermissionsSnapshot = .{
                 .workspace_root = app.workspace_root,
                 .mode = app_permission_runtime.Runtime(App).viewOf(app, agent).mode,
                 .grants = try app_permission_runtime.Runtime(App).liveGrants(app, agent, alloc),
                 .rules = app.permission_engine.rules,
                 .saved_rules = try savedPermissionRules(app, agent, alloc),
+                .mcp_permission_names = mcp_permission_names,
+                .mcp_permission_only_names = mcp_permission_only_names,
+                .tools = if (comptime @hasDecl(App, "baseToolSet")) app.baseToolSet().registry else null,
+                .mcp_servers = mcp_servers,
             };
             const rows = try snapshot.panelRows(alloc);
             return .{ .arena = arena, .rows = rows, .facts = permissionsFacts(app, agent), .inputs = .permissions };
@@ -459,12 +484,15 @@ pub fn Commands(comptime App: type) type {
                 return;
             }
 
+            const wait_gen = activeMissingModelWaitGeneration(agent);
             const resolved = (try resolveModelQuery(app, query)) orelse {
                 // No catalog is loaded yet: the query waits for the load off
-                // the input loop, and `applyHeldModelQuery` finishes it. When
-                // no load can start, it resolves now against what fx has.
+                // the input loop, and `applyHeldModelQuery` finishes it against
+                // the exact wait generation captured here.
                 if (comptime @hasDecl(App, "holdModelQueryForCatalog")) {
-                    if (!try app.holdModelQueryForCatalog(query)) return applyHeldModelQuery(app, agent, query);
+                    if (!try app.holdModelQueryForCatalog(query, wait_gen)) {
+                        return applyHeldModelQuery(app, agent, query, wait_gen);
+                    }
                     const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
                     defer app.alloc.free(message);
                     try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
@@ -472,7 +500,7 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(resolved);
-            try setResolvedModel(app, agent, resolved, true);
+            try setResolvedModel(app, agent, resolved, true, wait_gen);
         }
 
         /// Tells the person a `/model <name>` that waited for the catalog was
@@ -489,10 +517,10 @@ pub fn Commands(comptime App: type) type {
         /// load has ended, or that could not wait: the name resolves against
         /// the loaded list, or goes as typed when there is none, as a typed
         /// name no model matches does.
-        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8) !void {
+        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8, wait_gen: u64) !void {
             const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
-            try setResolvedModel(app, agent, resolved, true);
+            try setResolvedModel(app, agent, resolved, true, wait_gen);
         }
 
         /// `/permissions` with a mode or `reset`. Bare `/permissions` opens its
@@ -886,11 +914,11 @@ pub fn Commands(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            try app.writeDomainNotice(.{
+            try status_note.showNamedOn(app, .{
                 .topic = "ultrafast",
                 .tone = .neutral,
                 .body = if (agent.worker.ultrafastMode()) "requested: on" else "requested: off",
-            }, true);
+            });
         }
 
         /// Says why `/ultrafast on` left Ultrafast off, from the availability the refusal was decided on. Only a
@@ -955,7 +983,7 @@ pub fn Commands(comptime App: type) type {
                 .loading => "Fast mode availability for this model is still loading; try /fast again in a moment.",
                 .unconfirmed => "fx cannot confirm that this model has a fast mode, so fast mode stays off.",
             };
-            try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = body }, true);
+            try status_note.showNamedOn(app, .{ .topic = "fast", .tone = .neutral, .body = body });
             app.shell.render_requests.request(.footer);
             return false;
         }
@@ -1044,7 +1072,7 @@ pub fn Commands(comptime App: type) type {
 
             if (announce) {
                 const label = if (fastModeOf(app, agent)) "on" else "off";
-                try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = label }, true);
+                try status_note.showNamedOn(app, .{ .topic = "fast", .tone = .neutral, .body = label });
                 const model = provider_runtime.modelOf(app, agent);
                 if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and availability == .available) {
                     try warnTokenPassFast(app);
@@ -1072,7 +1100,7 @@ pub fn Commands(comptime App: type) type {
                 // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
                 if (announce) {
                     if (agent.worker.ultrafastMode()) {
-                        try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
+                        try status_note.showNamedOn(app, .{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" });
                     } else {
                         try writeUltrafastOnRefused(app, refused.?);
                     }
@@ -1119,11 +1147,11 @@ pub fn Commands(comptime App: type) type {
             }
 
             if (announce) {
-                try app.writeDomainNotice(.{
+                try status_note.showNamedOn(app, .{
                     .topic = "ultrafast",
                     .tone = .neutral,
                     .body = if (enabled) "requested on" else "requested off",
-                }, true);
+                });
                 if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
             }
             app.shell.render_requests.request(.footer);
@@ -1251,7 +1279,7 @@ pub fn Commands(comptime App: type) type {
             else
                 try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
         }
 
         /// What `/effort` asks of the shell once its arguments are handled.
@@ -1294,7 +1322,7 @@ pub fn Commands(comptime App: type) type {
             else
                 try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
             return .done;
         }
 
@@ -1334,6 +1362,10 @@ pub fn Commands(comptime App: type) type {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
+            // Capture the active missing-model wait once at user submission so
+            // deferred effort/speed/model hooks cannot claim a later wait.
+            var stamped_pick = pick;
+            stamped_pick.expected_missing_model_wait_gen = activeMissingModelWaitGeneration(target);
             // Before a hook check can hold the choice: the newer choice wins
             // even while the check runs.
             dropHeldModelQueryFor(app, target);
@@ -1345,9 +1377,9 @@ pub fn Commands(comptime App: type) type {
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const sets_effort = picked.reasoning_efforts.len > 0 or pick.effort_stands;
-            if (sets_effort and try holdEffortChange(app, target, effort, .none, pick)) return;
-            try continuePickedModel(app, target, pick, effort, picked);
+            const sets_effort = picked.reasoning_efforts.len > 0 or stamped_pick.effort_stands;
+            if (sets_effort and try holdEffortChange(app, target, effort, .none, stamped_pick)) return;
+            try continuePickedModel(app, target, stamped_pick, effort, picked);
         }
 
         /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
@@ -1399,6 +1431,7 @@ pub fn Commands(comptime App: type) type {
                 .to = pick.model,
                 .announce = false,
                 .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode, .effort_stands = pick.effort_stands },
+                .expected_missing_model_wait_gen = pick.expected_missing_model_wait_gen,
             }, picked);
         }
 
@@ -1409,7 +1442,7 @@ pub fn Commands(comptime App: type) type {
         fn endPickerOnSubmit(app: *App) void {
             clearModelChoiceTarget(app);
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
+            _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while
@@ -1624,13 +1657,14 @@ pub fn Commands(comptime App: type) type {
             return try app.alloc.dupe(u8, query);
         }
 
-        fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {
+        fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool, expected_missing_model_wait_gen: u64) !void {
             dropHeldModelQueryFor(app, agent);
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = resolved,
                 .announce = announce,
                 .picker = null,
+                .expected_missing_model_wait_gen = expected_missing_model_wait_gen,
             }, null);
         }
 
@@ -1745,6 +1779,14 @@ pub fn Commands(comptime App: type) type {
             if (!started) try applyModelChange(app, agent, change, picked);
         }
 
+        fn activeMissingModelWaitGeneration(agent: *AppAgent) u64 {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "activeMissingModelWaitGeneration")) return 0;
+            if (comptime agents.hasAgentField(App, "role")) {
+                if (agent.role == .subagent) return 0;
+            }
+            return agent.worker.activeMissingModelWaitGeneration();
+        }
+
         /// The model change itself and what follows it, once no hook refuses it: replaces the model, starts the
         /// PostModelSwitch check, then finishes what the change asked for. A picker change sets its effort and speed; a
         /// typed change prints its announcement. Both save the choice. Runs on the UI thread.
@@ -1758,14 +1800,65 @@ pub fn Commands(comptime App: type) type {
             personChose(app, agent, .pair);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app, agent);
-            if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
+            if (change.picker) |choice| {
+                try finishPickerChoiceFrom(
+                    app,
+                    agent,
+                    change.to,
+                    choice,
+                    picked orelse model_capabilities.resolveForApp(App, app, change.to),
+                    change.expected_missing_model_wait_gen,
+                );
+            } else {
+                try finishTypedChange(app, agent, change, model_changed);
+            }
+            continueWaitingRequest(app, agent, change.to);
+        }
+
+        fn modelConfirmedInCatalog(app: *App, model: []const u8) !bool {
+            if (comptime @hasField(App, "model_cache") and @hasDecl(@TypeOf(app.model_cache), "metadataForModel")) {
+                return app.model_cache.metadataForModel(model) != null;
+            }
+            if (comptime !@hasDecl(App, "snapshotCachedModelIds")) return false;
+            var ids = (try app.snapshotCachedModelIds(app.alloc)) orelse return false;
+            defer freeStringList(app.alloc, &ids);
+            for (ids.items) |id| {
+                if (std.mem.eql(u8, id, model)) return true;
+            }
+            return false;
+        }
+
+        fn continueMissingModelWait(app: *App, agent: *AppAgent, model: []const u8, expected_wait_gen: u64) !bool {
+            // Fast path: avoid any catalog lookup when nothing waits.
+            if (expected_wait_gen == 0) return false;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "tryContinueMissingModelWait")) return false;
+            if (comptime agents.hasAgentField(App, "role")) {
+                if (agent.role == .subagent) return false;
+            }
+            if (!try modelConfirmedInCatalog(app, model)) return false;
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) return false;
+            const queued = app.auth.queuedPromptCredential() orelse return false;
+            return agent.worker.tryContinueMissingModelWait(.{
+                .expected_generation = expected_wait_gen,
+                .provider = provider_runtime.providerOf(app, agent),
+                .credential_source = queued.source,
+                .account_id = queued.account,
+                .gateway_team = queued.gateway_team,
+                .model = model,
+            });
+        }
+
+        /// A typed change's steps once its model applies: the speed a new model drops, the announcement, and the saved
+        /// choice.
+        fn finishTypedChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, model_changed: bool) !void {
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
             }
             if (model_changed and agent.worker.ultrafastMode()) {
                 try applyUltrafastMode(app, agent, false, false, false);
             }
-            if (change.announce) try announceModelSelection(app, agent);
+            const resumed_wait = try continueMissingModelWait(app, agent, change.to, change.expected_missing_model_wait_gen);
+            if (change.announce) try announceModelSelectionWithContinue(app, agent, resumed_wait);
             try persistPreferenceTargets(
                 app,
                 agent,
@@ -1782,12 +1875,12 @@ pub fn Commands(comptime App: type) type {
 
         /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
         fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
-            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model));
+            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model), 0);
         }
 
         /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
         /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
-        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities) !void {
+        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities, expected_wait_gen: u64) !void {
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.providerOf(app, agent),
                 .model = model,
@@ -1806,23 +1899,21 @@ pub fn Commands(comptime App: type) type {
             }
             patch.fast_mode = fastModeOf(app, agent);
             patch.ultrafast_mode = agent.worker.ultrafastMode();
-            try announceModelSelectionFrom(app, agent, model, capabilities, choice.effort_stands);
+            const resumed_wait = try continueMissingModelWait(app, agent, model, expected_wait_gen);
+            try announceModelSelectionFrom(app, agent, model, capabilities, choice.effort_stands, resumed_wait);
             try persistPreferenceTargets(app, agent, patch, "model picker", false);
-            // A view that changed a waiting subagent's model continues that
-            // subagent's request with it, as its picker would on its own
-            // screen (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner).
-            // The file's own way of probing a worker member a test fake may
-            // lack (`:402` does it for the session): the real worker has it.
-            if (comptime @hasDecl(@TypeOf(agent.worker), "setContinueSelection")) {
-                // The person chose this subagent's model: its waiting request
-                // reads the copy from its own worker, under that worker's lock
-                // (`tests/tla/subagent/ViewWaits.tla` ModelChosen).
-                const waits_for_user = if (comptime @hasDecl(App, "requestWaitsForUser")) app.requestWaitsForUser(agent) else false;
-                if (waits_for_user) {
-                    agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
-                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
-                }
-            }
+        }
+
+        /// A model change for a waiting subagent, picked or typed, continues that subagent's request with it, from any
+        /// view (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner). The waiting request reads the copy from its own
+        /// worker, under that worker's lock (`tests/tla/subagent/ViewWaits.tla` ModelChosen). A test fake's worker may
+        /// lack these members; the real worker has them.
+        fn continueWaitingRequest(app: *App, agent: *AppAgent, model: []const u8) void {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "setContinueSelection")) return;
+            if (comptime !@hasDecl(App, "requestWaitsForUser")) return;
+            if (!app.requestWaitsForUser(agent)) return;
+            agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
+            agent.worker.requestRecoveryModelPick();
         }
 
         /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
@@ -1896,20 +1987,29 @@ pub fn Commands(comptime App: type) type {
             app.token_pass_check.settle("model_choice");
         }
 
-        /// Puts `agent` on `model` at `fast_mode` for this run, without a
-        /// notice and without saving either: the model a new session starts
-        /// on for its team (`src/core/app/token_pass_runtime.zig`).
-        pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
+        /// Puts `agent` on `model` at `speeds`, without a notice: the model a
+        /// new session starts on for its team, at the speeds
+        /// `token_pass.runSpeeds` gives it (`src/core/app/token_pass_runtime.zig`).
+        /// The session saves the model and no setting changes. The launch's
+        /// flags stay the person's choice.
+        pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, speeds: token_pass.Speeds) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            if (fastModeOf(app, agent) != fast_mode) try changeFastModeFrom(app, agent, fast_mode, fastAvailabilityOf(app, agent), false, false);
+            app_session_runtime.Runtime(App).saveStartModel(app, agent, model);
+            if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
+            if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
+                agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);
+                app.shell.render_requests.request(.footer);
+            }
         }
 
         /// The line a model change writes: the view's own for the agent on
-        /// screen, and the subagent's name for a change a view made for a
-        /// subagent, since that choice never reaches the agent on screen.
-        /// `effort_stands` is `PickerChoice.effort_stands`. Caller owns the returned text.
-        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) ![]u8 {
+        /// screen, and the agent's name for a change made for another agent,
+        /// since that choice never reaches the agent on screen. A subagent
+        /// continues its waiting request with the model; another instance
+        /// takes it for its next turn. `effort_stands` is
+        /// `PickerChoice.effort_stands`. Caller owns the returned text.
+        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool, resumed_wait: bool) ![]u8 {
             const speed: []const u8 = if (agent.worker.ultrafastMode())
                 "ultrafast"
             else if (fastModeOf(app, agent) or capabilities.intrinsic_fast)
@@ -1921,36 +2021,50 @@ pub fn Commands(comptime App: type) type {
             // A level that stands with no model list read shows as typed:
             // its fit is known only once the list loads.
             const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
+            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             // A catalog's model id and a subagent's name are outside text, so
             // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
-                return app.alloc.print("{f} continues with {f} (effort: {s}, speed: {s})", .{
-                    text_utils.terminalSafe(subagentNameOf(app, agent)),
+                var name_buf: [32]u8 = undefined;
+                const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
+                const verb: []const u8 = if (subagent or resumed_wait)
+                    " continues with "
+                else if (active_response)
+                    "'s next turn will use "
+                else
+                    " switched to ";
+                return app.alloc.print("{f}{s}{f} (effort: {s}, speed: {s})", .{
+                    text_utils.terminalSafe(agentNameOf(app, agent, &name_buf)),
+                    verb,
                     text_utils.terminalSafe(selected),
                     runs_at.displayLabel(),
                     speed,
                 });
             }
-            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
-            const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
+            const prefix: []const u8 = if (resumed_wait)
+                "Continuing with "
+            else if (active_response)
+                "Next turn will use "
+            else
+                "Switched to ";
             return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
-        /// The view's name for `agent`, when the app names its subagents.
-        fn subagentNameOf(app: *App, agent: *AppAgent) []const u8 {
-            if (comptime @hasDecl(App, "agentNameOf")) return app.agentNameOf(agent);
+        /// The view's name for `agent`, when the app names its agents. May use `buf`.
+        fn agentNameOf(app: *App, agent: *AppAgent, buf: []u8) []const u8 {
+            if (comptime @hasDecl(App, "agentNameOf")) return app.agentNameOf(agent, buf);
             return "";
         }
 
-        fn announceModelSelection(app: *App, agent: *AppAgent) !void {
+        fn announceModelSelectionWithContinue(app: *App, agent: *AppAgent, resumed_wait: bool) !void {
             const selected = provider_runtime.modelOf(app, agent);
-            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected), false);
+            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected), false, resumed_wait);
         }
 
         /// The announcement of `selected`, from `capabilities`, the one read its caller made of `selected`.
         /// `effort_stands` is `PickerChoice.effort_stands`.
-        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) !void {
-            const line = try modelChangeLine(app, agent, selected, capabilities, effort_stands);
+        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool, resumed_wait: bool) !void {
+            const line = try modelChangeLine(app, agent, selected, capabilities, effort_stands, resumed_wait);
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             try announceTokenPass(app, agent, selected, capabilities);
@@ -2398,6 +2512,9 @@ const FakeWorker = struct {
     ultrafast_sync_count: usize = 0,
     synced_effort: ?types.ReasoningEffort = null,
     effort_sync_count: usize = 0,
+    continue_model: [64]u8 = undefined,
+    continue_model_len: usize = 0,
+    model_picks: usize = 0,
 
     fn deinit(self: *FakeWorker) void {
         if (self.synced_model) |model| self.synced_model_alloc.?.free(model);
@@ -2443,6 +2560,19 @@ const FakeWorker = struct {
         self.synced_effort = effort;
         self.effort_sync_count += 1;
     }
+
+    pub fn setContinueSelection(self: *FakeWorker, _: model_provider.ProviderId, model: []const u8) void {
+        self.continue_model_len = model.len;
+        @memcpy(self.continue_model[0..model.len], model);
+    }
+
+    pub fn requestRecoveryModelPick(self: *FakeWorker) void {
+        self.model_picks += 1;
+    }
+
+    fn continueModel(self: *const FakeWorker) []const u8 {
+        return self.continue_model[0..self.continue_model_len];
+    }
 };
 
 const FakeHistoryCommandApp = struct {
@@ -2473,7 +2603,7 @@ const FakeHistoryCommandApp = struct {
         self.* = undefined;
     }
 
-    fn writeDomainNotice(self: *FakeHistoryCommandApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *FakeHistoryCommandApp, notice: types.SemanticNotice, _: bool) !void {
         self.last_tone = notice.tone;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
@@ -2529,6 +2659,7 @@ const FakeApp = struct {
     semantic_write_count: usize = 0,
     terminal_title_label: [128]u8 = undefined,
     terminal_title_label_len: usize = 0,
+    request_waits_for_user: bool = false,
 
     fn init(alloc: std.mem.Allocator, workspace_root: []const u8, model: []const u8) !FakeApp {
         var app = FakeApp{
@@ -2569,6 +2700,10 @@ const FakeApp = struct {
 
     fn text(self: *const FakeApp) []const u8 {
         return self.transcript.items;
+    }
+
+    pub fn requestWaitsForUser(self: *const FakeApp, _: anytype) bool {
+        return self.request_waits_for_user;
     }
 
     fn clearTranscript(self: *FakeApp) void {
@@ -2986,7 +3121,7 @@ test "session_commands handleModel reports current model for empty query" {
 
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "");
 
-    try std.testing.expectEqualStrings("* model: anthropic/claude-opus-4.6\n", app.text());
+    try std.testing.expectEqualStrings("» model: anthropic/claude-opus-4.6\n", app.text());
     try std.testing.expect(app.agent().worker.synced_model == null);
     try std.testing.expectEqualStrings("", app.terminalTitleLabelText());
 }
@@ -3011,7 +3146,7 @@ test "session_commands handleModel resolves fuzzy cached model and syncs queued 
         "fx v" ++ build_options.display_version ++ " | workspace",
         app.terminalTitleLabelText(),
     );
-    try expectTranscriptContains(&app, "* Switched to anthropic/claude-sonnet-4-20250514");
+    try expectTranscriptContains(&app, "» Switched to anthropic/claude-sonnet-4-20250514");
 }
 
 test "session_commands handleModel picks the model the Models menu lists first" {
@@ -3036,6 +3171,35 @@ test "session_commands handleModel picks the model the Models menu lists first" 
     app.fail_fetch = true;
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/test-unknown-model");
     try std.testing.expectEqualStrings("openai/test-unknown-model", app.selected_model.items);
+}
+
+test "a typed /model for a waiting subagent continues its request on that model, as a picker pick does" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{ "openai/gpt-4o", "openai/gpt-4o-mini" };
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.cached_ids = &ids;
+    app.request_waits_for_user = true;
+    const worker = &app.agent().worker;
+
+    try Commands(FakeApp).handleModel(&app, app.agent(), "openai/gpt-4o-mini");
+    try std.testing.expectEqual(@as(usize, 1), worker.model_picks);
+    try std.testing.expectEqualStrings("openai/gpt-4o-mini", worker.continueModel());
+
+    // A `/model <name>` that waited for the model list goes on the same way.
+    try Commands(FakeApp).applyHeldModelQuery(&app, app.agent(), "custom/provider-model", 0);
+    try std.testing.expectEqual(@as(usize, 2), worker.model_picks);
+    try std.testing.expectEqualStrings("custom/provider-model", worker.continueModel());
+
+    // The picker continues it once.
+    try Commands(FakeApp).selectModelFromPicker(&app, app.agent(), "openai/gpt-4o", .auto, false, false);
+    try std.testing.expectEqual(@as(usize, 3), worker.model_picks);
+    try std.testing.expectEqualStrings("openai/gpt-4o", worker.continueModel());
+
+    // A request that does not wait is left alone.
+    app.request_waits_for_user = false;
+    try Commands(FakeApp).handleModel(&app, app.agent(), "openai/gpt-4o-mini");
+    try std.testing.expectEqual(@as(usize, 3), worker.model_picks);
 }
 
 test "session_commands handleModel falls back to raw query when model fetch fails" {
@@ -3160,19 +3324,19 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
     app.tool_registry = .{ .tools = &.{builtin_tools.read_file} };
 
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command \"git *\"");
-    try expectTranscriptContains(&app, "* allowlist: added command: \"git *\"");
+    try expectTranscriptContains(&app, "» allowlist: added command: \"git *\"");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool read_file");
-    try expectTranscriptContains(&app, "* allowlist: added tool read: \"*\"");
+    try expectTranscriptContains(&app, "» allowlist: added tool read: \"*\"");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add url \"https://example.com/*\"");
-    try expectTranscriptContains(&app, "* allowlist: added url: \"https://example.com/*\"");
+    try expectTranscriptContains(&app, "» allowlist: added url: \"https://example.com/*\"");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command echo");
-    try expectTranscriptContains(&app, "* allowlist: added command: \"echo\"");
+    try expectTranscriptContains(&app, "» allowlist: added command: \"echo\"");
 
     _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "read", "docs/*", .allow);
 
@@ -3187,19 +3351,19 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
     try expectTranscriptContains(&app, "  tools:\n    read: workspace, docs/*");
     try expectTranscriptContains(&app, "  commands:\n    git *, echo");
     try expectTranscriptContains(&app, "  urls:\n    https://example.com/*");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
     try expectTranscriptContains(&app, "  commands:\n    git *, echo");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove command \"git *\"");
-    try expectTranscriptContains(&app, "* allowlist: removed command: \"git *\"");
+    try expectTranscriptContains(&app, "» allowlist: removed command: \"git *\"");
 
     var after_remove = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer after_remove.deinit(std.testing.allocator);
@@ -3211,11 +3375,11 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset tools");
-    try expectTranscriptContains(&app, "* allowlist: reset tools: removed 2 rules");
+    try expectTranscriptContains(&app, "» allowlist: reset tools: removed 2 rules");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset all");
-    try expectTranscriptContains(&app, "* allowlist: reset all: removed 2 rules");
+    try expectTranscriptContains(&app, "» allowlist: reset all: removed 2 rules");
 
     var after_reset = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer after_reset.deinit(std.testing.allocator);
@@ -3223,7 +3387,7 @@ test "session_commands handleAllowlist adds lists and removes workspace rules" {
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules: (none)");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules: (none)");
 }
 
 test "allowlist scopes are global and workspace, and the older user and local still work" {
@@ -3248,10 +3412,10 @@ test "allowlist scopes are global and workspace, and the older user and local st
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "workspace add command \"workspace *\"");
     try expectTranscriptContains(&app, "command: \"workspace *\" (scope=workspace)");
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
-    try expectTranscriptContains(&app, "* allowlist: global persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
     try expectTranscriptContains(&app, "global *");
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
-    try expectTranscriptContains(&app, "* allowlist: workspace persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: workspace persistent allow rules:");
     try expectTranscriptContains(&app, "workspace *");
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "nowhere add command \"x *\"");
     try expectTranscriptContains(&app, "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]");
@@ -3283,19 +3447,19 @@ test "session_commands allowlist scopes expose and mutate hidden user rules inde
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
-    try expectTranscriptContains(&app, "* allowlist: global persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
     try expectTranscriptContains(&app, "user *");
     try expectTranscriptContains(&app, "global rules are shadowed by workspace settings");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
-    try expectTranscriptContains(&app, "* allowlist: workspace persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: workspace persistent allow rules:");
     try expectTranscriptContains(&app, "local *");
     try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view effective");
-    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
     try expectTranscriptContains(&app, "local *");
     try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
 
@@ -3375,7 +3539,7 @@ test "web_fetch allowlist add remove view and reset persist exact canonical doma
     defer app.deinit();
 
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain Example.COM.");
-    try expectTranscriptContains(&app, "* allowlist: added web-fetch-domain: \"domain:example.com\"");
+    try expectTranscriptContains(&app, "» allowlist: added web-fetch-domain: \"domain:example.com\"");
 
     var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer settings.deinit(std.testing.allocator);
@@ -3388,13 +3552,13 @@ test "web_fetch allowlist add remove view and reset persist exact canonical doma
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove web-fetch-domain EXAMPLE.com");
-    try expectTranscriptContains(&app, "* allowlist: removed web-fetch-domain: \"domain:example.com\"");
+    try expectTranscriptContains(&app, "» allowlist: removed web-fetch-domain: \"domain:example.com\"");
 
     _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.com", .allow);
     _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.org", .allow);
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset web-fetch-domains");
-    try expectTranscriptContains(&app, "* allowlist: reset web-fetch-domains: removed 2 rules");
+    try expectTranscriptContains(&app, "» allowlist: reset web-fetch-domains: removed 2 rules");
 }
 
 test "web_fetch allowlist rejects wildcard url shaped and tool wide authorization" {
@@ -3500,7 +3664,7 @@ test "session_commands handleAllowlist recognizes tools from the active registry
     app.tool_registry = .{ .tools = &.{provider_tool} };
 
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool provider_custom");
-    try expectTranscriptContains(&app, "* allowlist: added tool provider_custom: \"*\"");
+    try expectTranscriptContains(&app, "» allowlist: added tool provider_custom: \"*\"");
 
     var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
     defer settings.deinit(std.testing.allocator);
@@ -3528,7 +3692,7 @@ test "session_commands rejects invalid ultrafast payloads without changing the r
 
 test "session_commands /ultrafast on a model without Ultrafast says so once instead of a request state" {
     const alloc = std.testing.allocator;
-    const unavailable = "* ultrafast: This model does not come with an Ultrafast mode.";
+    const unavailable = "» ultrafast: This model does not come with an Ultrafast mode.";
     for ([_][]const u8{ "", "status", "on" }) |payload| {
         var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
         defer app.deinit();
@@ -3553,7 +3717,7 @@ test "session_commands /ultrafast status on a model with Ultrafast keeps the req
 
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "status");
 
-    try expectTranscriptContains(&app, "* ultrafast: requested: off");
+    try expectTranscriptContains(&app, "» ultrafast: requested: off");
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
@@ -3569,7 +3733,7 @@ test "session_commands /ultrafast status never hides an active request" {
             try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
             try std.testing.expect(app.agent().worker.ultrafast_mode);
-            try expectTranscriptContains(&app, "* ultrafast: requested: on");
+            try expectTranscriptContains(&app, "» ultrafast: requested: on");
             try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
         }
     }
@@ -3585,7 +3749,7 @@ test "session_commands /ultrafast on with a request already on reports it instea
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
 
         try std.testing.expect(app.agent().worker.ultrafast_mode);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: requested on"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "» ultrafast: requested on"));
         try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
         try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
         try std.testing.expect(std.mem.find(u8, app.text(), "still loading") == null);
@@ -3598,12 +3762,12 @@ test "session_commands /ultrafast does not say an OpenAI model lacks Ultrafast b
     var status_app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
     defer status_app.deinit();
     try Commands(FakeApp).handleUltrafast(&status_app, (&status_app).agent(), "status");
-    try expectTranscriptContains(&status_app, "* ultrafast: requested: off");
+    try expectTranscriptContains(&status_app, "» ultrafast: requested: off");
     try std.testing.expect(std.mem.find(u8, status_app.text(), "does not come with") == null);
 
     const cases = [_]struct { loading: bool, notice: []const u8 }{
-        .{ .loading = true, .notice = "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment." },
-        .{ .loading = false, .notice = "* ultrafast: fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off." },
+        .{ .loading = true, .notice = "» ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment." },
+        .{ .loading = false, .notice = "» ultrafast: fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off." },
     };
     for (cases) |case| {
         var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
@@ -3630,7 +3794,7 @@ test "session_commands /ultrafast on an OpenAI model whose loaded catalog entry 
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
         try std.testing.expect(!app.agent().worker.ultrafast_mode);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "» ultrafast: This model does not come with an Ultrafast mode."));
     }
 }
 
@@ -3647,7 +3811,7 @@ test "session_commands /ultrafast on refuses a model off the Ultrafast route eve
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
         try std.testing.expect(!app.agent().worker.ultrafast_mode);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "» ultrafast: This model does not come with an Ultrafast mode."));
         try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
         try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     }
@@ -3671,7 +3835,7 @@ test "session_commands /ultrafast on decides and explains from one read of the c
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(
         u8,
         app.text(),
-        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+        "» ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
     ));
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 }
@@ -3714,7 +3878,7 @@ test "session_commands /ultrafast on says still loading from the read it refused
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(
         u8,
         app.text(),
-        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+        "» ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
     ));
     try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
 }
@@ -3728,7 +3892,7 @@ test "session_commands /ultrafast off on a model without Ultrafast still turns a
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "off");
 
     try std.testing.expect(!app.agent().worker.ultrafast_mode);
-    try expectTranscriptContains(&app, "* ultrafast: requested off");
+    try expectTranscriptContains(&app, "» ultrafast: requested off");
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
@@ -3745,7 +3909,7 @@ test "session_commands /effort says still loading from the read it refused on" {
 
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
     try std.testing.expectEqualStrings(
-        "* effort: levels for openai/gpt-6-astra are still loading; try /effort again in a moment\n",
+        "» effort: levels for openai/gpt-6-astra are still loading; try /effort again in a moment\n",
         app.text(),
     );
 }
@@ -3763,7 +3927,7 @@ test "session_commands /fast on says still loading from the read it refused on" 
 
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqualStrings(
-        "* fast: Fast mode availability for this model is still loading; try /fast again in a moment.\n",
+        "» fast: Fast mode availability for this model is still loading; try /fast again in a moment.\n",
         app.text(),
     );
 }
@@ -3792,7 +3956,7 @@ test "session_commands applyFastChange refuses fast mode on an unlisted Gateway 
     try std.testing.expect(!app.agent().worker.ultrafast_mode);
     try std.testing.expect(app.agent().worker.synced_fast_mode == null);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
-    try expectTranscriptContains(&app, "* fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
+    try expectTranscriptContains(&app, "» fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
 }
 
 test "session_commands /fast on a Token Pass model reads capabilities once" {
@@ -3872,7 +4036,7 @@ test "session_commands a Token Pass start model keeps the launch's speed flags, 
     persistence.launch_choices = .{ .fast_mode = true, .ultrafast_mode = false };
 
     // fx picks the start model for the person at standard speed.
-    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", false);
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", .{ .fast_mode = false, .ultrafast_mode = false });
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
@@ -3885,6 +4049,22 @@ test "session_commands a Token Pass start model keeps the launch's speed flags, 
     try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
 }
 
+test "session_commands adoptStartModel turns ultrafast mode off for the start model without a notice or a save" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // Ultrafast mode from the settings, which no flag set.
+    app.main_agent.worker.syncQueuedPromptUltrafastMode(true);
+
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", .{ .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expect(!app.main_agent.worker.ultrafastMode());
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expect(std.mem.find(u8, app.text(), "ltrafast") == null);
+}
+
 test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
@@ -3895,7 +4075,7 @@ test "session_commands adoptStartModel keeps a hidden subagent's fast mode when 
     app.hidden_fast_mode = true;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", .{ .fast_mode = true, .ultrafast_mode = false });
 
     try std.testing.expect(!app.fast_mode);
     try std.testing.expect(app.hidden_fast_mode);
@@ -3914,7 +4094,7 @@ test "session_commands adoptStartModel changes only the hidden subagent's fast m
     app.hidden_fast_mode = false;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", .{ .fast_mode = true, .ultrafast_mode = false });
 
     try std.testing.expect(app.fast_mode);
     try std.testing.expect(app.hidden_fast_mode);
@@ -4013,7 +4193,7 @@ test "session_commands toggleFast reports unsupported model and redraws footer" 
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expect(app.agent().worker.synced_fast_mode == null);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.fast_sync_count);
-    try expectTranscriptContains(&app, "* fast: This model does not come with a fast mode.");
+    try expectTranscriptContains(&app, "» fast: This model does not come with a fast mode.");
 }
 
 test "session_commands toggleFast disables stale fast mode for unsupported model" {
@@ -4074,7 +4254,7 @@ test "session_commands toggleFast syncs queued fast mode for supported models" {
     try std.testing.expect(app.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), app.agent().worker.synced_fast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.fast_sync_count);
-    try expectTranscriptContains(&app, "* fast: on");
+    try expectTranscriptContains(&app, "» fast: on");
 }
 
 test "session_commands selectModelFromPicker skips effort changes for models without reasoning support" {
@@ -4143,23 +4323,23 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     defer app.deinit();
 
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
 
     // Until the catalog loads, each names what to try again.
     app.model_cache_loading = true;
     app.clearTranscript();
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "high") == .done);
     try std.testing.expectEqualStrings(
-        "* effort: levels for provider/plain are still loading; try /effort again in a moment\n",
+        "» effort: levels for provider/plain are still loading; try /effort again in a moment\n",
         app.text(),
     );
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
     try std.testing.expectEqualStrings(
-        "* effort: levels for provider/plain are still loading; try ctrl+t again in a moment\n",
+        "» effort: levels for provider/plain are still loading; try ctrl+t again in a moment\n",
         app.text(),
     );
 
@@ -4176,11 +4356,11 @@ test "session_commands model and effort notices draw escapes in the model id as 
 
     // No levels, and levels still loading.
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
-    try std.testing.expectEqualStrings("* effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
     app.model_cache_loading = true;
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
+    try std.testing.expectEqualStrings("» effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
     app.model_cache_loading = false;
 
     // A level the model does not list, no level, and one it lists.
@@ -4209,10 +4389,10 @@ test "session_commands /effort and ctrl+t say a listed model has no levels while
     app.model_cache_loading = true;
 
     try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
 }
 
 test "session_commands effort cycle via ctrl+t says still loading from the read it refused on" {
@@ -4226,7 +4406,7 @@ test "session_commands effort cycle via ctrl+t says still loading from the read 
 
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
     try std.testing.expectEqualStrings(
-        "* effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
+        "» effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
         app.text(),
     );
 }
@@ -4412,7 +4592,7 @@ test "session_commands user save notice uses one post-commit load after legacy c
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
-    try expectTranscriptContains(&app, "* model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "» model: saved to global settings (scope=global)");
     try std.testing.expect(std.mem.find(u8, app.text(), "model=project") == null);
     try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
     try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
@@ -4445,7 +4625,7 @@ test "session_commands durable user save survives post-commit resolver failure" 
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
-    try expectTranscriptContains(&app, "⚠ model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "! model: saved to global settings (scope=global)");
     try expectTranscriptContains(&app, "next-startup source unknown");
     try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
     try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
@@ -4479,7 +4659,7 @@ test "session_commands durable user save survives post-commit resolver diagnosti
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
-    try expectTranscriptContains(&app, "⚠ model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "! model: saved to global settings (scope=global)");
     try expectTranscriptContains(&app, "next-startup source unknown (DurablePathUnsafe)");
 }
 
@@ -4544,7 +4724,7 @@ test "session_commands allowlist durable save survives post-commit resolver diag
         "global add command \"git status *\"",
     );
 
-    try expectTranscriptContains(&app, "⚠ allowlist: added command");
+    try expectTranscriptContains(&app, "! allowlist: added command");
     try expectTranscriptContains(&app, "(scope=global)");
     try expectTranscriptContains(
         &app,
@@ -4797,27 +4977,121 @@ const ModelNoticeFakeApp = struct {
         return if (who == &self.main_agent) self.fast_mode else self.child_fast;
     }
 
-    pub fn agentNameOf(self: *ModelNoticeFakeApp, who: *const agents.Agent) []const u8 {
-        return if (who == &self.main_agent) "main" else "payer";
+    pub fn agentNameOf(self: *ModelNoticeFakeApp, who: *const agents.Agent, _: []u8) []const u8 {
+        return if (who == &self.main_agent) "main" else if (who.role == .subagent) "payer" else "fx 2";
     }
 };
 
 test "wait card: a model change for a subagent is told in its name and its own speed" {
     const alloc = std.testing.allocator;
     var app = ModelNoticeFakeApp{ .alloc = alloc };
+    app.child_agent.role = .subagent;
     const model = "openai/gpt-5-mini";
 
     // The subagent's choice is not the screen's: the line names it, and the
     // speed is the subagent's, not the screen's.
-    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
     defer alloc.free(line);
     try std.testing.expectEqualStrings("payer continues with openai/gpt-5-mini (effort: default, speed: fast)", line);
 
     // The screen's own notice keeps its wording and its speed.
     app.fast_mode = true;
-    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+
+    app.main_agent.stream.active = true;
+    const resuming_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, true);
+    defer alloc.free(resuming_line);
+    try std.testing.expectEqualStrings("Continuing with openai/gpt-5-mini (effort: default, speed: fast)", resuming_line);
+}
+
+test "continueMissingModelWait reads queuedPromptCredential when current gatewayTeam is null for a refresh-due login" {
+    const FakeCred = struct {
+        source: types.CredentialSource,
+        account: ?[]const u8,
+        gateway_team: ?[]const u8,
+    };
+    const FakeAuth = struct {
+        queued: ?FakeCred,
+        pub fn queuedPromptCredential(self: *const @This()) ?FakeCred {
+            return self.queued;
+        }
+        pub fn gatewayTeam(_: *const @This()) ?[]const u8 {
+            return null;
+        }
+        pub fn accountId(_: *const @This()) ?[]const u8 {
+            return null;
+        }
+    };
+    const FakeCache = struct {
+        pub fn metadataForModel(_: *@This(), id: []const u8) ?model_capabilities.GatewayMetadata {
+            return if (std.mem.eql(u8, id, "beta-provider/model-beta")) .{} else null;
+        }
+    };
+    const FakeSelection = struct {
+        pub fn selection(_: *const @This()) struct { provider: model_provider.ProviderId } {
+            return .{ .provider = .gateway };
+        }
+    };
+    const DueLoginApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+        auth: FakeAuth,
+        model_cache: FakeCache = .{},
+        provider_selection: FakeSelection = .{},
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
+    };
+    var app = DueLoginApp{
+        .alloc = std.testing.allocator,
+        .auth = .{ .queued = .{ .source = .fx_login, .account = "acct_x1", .gateway_team = "team_a" } },
+    };
+    app.main_agent.worker.active_turn_id = 11;
+    const gen = app.main_agent.worker.beginMissingModelWait(.{
+        .turn_id = 11,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct_x1",
+        .gateway_team = "team_a",
+    });
+    try std.testing.expect(gen > 0);
+    // Refresh-due login still resumes when queuedPromptCredential reports matching authority.
+    try std.testing.expect(try Commands(DueLoginApp).continueMissingModelWait(&app, &app.main_agent, "beta-provider/model-beta", gen));
+    try std.testing.expect(app.main_agent.worker.missingModelPickPending());
+
+    // Null queuedPromptCredential (e.g. non-refreshable expired or signed out) fails closed.
+    app.main_agent.worker.clearMissingModelWait(gen);
+    app.auth.queued = null;
+    const gen2 = app.main_agent.worker.beginMissingModelWait(.{
+        .turn_id = 11,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct_x1",
+        .gateway_team = "team_a",
+    });
+    try std.testing.expect(!try Commands(DueLoginApp).continueMissingModelWait(&app, &app.main_agent, "beta-provider/model-beta", gen2));
+    try std.testing.expect(!app.main_agent.worker.missingModelPickPending());
+}
+
+test "a model change for another instance names it and says it switched, or that its next turn will use the model" {
+    const alloc = std.testing.allocator;
+    var app = ModelNoticeFakeApp{ .alloc = alloc };
+    const model = "openai/gpt-5-mini";
+    const C = Commands(ModelNoticeFakeApp);
+
+    // An instance's request ended, so it does not continue: it switched.
+    const idle_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
+    defer alloc.free(idle_line);
+    try std.testing.expectEqualStrings("fx 2 switched to openai/gpt-5-mini (effort: default, speed: fast)", idle_line);
+
+    app.child_agent.stream.active = true;
+    const running_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
+    defer alloc.free(running_line);
+    try std.testing.expectEqualStrings("fx 2's next turn will use openai/gpt-5-mini (effort: default, speed: fast)", running_line);
 }
 
 test "a model change's line draws escapes in the model id and the subagent's name as text" {
@@ -4835,18 +5109,19 @@ test "a model change's line draws escapes in the model id and the subagent's nam
             return false;
         }
 
-        pub fn agentNameOf(_: *@This(), _: *const agents.Agent) []const u8 {
+        pub fn agentNameOf(_: *@This(), _: *const agents.Agent, _: []u8) []const u8 {
             return "pay\x1b[2Jer";
         }
     };
     var app = HostileApp{ .alloc = alloc };
+    app.child_agent.role = .subagent;
     const model = "acme/\x1b[31mred\x1b]0;owned\x07";
 
-    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false, false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
 
-    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false, false);
     defer alloc.free(child_line);
     try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
 }

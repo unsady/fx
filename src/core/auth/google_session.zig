@@ -40,7 +40,7 @@ pub const auth_file_name = profile_paths.google_auth_file_name;
 pub const lock_file_name = "google-auth.lock";
 pub const schema_version: i64 = 1;
 pub const max_record_bytes: usize = 256 * 1024;
-pub const max_accounts: usize = 16;
+const max_accounts: usize = 16;
 const max_field_bytes: usize = 8 * 1024;
 const max_scopes_per_account: usize = 32;
 
@@ -235,18 +235,20 @@ pub const Record = struct {
         }
     }
 
+    /// Removes `sub`. Removing the active account leaves no account active;
+    /// it never makes another saved account active (`activeAfterSignOut`).
     pub fn removeAccount(self: *Record, alloc: Allocator, sub: []const u8) Allocator.Error!bool {
         const index = self.findIndex(sub) orelse return false;
-        const was_active = if (self.active_account_sub) |active| std.mem.eql(u8, active, sub) else false;
+        const after = google_refresh.activeAfterSignOut(self.active_account_sub, sub);
         var removed = self.accounts.orderedRemove(index);
         removed.deinit(alloc);
 
-        if (was_active) {
-            if (self.active_account_sub) |active| alloc.free(active);
-            self.active_account_sub = null;
-            if (self.accounts.items.len > 0) {
-                self.active_account_sub = try alloc.dupe(u8, self.accounts.items[0].subject);
-            }
+        switch (after) {
+            .keep => {},
+            .none => if (self.active_account_sub) |active| {
+                alloc.free(active);
+                self.active_account_sub = null;
+            },
         }
         return true;
     }
@@ -277,6 +279,7 @@ const KeychainBackend = struct {
     load_fn: *const fn (?*anyopaque, Allocator) KeychainError!?[]u8,
     store_fn: *const fn (?*anyopaque, []const u8) KeychainError!void,
     delete_fn: *const fn (?*anyopaque, Allocator) KeychainError!bool,
+    presence_fn: *const fn (?*anyopaque) native_keychain.Error!host.SecretStorePresence = nativeKeychainPresence,
 
     fn load(self: KeychainBackend, alloc: Allocator) KeychainError!?[]u8 {
         return self.load_fn(self.context, alloc);
@@ -289,7 +292,15 @@ const KeychainBackend = struct {
     fn delete(self: KeychainBackend, alloc: Allocator) KeychainError!bool {
         return self.delete_fn(self.context, alloc);
     }
+
+    fn presence(self: KeychainBackend) native_keychain.Error!host.SecretStorePresence {
+        return self.presence_fn(self.context);
+    }
 };
+
+fn nativeKeychainPresence(_: ?*anyopaque) native_keychain.Error!host.SecretStorePresence {
+    return native_keychain.googleSessionPresence();
+}
 
 const native_keychain_backend: KeychainBackend = .{
     .load_fn = nativeKeychainLoad,
@@ -313,18 +324,51 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) 
     return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
+}
+
+/// Whether Google logins are kept in the macOS Keychain rather than the profile file.
+pub fn storesInKeychain() bool {
+    if (comptime host_target.is_wasm) return false;
+    if (comptime builtin.is_test) return false;
+    return storageBackend() == .macos_keychain;
+}
+
+/// Tests only: the fake Keychain a test of a whole flow puts in place of the
+/// macOS Keychain (`FakeGoogleKeychain.install`).
+var test_keychain: ?KeychainBackend = null;
+
+pub fn testKeychainInstalled() bool {
+    return (comptime builtin.is_test) and test_keychain != null;
+}
+
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
     if (comptime host_target.is_wasm) return .profile_file;
-    if (comptime builtin.is_test) return .profile_file;
+    if (comptime builtin.is_test) return if (test_keychain != null) .macos_keychain else .profile_file;
     return if (native_keychain.mayUseKeychain()) .macos_keychain else .profile_file;
+}
+
+fn keychainBackend() KeychainBackend {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake;
+    }
+    return native_keychain_backend;
+}
+
+fn keychainPresence() native_keychain.Error!host.SecretStorePresence {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake.presence();
+    }
+    return native_keychain.googleSessionPresence();
 }
 
 pub fn presence() host.SecretStorePresence {
     if (comptime host_target.is_wasm) return .missing;
     return switch (storageBackend()) {
-        .macos_keychain => native_keychain.googleSessionPresence() catch .unavailable,
+        .macos_keychain => keychainPresence() catch .unavailable,
         .profile_file => session_presence.profileFile(auth_file_name, max_record_bytes),
     };
 }
@@ -333,7 +377,7 @@ pub fn requireSignInStorage() error{CredentialStorageUnavailable}!void {
     if (comptime host_target.is_wasm) return;
     const check_file = switch (storageBackend()) {
         .macos_keychain => blk: {
-            const available = native_keychain.googleSessionPresence() catch return error.CredentialStorageUnavailable;
+            const available = keychainPresence() catch return error.CredentialStorageUnavailable;
             if (available == .unavailable) return error.CredentialStorageUnavailable;
             break :blk lock_file_name;
         },
@@ -423,7 +467,7 @@ pub const Mutation = struct {
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
     return switch (storageBackend()) {
-        .macos_keychain => loadKeychain(alloc, native_keychain_backend),
+        .macos_keychain => loadKeychain(alloc, keychainBackend()),
         .profile_file => loadProfileFile(alloc),
     };
 }
@@ -485,7 +529,24 @@ fn openPrivateFxDir(create: bool) !?io_mod.VerifiedDir {
 pub fn beginMutation(alloc: Allocator) !Mutation {
     if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
     const fx_dir = (try openPrivateFxDir(true)).?;
-    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), native_keychain_backend);
+    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), keychainBackend());
+}
+
+/// Like `beginMutation`, except the wait for `google-auth.lock` ends with
+/// `error.Cancelled` once `cancel_flag` is set, so a cancelled sign-in does not
+/// wait out another fx's hold (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// CancelStopsLockWait).
+pub fn beginCancellableMutation(alloc: Allocator, cancel_flag: *const std.atomic.Value(bool)) !Mutation {
+    if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
+    const fx_dir = (try openPrivateFxDir(true)).?;
+    const ops: io_mod.LockOps = .{ .ctx = @constCast(cancel_flag), .try_lock = tryLockUnlessCancelled };
+    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, ops, storageBackend(), keychainBackend());
+}
+
+fn tryLockUnlessCancelled(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
+    const cancel_flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    return file.tryLock(io_mod.getIo(), .exclusive);
 }
 
 /// Like `beginMutation`, except on profile-file storage it returns null without
@@ -494,7 +555,7 @@ pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
     const backend = storageBackend();
     const fx_dir = (try openPrivateFxDir(backend == .macos_keychain)) orelse return null;
-    return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, native_keychain_backend);
+    return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, keychainBackend());
 }
 
 /// Removes `sub` from the saved Google accounts under `google-auth.lock`,
@@ -611,7 +672,10 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
         return error.InsecureAuthFile;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &current.file, max_record_bytes + 1) catch |err| switch (err) {
+    // The read buffer grows around the tokens, and is freed when the file is
+    // too large. Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_record_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.GoogleSessionTooLarge,
         else => return session_presence.storageError(auth_file_name, err),
     };
@@ -685,7 +749,16 @@ const AccountsList = struct {
 
 const JsonRecord = struct {
     schema_version: i64,
-    active_account_sub: []const u8,
+    /// A saved account. fx writes one even when no account is active, so an
+    /// older fx, which needs it, still reads the file and uses that account.
+    /// Null, or left out, in a file an unreleased build wrote.
+    active_account_sub: ?[]const u8 = null,
+    /// False when no account is active: the active one signed out and the
+    /// person has not picked another. fx leaves it out otherwise. An older fx
+    /// ignores it and drops it when it rewrites the file, so after an older fx
+    /// refreshed, signed in, or signed out, the account it left named is
+    /// active again.
+    active_account_picked: ?bool = null,
     accounts: AccountsList,
 };
 
@@ -715,11 +788,13 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     const count = parsed.accounts.items.len;
     if (count == 0) return error.InvalidGoogleSession;
     if (count > max_accounts) return error.GoogleSessionTooManyAccounts;
-    if (!validSubject(parsed.active_account_sub)) return error.InvalidGoogleSession;
+    if (parsed.active_account_sub) |active| {
+        if (!validSubject(active)) return error.InvalidGoogleSession;
+    }
 
     var record: Record = .{
         .schema_version = schema_version,
-        .active_account_sub = try alloc.dupe(u8, parsed.active_account_sub),
+        .active_account_sub = if (parsed.active_account_sub) |active| try alloc.dupe(u8, active) else null,
     };
     errdefer record.deinit(alloc);
 
@@ -731,7 +806,13 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
         record.accounts.appendAssumeCapacity(try Account.init(alloc, input));
     }
 
-    if (record.findAccount(record.active_account_sub.?) == null) return error.InvalidGoogleSession;
+    if (record.active_account_sub) |active| {
+        if (record.findAccount(active) == null) return error.InvalidGoogleSession;
+    }
+    if (parsed.active_account_picked == false) {
+        if (record.active_account_sub) |active| alloc.free(active);
+        record.active_account_sub = null;
+    }
     return record;
 }
 
@@ -742,9 +823,10 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
     if (record.accounts.items.len == 0) return error.InvalidGoogleSession;
     if (record.accounts.items.len > max_accounts) return error.GoogleSessionTooManyAccounts;
 
-    const active_sub = record.active_account_sub orelse return error.InvalidGoogleSession;
-    if (!validSubject(active_sub)) return error.InvalidGoogleSession;
-    if (record.findAccount(active_sub) == null) return error.InvalidGoogleSession;
+    if (record.active_account_sub) |active_sub| {
+        if (!validSubject(active_sub)) return error.InvalidGoogleSession;
+        if (record.findAccount(active_sub) == null) return error.InvalidGoogleSession;
+    }
 
     for (record.accounts.items, 0..) |account, i| {
         try validateAccountInput(account.asInput());
@@ -753,20 +835,27 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
         }
     }
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    // The record grows around its tokens, so each block its growth gives back is wiped.
+    // Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer {
         std.crypto.secureZero(u8, out.writer.buffer);
         out.deinit();
     }
 
-    writeRecordJson(&out.writer, active_sub, record.accounts.items) catch return error.OutOfMemory;
+    // With no account active the file still names a saved account, the oldest,
+    // for an older fx, and says that the person picked none.
+    const named = record.active_account_sub orelse record.accounts.items[0].subject;
+    writeRecordJson(&out.writer, named, record.active_account_sub != null, record.accounts.items) catch return error.OutOfMemory;
     if (out.written().len > max_record_bytes) return error.GoogleSessionTooLarge;
     return out.toOwnedSlice();
 }
 
-fn writeRecordJson(writer: *std.Io.Writer, active_sub: []const u8, accounts: []const Account) std.Io.Writer.Error!void {
+fn writeRecordJson(writer: *std.Io.Writer, named_sub: []const u8, picked: bool, accounts: []const Account) std.Io.Writer.Error!void {
     try writer.writeAll("{\"schema_version\":1,\"active_account_sub\":");
-    try text_utils.writeJsonCompact(active_sub, writer);
+    try text_utils.writeJsonCompact(named_sub, writer);
+    if (!picked) try writer.writeAll(",\"active_account_picked\":false");
     try writer.writeAll(",\"accounts\":{");
     for (accounts, 0..) |account, i| {
         if (i > 0) try writer.writeByte(',');
@@ -868,12 +957,23 @@ const TestEnv = struct {
     }
 };
 
-const FakeGoogleKeychain = struct {
+pub const FakeGoogleKeychain = struct {
     alloc: Allocator,
     value: ?[]u8 = null,
+    load_err: ?native_keychain.Error = null,
     load_calls: usize = 0,
     store_calls: usize = 0,
     delete_calls: usize = 0,
+
+    pub fn install(self: *FakeGoogleKeychain) void {
+        if (comptime !builtin.is_test) @compileError("FakeGoogleKeychain is test-only");
+        test_keychain = self.backend();
+    }
+
+    pub fn uninstall() void {
+        if (comptime !builtin.is_test) @compileError("FakeGoogleKeychain is test-only");
+        test_keychain = null;
+    }
 
     fn backend(self: *FakeGoogleKeychain) KeychainBackend {
         return .{
@@ -881,10 +981,17 @@ const FakeGoogleKeychain = struct {
             .load_fn = loadCallback,
             .store_fn = storeCallback,
             .delete_fn = deleteCallback,
+            .presence_fn = presenceCallback,
         };
     }
 
-    fn deinit(self: *FakeGoogleKeychain) void {
+    fn presenceCallback(raw: ?*anyopaque) native_keychain.Error!host.SecretStorePresence {
+        const self: *FakeGoogleKeychain = @ptrCast(@alignCast(raw.?));
+        if (self.load_err) |err| return err;
+        return if (self.value != null) .present else .missing;
+    }
+
+    pub fn deinit(self: *FakeGoogleKeychain) void {
         if (self.value) |v| secret.zeroAndFree(self.alloc, v);
         self.* = undefined;
     }
@@ -892,6 +999,7 @@ const FakeGoogleKeychain = struct {
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeGoogleKeychain = @ptrCast(@alignCast(raw.?));
         self.load_calls += 1;
+        if (self.load_err) |err| return err;
         const stored = self.value orelse return error.KeychainItemNotFound;
         return try alloc.dupe(u8, stored);
     }
@@ -937,6 +1045,22 @@ fn testAccountInput(sub: []const u8, email: []const u8, key: []const u8, nonce: 
             "https://www.googleapis.com/auth/generative-language.peruserquota",
         },
     };
+}
+
+/// Builds a valid, unexpired serialized Google session JSON for tests that
+/// install `FakeGoogleKeychain`. Caller frees with `secret.zeroAndFree`.
+pub fn testKeychainLoginJsonAlloc(alloc: Allocator, access_token: []const u8) ![]u8 {
+    if (comptime !builtin.is_test) @compileError("testKeychainLoginJsonAlloc is test-only");
+    const key = try testDpopKeyAlloc(alloc, 0x33);
+    defer secret.zeroAndFree(alloc, key);
+    var input = testAccountInput("sub-test-kc", "kc-google@example.com", key, null);
+    input.access_token = access_token;
+    input.access_token_expires_at_s = 4_102_444_800;
+    input.refresh_token_expires_at_s = 4_102_500_000;
+    var record: Record = .{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, input, true);
+    return stringify(alloc, record);
 }
 
 fn seedTestAccounts(alloc: Allocator, inputs: []const AccountInput, active_index: usize) !void {
@@ -1026,14 +1150,99 @@ test "Google session signOutOnDevice deletes one account and keeps the other, th
         var loaded = (try load(alloc)) orelse return error.TestUnexpectedMissingGoogleSession;
         defer loaded.deinit(alloc);
         try testing.expectEqual(@as(usize, 1), loaded.accounts.items.len);
-        try testing.expectEqualStrings("sub-b", loaded.active_account_sub.?);
+        // sub-a was active: no account is active until the person picks one.
+        try testing.expectEqual(@as(?[]u8, null), loaded.active_account_sub);
+        try testing.expect(loaded.findAccount("sub-b") != null);
         try testing.expect(loaded.findAccount("sub-a") == null);
     }
+    try testing.expect((try loadActiveAccount(alloc)) == null);
 
     try testing.expect(try signOutOnDevice(alloc, "sub-b"));
     try testing.expect((try load(alloc)) == null);
     try testing.expectEqual(host.SecretStorePresence.missing, presence());
     try testing.expectError(error.FileNotFound, env.tmp.dir.statFile(testing.io, ".fx/" ++ auth_file_name, .{}));
+}
+
+test "a Google session record with no active account parses, writes back, and loads no active account" {
+    const alloc = testing.allocator;
+    const key = try testDpopKeyAlloc(alloc, 0x45);
+    defer secret.zeroAndFree(alloc, key);
+
+    var record = Record{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, testAccountInput("sub-a", "a@example.com", key, null), true);
+    try record.upsertAccount(alloc, testAccountInput("sub-b", "b@example.com", key, null), true);
+    try testing.expect(try record.removeAccount(alloc, "sub-b"));
+    try testing.expectEqual(@as(?[]u8, null), record.active_account_sub);
+
+    // The file names a saved account for an older fx and says none is picked.
+    const bytes = try stringify(alloc, record);
+    defer secret.zeroAndFree(alloc, bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "{\"schema_version\":1,\"active_account_sub\":\"sub-a\",\"active_account_picked\":false,\"accounts\":"));
+    var again = try parse(alloc, bytes);
+    defer again.deinit(alloc);
+    try testing.expectEqual(@as(?[]u8, null), again.active_account_sub);
+    try testing.expect(again.activeAccount() == null);
+    try testing.expect(again.findAccount("sub-a") != null);
+
+    // A record with an active account keeps the shape an older fx wrote.
+    try record.upsertAccount(alloc, testAccountInput("sub-b", "b@example.com", key, null), true);
+    const picked = try stringify(alloc, record);
+    defer secret.zeroAndFree(alloc, picked);
+    try testing.expect(std.mem.startsWith(u8, picked, "{\"schema_version\":1,\"active_account_sub\":\"sub-b\",\"accounts\":"));
+    try testing.expect(std.mem.find(u8, picked, "active_account_picked") == null);
+
+    // A file an unreleased build wrote, with a null or missing account, reads the same way.
+    const with_null = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":\"sub-a\",\"active_account_picked\":false,", "\"active_account_sub\":null,");
+    defer secret.zeroAndFree(alloc, with_null);
+    var read_null = try parse(alloc, with_null);
+    defer read_null.deinit(alloc);
+    try testing.expectEqual(@as(?[]u8, null), read_null.active_account_sub);
+    const without = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":\"sub-a\",\"active_account_picked\":false,", "");
+    defer secret.zeroAndFree(alloc, without);
+    var read_without = try parse(alloc, without);
+    defer read_without.deinit(alloc);
+    try testing.expectEqual(@as(?[]u8, null), read_without.active_account_sub);
+
+    // A named account that is not saved is still damaged, picked or not.
+    const unknown = try std.mem.replaceOwned(u8, alloc, bytes, "\"active_account_sub\":\"sub-a\"", "\"active_account_sub\":\"sub-gone\"");
+    defer secret.zeroAndFree(alloc, unknown);
+    try testing.expectError(error.InvalidGoogleSession, parse(alloc, unknown));
+}
+
+test "a file with no account active stays readable by an older fx, and what an older fx writes back reads here" {
+    const alloc = testing.allocator;
+    const key = try testDpopKeyAlloc(alloc, 0x46);
+    defer secret.zeroAndFree(alloc, key);
+    var record = Record{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, testAccountInput("sub-a", "a@example.com", key, null), true);
+    try record.upsertAccount(alloc, testAccountInput("sub-b", "b@example.com", key, null), true);
+    try testing.expect(try record.removeAccount(alloc, "sub-b"));
+    const bytes = try stringify(alloc, record);
+    defer secret.zeroAndFree(alloc, bytes);
+
+    // The record shape fx read before this field existed (f4560a7a and
+    // v0.0.19): a required active_account_sub that names a saved account.
+    const OlderRecord = struct {
+        schema_version: i64,
+        active_account_sub: []const u8,
+        accounts: std.json.Value,
+    };
+    var older = try std.json.parseFromSlice(OlderRecord, alloc, bytes, .{ .ignore_unknown_fields = true });
+    defer older.deinit();
+    try testing.expectEqual(@as(i64, schema_version), older.value.schema_version);
+    try testing.expectEqualStrings("sub-a", older.value.active_account_sub);
+    try testing.expect(older.value.accounts.object.get("sub-a") != null);
+
+    // An older fx writes the record back without the field; fx then reads
+    // the account it left named as active.
+    const rewritten = try std.mem.replaceOwned(u8, alloc, bytes, ",\"active_account_picked\":false", "");
+    defer secret.zeroAndFree(alloc, rewritten);
+    var read_back = try parse(alloc, rewritten);
+    defer read_back.deinit(alloc);
+    try testing.expectEqualStrings("sub-a", read_back.active_account_sub.?);
+    try testing.expect(read_back.activeAccount() != null);
 }
 
 test "Google session rejects damaged records with a clear error" {
@@ -1363,6 +1572,47 @@ test "a saved Google session that fails its parse after a token gives back no bl
     const cut = comptime testSecretRecord(escaped_session_token);
     const end = comptime std.mem.find(u8, cut, "\"refresh_token_expires_at_s\"").?;
     try testing.expectError(error.InvalidGoogleSession, parse(scan.allocator(), cut[0..end]));
+    try scan.expectWiped();
+}
+
+test "loading a saved Google session file gives back no block that still holds its tokens, also when the file is too large" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The tokens come first and the padding after them, so the read buffer
+    // grows after it holds them.
+    const record = comptime testSecretRecord(quoted_session_token);
+    const padded = record ++ text_utils.repeat(" ", 3 * 8192);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = padded, .flags = .{ .permissions = .fromMode(0o600) } });
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+        const alloc = scan.allocator();
+        var loaded = (try loadFromDir(alloc, &tmp.dir)) orelse return error.TestUnexpectedMissingGoogleSession;
+        try testing.expectEqualStrings(quoted_session_token, loaded.activeAccount().?.refresh_token);
+        loaded.deinit(alloc);
+        try scan.expectWiped();
+    }
+
+    const oversized = try testing.allocator.alloc(u8, max_record_bytes + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, ' ');
+    @memcpy(oversized[0..record.len], record);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = oversized, .flags = .{ .permissions = .fromMode(0o600) } });
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+        try testing.expectError(error.GoogleSessionTooLarge, loadFromDir(scan.allocator(), &tmp.dir));
+        try scan.expectWiped();
+    }
+}
+
+test "saving a Google session gives back no block that still holds its tokens" {
+    // The writer grows as the record is written, after the tokens are in it.
+    var record = try parse(testing.allocator, testSecretRecord(quoted_session_token));
+    defer record.deinit(testing.allocator);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+    const text = try stringify(scan.allocator(), record);
+    const holds_tokens = std.mem.find(u8, text, quoted_session_token) != null;
+    secret.zeroAndFree(scan.allocator(), text);
+    try testing.expect(holds_tokens);
     try scan.expectWiped();
 }
 

@@ -28,14 +28,14 @@ pub const PathSpan = struct {
     end: usize,
 };
 
-pub const VerifiedTraversalAnchor = struct {
+const VerifiedTraversalAnchor = struct {
     scope: enum { workspace, external },
     path_end: usize,
     identity: FileIdentity,
     relative_components: []const PathSpan,
 };
 
-pub const TraversalDirectoryState = union(enum) {
+const TraversalDirectoryState = union(enum) {
     existing: FileIdentity,
     create: struct {
         permission_target_index: usize,
@@ -64,6 +64,22 @@ pub const ResolvedPermissionTarget = struct {
     expected_identity: ?FileIdentity,
 };
 
+/// Whether a target is one of fx's own control files, which only the person
+/// changes (`core/permissions/control_file_targets.zig`).
+pub const ControlFile = enum {
+    /// Not a control file.
+    none,
+    /// Every change to it needs the person.
+    person_only,
+    /// fx's `settings.json`: a change needs the person only when it changes a
+    /// trust or authority key.
+    settings,
+    /// fx cannot check where one of its control files leads, such as a
+    /// symlink inside a folder it may not search: until it can, every change
+    /// needs the person.
+    unchecked,
+};
+
 /// Owns the policy-neutral canonical target and filesystem identity proof for
 /// one decoded write_file or edit_file call.
 pub const ResolvedFileMutationTargets = struct {
@@ -72,6 +88,7 @@ pub const ResolvedFileMutationTargets = struct {
     traversal_directories: []const TraversalDirectory,
     items: []const ResolvedPermissionTarget,
     owns_memory: bool = true,
+    control_file: ControlFile = .none,
 
     pub fn deinit(self: *ResolvedFileMutationTargets, alloc: std.mem.Allocator) void {
         if (!self.owns_memory) return;
@@ -92,10 +109,6 @@ pub const ResolvedFileMutationTargets = struct {
 
     pub fn component(self: ResolvedFileMutationTargets, span: PathSpan) []const u8 {
         return self.canonical_target_path[span.start..span.end];
-    }
-
-    pub fn traversalPath(self: ResolvedFileMutationTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
     }
 
     pub fn permissionPath(self: ResolvedFileMutationTargets, item: ResolvedPermissionTarget) []const u8 {
@@ -139,10 +152,6 @@ pub const PolicyEvaluatedFileTargets = struct {
 
     pub fn component(self: PolicyEvaluatedFileTargets, span: PathSpan) []const u8 {
         return self.canonical_target_path[span.start..span.end];
-    }
-
-    pub fn traversalPath(self: PolicyEvaluatedFileTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
     }
 
     pub fn permissionPath(self: PolicyEvaluatedFileTargets, item: EvaluatedPermissionTarget) []const u8 {
@@ -466,6 +475,8 @@ pub const FileTargetResolutionFailure = enum {
     hooks_trust_file,
     /// Inside the control dir (`--control-dir`): a command there acts for the person, so no file tool writes it.
     control_dir,
+    /// fx cannot resolve the control dir, such as behind a folder it may not search, so any target could be inside it.
+    control_dir_unchecked,
 };
 
 pub const Kind = enum {
@@ -532,7 +543,15 @@ pub const WriteInput = struct {
 pub const EditInput = struct {
     path: []u8,
     old_string: []u8,
+    edit_range: ?[]u8 = null,
     new_string: []u8,
+
+    pub fn deinit(self: EditInput, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        alloc.free(self.old_string);
+        if (self.edit_range) |range| alloc.free(range);
+        alloc.free(self.new_string);
+    }
 };
 
 pub const FileMutationInput = union(Kind) {
@@ -551,11 +570,7 @@ pub const FileMutationInput = union(Kind) {
                 alloc.free(write.path);
                 alloc.free(write.content);
             },
-            .edit => |edit| {
-                alloc.free(edit.path);
-                alloc.free(edit.old_string);
-                alloc.free(edit.new_string);
-            },
+            .edit => |edit| edit.deinit(alloc),
         }
         self.* = undefined;
     }
@@ -589,6 +604,18 @@ test "file mutation input owns write and edit fields" {
     try std.testing.expect(edit_input.edit.old_string.ptr != old_string.ptr);
     try std.testing.expect(edit_input.edit.new_string.ptr != new_string.ptr);
     edit_input.deinit(std.testing.allocator);
+
+    const edit_range_text = "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000";
+    var range_input: FileMutationInput = .{ .edit = .{
+        .path = try std.testing.allocator.dupe(u8, edit_path),
+        .old_string = try std.testing.allocator.dupe(u8, old_string),
+        .edit_range = try std.testing.allocator.dupe(u8, edit_range_text),
+        .new_string = try std.testing.allocator.dupe(u8, new_string),
+    } };
+    try std.testing.expectEqualStrings(edit_path, range_input.path());
+    try std.testing.expectEqualStrings(edit_range_text, range_input.edit.edit_range.?);
+    try std.testing.expect(range_input.edit.edit_range.?.ptr != edit_range_text.ptr);
+    range_input.deinit(std.testing.allocator);
 }
 
 pub const Preimage = union(enum) {
@@ -645,6 +672,10 @@ pub const FileExecutionAuthorization = struct {
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
     edit_failure_detail: EditFailureDetail = .plain,
+    /// The control file the change targets, when only a person's answer lets
+    /// it run, in every permission mode; `.none` otherwise. A settings change
+    /// is `.settings` only when it changes an authority key.
+    control_file: ControlFile = .none,
 };
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

@@ -3,15 +3,18 @@
 //! `~/.fx/monitors/<session-id>/`, one `<monitor-id>.log` for each monitor. A
 //! file that reaches `max_file_bytes` becomes `<monitor-id>.log.1`, replacing
 //! the one before it, so a monitor keeps its newest output in at most twice
-//! that size. A normal quit and a new conversation remove the session's
-//! folder. A crash or a Ctrl+G restart leaves it, so the resumed session can
-//! still read what the monitors printed; its next normal quit removes it.
+//! that size. Each session folder keeps at most `max_session_logs` distinct
+//! `mon-N` log sets (pruning the oldest ended ones) and is removed when its
+//! saved record is cleared with no live monitors running or when the session
+//! closes with no active monitors or pending restart note (R3.7).
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const saved = @import("saved.zig");
+const monitor = @import("monitor.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,6 +22,9 @@ const folder_name = "monitors";
 
 /// The size at which a monitor's file rolls over to `.log.1`.
 pub const max_file_bytes: u64 = 4 * 1024 * 1024;
+
+/// The most distinct `mon-N` log sets kept in one session folder at once (R3.7).
+pub const max_session_logs = monitor.max_monitors;
 
 /// Whether `name` is a plain session or monitor id, so it can never name
 /// another folder.
@@ -44,25 +50,117 @@ pub fn filePath(alloc: Allocator, home: []const u8, session_id: []const u8, moni
     return profile_paths.rootPath(alloc, home, &.{ folder_name, session_id, name });
 }
 
-/// Adds `bytes` to the monitor's file, which only its owner can read.
-pub fn append(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8, bytes: []const u8) !void {
-    if (bytes.len == 0) return;
-    const folder = try folderPath(alloc, home, session_id);
-    defer alloc.free(folder);
-    try io_mod.makeDirRecursive(folder);
-    const path = try filePath(alloc, home, session_id, monitor_id);
-    defer alloc.free(path);
-    const io = io_mod.getIo();
-    var opened = try openForAppend(path);
-    if (opened.size >= max_file_bytes) {
-        opened.file.close(io);
-        const older = try fmt_rt.allocPrint(alloc, "{s}.1", .{path});
-        defer alloc.free(older);
-        try std.Io.Dir.renameAbsolute(path, older, io);
-        opened = try openForAppend(path);
+/// One writer per command. Only its worker touches the file and the offset.
+pub const Writer = struct {
+    alloc: Allocator,
+    registry: ?*monitor.Registry,
+    session: []const u8,
+    id: []const u8,
+    folder: []const u8,
+    path: []const u8,
+    older: []const u8,
+    opened: ?Opened = null,
+
+    pub fn init(arena: Allocator, home: []const u8, session: []const u8, id: []const u8, registry: ?*monitor.Registry) !Writer {
+        const folder = try folderPath(arena, home, session);
+        const path = try filePath(arena, home, session, id);
+        const older = try fmt_rt.allocPrint(arena, "{s}.1", .{path});
+        const owned_session = try arena.dupe(u8, session);
+        const owned_id = try arena.dupe(u8, id);
+        return .{ .alloc = arena, .registry = registry, .id = owned_id, .session = owned_session, .folder = folder, .path = path, .older = older };
     }
-    defer opened.file.close(io);
-    try opened.file.writePositionalAll(io, bytes, opened.size);
+
+    pub fn close(self: *Writer) void {
+        if (self.opened) |o| o.file.close(io_mod.getIo());
+        self.opened = null;
+    }
+
+    pub fn write(self: *Writer, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        const first = self.opened == null;
+        if (first) {
+            try io_mod.makeDirRecursive(self.folder);
+            self.opened = try openForAppend(self.path);
+        }
+        const created = first and self.opened.?.size == 0;
+        const io = io_mod.getIo();
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (self.opened.?.size >= max_file_bytes) {
+                self.close();
+                try std.Io.Dir.renameAbsolute(self.path, self.older, io);
+                self.opened = try openForAppend(self.path);
+            }
+            const dest = &self.opened.?;
+            const n = @min(rest.len, max_file_bytes - dest.size);
+            try dest.file.writePositionalAll(io, rest[0..n], dest.size);
+            dest.size += n;
+            rest = rest[n..];
+        }
+        if (first) {
+            if (self.registry) |registry| registry.noteSessionLogWritten(self.session, self.id);
+            if (created) pruneSessionLogs(self.alloc, self.folder, self.session, self.id, self.registry);
+        }
+    }
+};
+
+pub fn append(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8, bytes: []const u8) !void {
+    return appendForRegistry(alloc, home, session_id, monitor_id, bytes, null);
+}
+
+pub fn appendForRegistry(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8, bytes: []const u8, registry: ?*monitor.Registry) !void {
+    if (bytes.len == 0) return;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var writer = try Writer.init(arena.allocator(), home, session_id, monitor_id, registry);
+    defer writer.close();
+    try writer.write(bytes);
+}
+
+/// Bounds a session's log folder to `max_session_logs` distinct `mon-N` log
+/// sets. A late final write may itself be the only ended log.
+fn pruneSessionLogs(alloc: Allocator, folder: []const u8, session: []const u8, keep_id: []const u8, registry: ?*monitor.Registry) void {
+    const keep_num = saved.parseMonitorNumber(keep_id);
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var numbers: std.ArrayList(u64) = .empty;
+    defer numbers.deinit(alloc);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const num = logMonitorNumber(entry.name) orelse continue;
+        if (std.mem.findScalar(u64, numbers.items, num) == null) {
+            numbers.append(alloc, num) catch return;
+        }
+    }
+
+    if (numbers.items.len <= max_session_logs) return;
+    const protected: [max_session_logs]u64 = if (registry) |r| r.protectedLogIds(session) orelse return else @splat(0);
+    var remaining = numbers.items.len;
+    while (remaining > max_session_logs) : (remaining -= 1) {
+        var min_index: ?usize = null;
+        var final_write: ?usize = null;
+        for (numbers.items, 0..) |num, idx| {
+            if (num == 0 or std.mem.findScalar(u64, &protected, num) != null) continue;
+            if (num == keep_num) {
+                final_write = idx;
+                continue;
+            }
+            if (min_index == null or num < numbers.items[min_index.?]) min_index = idx;
+        }
+        const evict_idx = min_index orelse final_write orelse break;
+        const evict_num = numbers.items[evict_idx];
+        numbers.items[evict_idx] = 0;
+
+        var name_buf: [32]u8 = undefined;
+        if (std.mem.print(&name_buf, "mon-{d}.log", .{evict_num})) |log_name| {
+            dir.deleteFile(io, log_name) catch |err| if (err != error.FileNotFound) continue;
+        } else |_| {}
+        if (std.mem.print(&name_buf, "mon-{d}.log.1", .{evict_num})) |rolled_name| {
+            dir.deleteFile(io, rolled_name) catch {}; // rolled file may not exist
+        } else |_| {}
+    }
 }
 
 const Opened = struct { file: std.Io.File, size: u64 };
@@ -79,6 +177,35 @@ fn openForAppend(path: []const u8) !Opened {
 /// A FIFO or another non-regular file fails with `error.DurablePathUnsafe` at once; the open never waits on it.
 fn createForAppend(path: []const u8) !std.Io.File {
     return io_mod.openRegularFileForAppendAbsolute(path, .follow);
+}
+
+/// Highest `N` from any `mon-N.log` or `mon-N.log.1` file in the session's
+/// folder, or 0 when the folder does not exist or holds none. Older `shell-N.log`
+/// files are ignored.
+pub fn maxMonitorNumber(alloc: Allocator, home: []const u8, session_id: []const u8) u64 {
+    const folder = folderPath(alloc, home, session_id) catch return 0;
+    defer alloc.free(folder);
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var max_num: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (logMonitorNumber(entry.name)) |num| {
+            if (num > max_num) max_num = num;
+        }
+    }
+    return max_num;
+}
+
+fn logMonitorNumber(file_name: []const u8) ?u64 {
+    const base = if (std.mem.endsWith(u8, file_name, ".log.1"))
+        file_name[0 .. file_name.len - ".log.1".len]
+    else if (std.mem.endsWith(u8, file_name, ".log"))
+        file_name[0 .. file_name.len - ".log".len]
+    else
+        return null;
+    return saved.parseMonitorNumber(base);
 }
 
 /// Removes a session's folder and every file in it. Nothing to remove is fine.
@@ -153,7 +280,7 @@ test "a name that is not plain names no file, and a folder goes with its session
     try std.testing.expectError(error.FileNotFound, readAll(alloc, path, 16));
 }
 
-test "FXC-2664: a regular monitor log is created with mode 0600 and appended to" {
+test "a regular monitor log is created with mode 0600 and appended to" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -170,7 +297,7 @@ test "FXC-2664: a regular monitor log is created with mode 0600 and appended to"
     try std.testing.expectEqualStrings("one\ntwo\n", bytes);
 }
 
-test "FXC-2664: a FIFO monitor log fails the append at once and the open never waits for a reader" {
+test "a FIFO monitor log fails the append at once and the open never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -193,4 +320,41 @@ test "FXC-2664: a FIFO monitor log fails the append at once and the open never w
     const appended = append(alloc, home, "sess1", "shell-1", "one\n");
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expectError(error.DurablePathUnsafe, appended);
+}
+
+test "maxMonitorNumber reads mon-N logs and rolled files and ignores shell-N logs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try std.testing.expectEqual(@as(u64, 0), maxMonitorNumber(alloc, home, "sess1"));
+    try append(alloc, home, "sess1", "shell-99", "old\n");
+    try std.testing.expectEqual(@as(u64, 0), maxMonitorNumber(alloc, home, "sess1"));
+    try append(alloc, home, "sess1", "mon-2", "a\n");
+    try append(alloc, home, "sess1", "mon-5", "b\n");
+    try std.testing.expectEqual(@as(u64, 5), maxMonitorNumber(alloc, home, "sess1"));
+}
+
+test "session log folder bounds distinct monitor logs to max_session_logs by pruning lowest-numbered logs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var buf: [16]u8 = undefined;
+    for (1..(max_session_logs + 4)) |n| {
+        const mon_id = try std.mem.print(&buf, "mon-{d}", .{n});
+        try append(alloc, home, "sess1", mon_id, "line\n");
+    }
+    const oldest = try filePath(alloc, home, "sess1", "mon-1");
+    defer alloc.free(oldest);
+    const second = try filePath(alloc, home, "sess1", "mon-2");
+    defer alloc.free(second);
+    const newest = try filePath(alloc, home, "sess1", "mon-19");
+    defer alloc.free(newest);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), oldest, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), second, .{}));
+    _ = try std.Io.Dir.cwd().statFile(io_mod.getIo(), newest, .{});
+    try std.testing.expectEqual(@as(u64, max_session_logs + 3), maxMonitorNumber(alloc, home, "sess1"));
 }

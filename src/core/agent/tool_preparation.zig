@@ -5,6 +5,7 @@ const io_mod = @import("../shared/io.zig");
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("../shared/types.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -20,19 +21,19 @@ pub const CallbackTerminal = struct {
     status: ToolStatus = .success,
 };
 
-pub const ClassifierFn = *const fn (
+const ClassifierFn = *const fn (
     ctx: ?*anyopaque,
     alloc: Allocator,
     call: ToolCall,
 ) anyerror!?CallbackTerminal;
 
-pub const CandidateClassifierFn = *const fn (
+const CandidateClassifierFn = *const fn (
     ctx: ?*anyopaque,
     alloc: Allocator,
     call: ToolCall,
 ) anyerror!bool;
 
-pub const Classifiers = struct {
+const Classifiers = struct {
     ctx: ?*anyopaque = null,
     idempotent: ClassifierFn,
     validation: ClassifierFn,
@@ -159,7 +160,7 @@ pub const ReadyCallBatch = struct {
 
 /// Classifies one effective `.ready` lifecycle call without permission,
 /// presentation, execution, or product-state mutation.
-pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
+fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
     if (call.provenance == .provider_executed or call.argument_integrity != .valid) {
         return error.NotLifecycleReady;
     }
@@ -386,13 +387,15 @@ fn isCapturedCommandCall(
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const action = parsed.value.object.get("action") orelse return false;
-    return action == .string and std.mem.eql(u8, action.string, expected_action);
+    if (action != .string or !std.mem.eql(u8, action.string, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(parsed.value.object) != null;
+    return true;
 }
 
 /// Reprojects a prepared registered ordinary candidate immediately before its
 /// permission boundary. A mismatch means the scope used for project context is
 /// no longer the scope the raw permission/dispatch path would observe.
-pub fn ordinaryApplicableTargetsFresh(
+fn ordinaryApplicableTargetsFresh(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,
@@ -409,7 +412,7 @@ pub fn ordinaryApplicableTargetsFresh(
     );
 }
 
-pub const OrdinaryTargetFreshness = enum {
+const OrdinaryTargetFreshness = enum {
     fresh,
     target_changed,
     target_unavailable,
@@ -460,7 +463,7 @@ pub fn ordinaryApplicableTargetFreshnessInScope(
         .target_changed;
 }
 
-pub fn ordinaryApplicableTargetsFreshInScope(
+fn ordinaryApplicableTargetsFreshInScope(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,

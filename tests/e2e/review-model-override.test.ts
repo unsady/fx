@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 import {
   fakeGatewayFinalText,
   fakeShellRun,
@@ -10,8 +11,18 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
+/** The SIGINT test's timeout: well under the Jev review's 30-second deadline. */
+const SIGINT_TEST_TIMEOUT = 10_000;
 const MODEL = "openai/gpt-5";
 const EXECUTED_MARKER = "JEV_OVERRIDE_EXECUTED";
+
+/** `fx ask --json` stdout without each tool call's `arguments`, which name the
+ * marker whether or not the command ran, so the marker shows only from its run. */
+function withoutToolArguments(stdout: string): string {
+  const json = JSON.parse(stdout);
+  for (const call of json.tool_calls ?? []) delete call.arguments;
+  return JSON.stringify(json);
+}
 const JEV_MODEL_ID = "typesafeai/jev";
 
 type IsolatedRoot = {
@@ -115,6 +126,33 @@ function startCutJevStub() {
   return stub;
 }
 
+// A System One endpoint that reads the review request and never answers.
+// `requested` resolves once the first request arrives.
+function startStalledJevStub() {
+  let markRequested: () => void = () => {};
+  const requested = new Promise<void>((resolve) => {
+    markRequested = resolve;
+  });
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data() {
+        markRequested();
+      },
+    },
+  });
+  const stub = {
+    requested,
+    url: `http://127.0.0.1:${server.port}/v1/systemone`,
+    stop() {
+      server.stop(true);
+    },
+  };
+  jevServers.push(stub);
+  return stub;
+}
+
 function overrideEnv(
   root: IsolatedRoot,
   gateway: ReturnType<typeof startFakeGateway>,
@@ -158,7 +196,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(jev.requests).toHaveLength(1);
       expect(gateway.classifierRequests).toHaveLength(0);
       const review = JSON.parse(jev.requests[0].body);
@@ -202,7 +240,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       expect(result.stdout).toContain("Understood, leaving it unexecuted.");
       expect(jev.requests).toHaveLength(1);
     },
@@ -234,11 +272,47 @@ describe("review model override", () => {
       );
       expect(result.stderr).not.toContain("panic");
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       // A cut-off answer is sent again until the retry budget ends.
       expect(jev.requests()).toBeGreaterThan(1);
     },
     TIMEOUT,
+  );
+
+  test(
+    "a SIGINT ends fx ask while its Jev review waits on a server that never answers",
+    async () => {
+      const root = createIsolatedRoot();
+      const jev = startStalledJevStub();
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Ran the command."),
+      ]);
+      gateways.push(gateway);
+      const ask = bunSpawnFx(["ask", "--auto", "--quiet", "--json", "Print the marker."], {
+        cwd: root.workspace,
+        env: fxChildEnv(
+          overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            TYPESAFE_API_KEY: "e2e-typesafe-key",
+            TYPESAFE_BASE_URL: jev.url,
+          }),
+        ),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        await jev.requested;
+        ask.kill("SIGINT");
+        // The review's own deadline is 30 seconds, so an exit within this
+        // test's timeout comes from the cancel.
+        await ask.exited;
+        expect(await new Response(ask.stdout).text()).not.toContain(EXECUTED_MARKER);
+      } finally {
+        ask.kill("SIGKILL");
+      }
+    },
+    SIGINT_TEST_TIMEOUT,
   );
 
   test(
@@ -284,7 +358,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       expect(connects).toEqual(["CONNECT jev.invalid:443 HTTP/1.1"]);
     },
     TIMEOUT,
@@ -313,7 +387,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(jev.requests).toHaveLength(1);
       expect(gateway.classifierRequests).toHaveLength(0);
     },
@@ -343,7 +417,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
@@ -376,7 +450,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
@@ -408,7 +482,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(gateway.evaluationRequests).toHaveLength(1);
       expect(gateway.classifierRequests).toHaveLength(0);
       const review = JSON.parse(gateway.evaluationRequests[0].body);
@@ -454,7 +528,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       // A 500 is sent again until the retry budget ends.
       expect(gateway.evaluationRequests.length).toBeGreaterThan(1);
       expect(gateway.classifierRequests).toHaveLength(0);
@@ -486,7 +560,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       expect(gateway.evaluationRequests).toHaveLength(0);
       expect(gateway.classifierRequests).toHaveLength(0);
       expect(gateway.requests).toHaveLength(2);
@@ -521,7 +595,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(jev.requests).toHaveLength(1);
       expect(gateway.evaluationRequests).toHaveLength(0);
       expect(gateway.classifierRequests).toHaveLength(0);

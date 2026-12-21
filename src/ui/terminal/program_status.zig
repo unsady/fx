@@ -18,6 +18,20 @@ const types = @import("../../core/shared/types.zig");
 /// terminal, and writes this when it exits or suspends.
 pub const clear_sequence = prefix ++ "state=clear" ++ terminator;
 
+/// Removes every subagent record and leaves the root record: each subagent
+/// record's id sits under `subagent/`, and a clear also removes the records
+/// beneath its id. An update restart writes it, since the next fx holds no
+/// subagent record and could never clear one.
+pub const subagent_records_clear_sequence = prefix ++ "state=clear:id=" ++ subagent_id_root ++ terminator;
+
+/// The variable an update restart hands the root record to the next fx in,
+/// as the record's state (`Held`).
+pub const relaunch_env_name = "FX_RELAUNCH_PROGRAM_STATUS";
+const relaunch_entry_prefix = relaunch_env_name ++ "=";
+
+/// `takeRelaunchRecord` sets this once at startup, before any thread starts.
+var relaunch_record: ?Held = null;
+
 const prefix = "\x1b]7501;";
 const terminator = "\x1b\\";
 const app_name = "fx";
@@ -34,7 +48,8 @@ const max_report_bytes = prefix.len +
 pub const cut_marker = "...";
 const protocol_max_title_bytes = 192;
 const protocol_max_id_segment_bytes = 32;
-const subagent_id_prefix = "subagent/";
+const subagent_id_root = "subagent";
+const subagent_id_prefix = subagent_id_root ++ "/";
 const max_subagent_report_bytes = prefix.len +
     "state=blocked:kind=permission:id=".len + subagent_id_prefix.len + protocol_max_id_segment_bytes +
     ":app=".len + app_name.len + ":title=".len + base64.calcSize(protocol_max_title_bytes) +
@@ -59,6 +74,12 @@ pub const Activity = union(enum) {
 
 const Settled = enum { idle, done, @"error" };
 
+/// The root record a terminal still holds when an update restart hands it to
+/// the next fx: a state fx reports without a message. A record that waits on
+/// the person is never handed over, since its message belongs to the prompt
+/// on screen.
+pub const Held = enum { idle, working, done, @"error" };
+
 /// Owned by the UI thread. Keeps the last report so unchanged activity is
 /// not written to the terminal again on every loop iteration.
 pub const Reporter = struct {
@@ -72,6 +93,9 @@ pub const Reporter = struct {
     noted_compaction: ?compaction_activity.OperationId = null,
     last: [max_report_bytes]u8 = undefined,
     last_len: usize = 0,
+    /// The record the last report left in the terminal, while an update
+    /// restart can hand it to the next fx.
+    held: ?Held = null,
 
     /// A new turn must not report an earlier turn's result once it settles.
     pub fn noteTurnStarted(self: *Reporter) void {
@@ -114,12 +138,40 @@ pub const Reporter = struct {
         }
     }
 
-    /// Sends the next report even when it matches the last one, for example
-    /// after the terminal dropped fx's record while fx was suspended. A
-    /// result that was already reported comes back as idle.
+    /// Sends the next report even when it matches the last one, after the
+    /// terminal lost fx's record: fx cleared it while suspended, or a full
+    /// reset (RIS) removed it. A result that was already reported comes back
+    /// as idle, so a host does not notify again for it.
     pub fn invalidate(self: *Reporter) void {
         self.last_len = 0;
+        self.held = null;
         if (self.settled_reported) self.settle(.idle);
+    }
+
+    /// The record the terminal holds from fx's last report, for the next fx
+    /// that an update restart starts; null when it holds none, or a wait.
+    pub fn heldRecord(self: *const Reporter) ?Held {
+        return self.held;
+    }
+
+    /// Starts from the record that the fx before an update restart left in
+    /// the terminal, so a report that matches it is not written again. A
+    /// terminal stamps every report with its arrival, and Rex sorts sessions
+    /// by that time, so a repeat would show an untouched session as active
+    /// (`tests/e2e/tui-program-resume.test.ts` "an idle update restart leaves
+    /// the terminal's status record as the last fx left it").
+    pub fn continueHeldRecord(self: *Reporter, held: Held) void {
+        switch (held) {
+            .working => self.settle(.idle),
+            .idle => self.settleReported(.idle),
+            .done => self.settleReported(.done),
+            .@"error" => self.settleReported(.@"error"),
+        }
+        const activity: Activity = if (held == .working) .working else .settled;
+        var buffer: [max_report_bytes]u8 = undefined;
+        // A report without a message always fits.
+        self.remember(encode(&buffer, activity, self.settled).?);
+        self.held = held;
     }
 
     /// Returns the report to write when it differs from the last one. The
@@ -141,16 +193,85 @@ pub const Reporter = struct {
             return null;
         };
         if (!new_result and std.mem.eql(u8, self.last[0..self.last_len], report)) return null;
+        self.remember(report);
+        self.held = heldOf(activity, self.settled);
+        return self.last[0..self.last_len];
+    }
+
+    /// The report to write while fx exits, or while its restart lets the
+    /// held turns go: only a turn's new result. A held turn returns only to
+    /// go on after the relaunch, so anything else leaves the record as the
+    /// terminal holds it, for the next fx to take over.
+    pub fn updateWhileExiting(self: *Reporter, activity: Activity) ?[]const u8 {
+        switch (activity) {
+            .settled => if (self.settled_reported or self.settled == .idle) return null,
+            .working, .blocked => return null,
+        }
+        return self.update(activity);
+    }
+
+    fn remember(self: *Reporter, report: []const u8) void {
         @memcpy(self.last[0..report.len], report);
         self.last_len = report.len;
-        return self.last[0..self.last_len];
     }
 
     fn settle(self: *Reporter, next: Settled) void {
         self.settled = next;
         self.settled_reported = false;
     }
+
+    /// A result the terminal already holds, which is not news again.
+    fn settleReported(self: *Reporter, result: Settled) void {
+        self.settled = result;
+        self.settled_reported = true;
+    }
 };
+
+fn heldOf(activity: Activity, settled: Settled) ?Held {
+    return switch (activity) {
+        .blocked => null,
+        .working => .working,
+        .settled => switch (settled) {
+            .idle => .idle,
+            .done => .done,
+            .@"error" => .@"error",
+        },
+    };
+}
+
+/// Removes every FX_RELAUNCH_PROGRAM_STATUS entry from `envp`, in place, and
+/// keeps the first valid one, so no program fx starts inherits it. Runs once
+/// at startup, before any thread starts.
+pub fn takeRelaunchRecord(envp: [*:null]?[*:0]c_char) void {
+    var read: usize = 0;
+    var write: usize = 0;
+    while (envp[read]) |item| : (read += 1) {
+        const text = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(item)), 0);
+        if (std.mem.startsWith(u8, text, relaunch_entry_prefix)) {
+            if (relaunch_record == null) relaunch_record = std.meta.stringToEnum(Held, text[relaunch_entry_prefix.len..]);
+            continue;
+        }
+        envp[write] = item;
+        write += 1;
+    }
+    envp[write] = null;
+}
+
+/// The record the fx before an update restart left in the terminal, as
+/// `takeRelaunchRecord` found it; null when there was none.
+pub fn relaunchRecord() ?Held {
+    return relaunch_record;
+}
+
+/// Hands `held` to the next fx in the environment of its update restart.
+pub fn putRelaunchRecord(environ: *std.process.Environ.Map, held: Held) !void {
+    try environ.put(relaunch_env_name, @tagName(held));
+}
+
+fn resetRelaunchRecordForTest() void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    relaunch_record = null;
+}
 
 pub const SubagentReportBuffer = [max_subagent_report_bytes]u8;
 
@@ -167,6 +288,9 @@ pub const SubagentRecord = struct {
     /// The last report written, so unchanged activity is not written again;
     /// null while the terminal holds no record for the subagent.
     last_hash: ?u64 = null,
+    /// The next report goes out even when it matches the last one, and the
+    /// terminal still holds the record, so the record's end still clears it.
+    resend_due: bool = false,
 
     /// Returns the report to write when `activity` changes the record: the
     /// subagent's state while it works or waits on the user, and a clear
@@ -185,14 +309,15 @@ pub const SubagentRecord = struct {
         // A working report changes only with the title, so the main loop
         // finds an unchanged one without encoding it on every pass.
         const working_key: ?u64 = if (activity == .working) std.hash.Wyhash.hash(working_report_seed, title) else null;
-        if (working_key != null and self.last_hash == working_key) return null;
+        if (!self.resend_due and working_key != null and self.last_hash == working_key) return null;
         var writer: std.Io.Writer = .fixed(buffer);
         // `max_subagent_report_bytes` holds the largest report.
         writeRecord(&writer, activity, .idle, .{ .id = id, .title = title }) catch unreachable;
         const report = writer.buffered();
         const hash = working_key orelse std.hash.Wyhash.hash(0, report);
-        if (self.last_hash == hash) return null;
+        if (!self.resend_due and self.last_hash == hash) return null;
         self.last_hash = hash;
+        self.resend_due = false;
         return report;
     }
 
@@ -201,6 +326,7 @@ pub const SubagentRecord = struct {
     pub fn clear(self: *SubagentRecord, buffer: *SubagentReportBuffer, id: []const u8) ?[]const u8 {
         if (self.last_hash == null or !validIdSegment(id)) return null;
         self.last_hash = null;
+        self.resend_due = false;
         var writer: std.Io.Writer = .fixed(buffer);
         writer.print(prefix ++ "state=clear:id=" ++ subagent_id_prefix ++ "{s}" ++ terminator, .{id}) catch unreachable; // A valid id fits.
         return writer.buffered();
@@ -210,6 +336,14 @@ pub const SubagentRecord = struct {
     /// report is written even when it matches the last one.
     pub fn invalidate(self: *SubagentRecord) void {
         self.last_hash = null;
+        self.resend_due = false;
+    }
+
+    /// A full reset (RIS) removed the terminal's records, so a record fx
+    /// held is written again with its state, and fx still clears it when its
+    /// subagent's work ends.
+    pub fn resend(self: *SubagentRecord) void {
+        self.resend_due = self.last_hash != null;
     }
 };
 
@@ -488,6 +622,26 @@ test "program status writes only changed reports until invalidated" {
     try std.testing.expect(reporter.update(.{ .blocked = .{ .kind = .question, .message = "Second?" } }) != null);
 }
 
+test "program status after its record was lost reports a wait again and a seen result as idle" {
+    var reporter = Reporter{};
+    const question: Activity = .{ .blocked = .{ .kind = .question, .message = "Which branch?" } };
+    const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\";
+    try expectReport(&reporter, question, blocked);
+    try std.testing.expect(reporter.update(question) == null);
+    // A terminal that lost the record learns that fx waits on the user.
+    reporter.invalidate();
+    try expectReport(&reporter, question, blocked);
+    try std.testing.expect(reporter.update(question) == null);
+
+    // The user saw the result, so it does not come back as news.
+    reporter.noteTurnStarted();
+    reporter.noteTurnFinished(.completed);
+    try expectReport(&reporter, .settled, "\x1b]7501;state=done:app=fx\x1b\\");
+    reporter.invalidate();
+    try expectReport(&reporter, .settled, "\x1b]7501;state=idle:app=fx\x1b\\");
+    try std.testing.expect(reporter.update(.settled) == null);
+}
+
 test "program status does not repeat a result the user already saw" {
     const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
     const working = "\x1b]7501;state=working:app=fx\x1b\\";
@@ -718,6 +872,28 @@ test "program status reports a subagent in its own record until its work ends" {
     try std.testing.expect(record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working) != null);
 }
 
+test "a subagent record sent again after a full reset is still cleared when its work ends" {
+    var record = SubagentRecord{};
+    var buffer: SubagentReportBuffer = undefined;
+    const working = "\x1b]7501;state=working:id=subagent/w1:app=fx:title=cmV2aWV3ZXI=\x1b\\";
+    try expectSubagentReport(&record, "w1", "reviewer", .working, working);
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .working) == null);
+
+    // A full reset removed the record: the same state goes out once more.
+    record.resend();
+    try expectSubagentReport(&record, "w1", "reviewer", .working, working);
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .working) == null);
+
+    // The terminal may still hold the record, so its end clears it.
+    record.resend();
+    try expectSubagentReport(&record, "w1", "reviewer", .settled, "\x1b]7501;state=clear:id=subagent/w1\x1b\\");
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .settled) == null);
+
+    // A subagent with no record gets none from a full reset.
+    record.resend();
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .settled) == null);
+}
+
 test "program status gives no record to an id the protocol does not allow" {
     var buffer: SubagentReportBuffer = undefined;
     for ([_][]const u8{ "", "a/b", "has space", "x:y", "é", text_utils.repeat("a", 33) }) |id| {
@@ -759,4 +935,120 @@ test "program status subagent titles and messages stay within the protocol's lim
 
 test "program status clear removes every record" {
     try std.testing.expectEqualStrings("\x1b]7501;state=clear\x1b\\", clear_sequence);
+}
+
+test "program status subagent clear removes only the subagent records" {
+    try std.testing.expectEqualStrings("\x1b]7501;state=clear:id=subagent\x1b\\", subagent_records_clear_sequence);
+    var buffer: SubagentReportBuffer = undefined;
+    var record: SubagentRecord = .{};
+    const report = record.update(&buffer, "child-1", "Child", .working) orelse return error.TestExpectedReport;
+    try std.testing.expect(std.mem.find(u8, report, ":id=" ++ subagent_id_root ++ "/child-1:") != null);
+}
+
+test "program status holds the record each report leaves, and a wait or a lost record none" {
+    var reporter = Reporter{};
+    try std.testing.expect(reporter.heldRecord() == null);
+    _ = reporter.update(.settled);
+    try std.testing.expectEqual(@as(?Held, .idle), reporter.heldRecord());
+    reporter.noteTurnStarted();
+    _ = reporter.update(.working);
+    try std.testing.expectEqual(@as(?Held, .working), reporter.heldRecord());
+    _ = reporter.update(.{ .blocked = .{ .kind = .question, .message = "Which branch?" } });
+    try std.testing.expect(reporter.heldRecord() == null);
+    reporter.noteTurnFinished(.completed);
+    _ = reporter.update(.settled);
+    try std.testing.expectEqual(@as(?Held, .done), reporter.heldRecord());
+    // An unchanged report writes nothing and keeps the record.
+    try std.testing.expect(reporter.update(.settled) == null);
+    try std.testing.expectEqual(@as(?Held, .done), reporter.heldRecord());
+    reporter.noteTurnStarted();
+    reporter.noteTurnFinished(.failed);
+    _ = reporter.update(.settled);
+    try std.testing.expectEqual(@as(?Held, .@"error"), reporter.heldRecord());
+    reporter.invalidate();
+    try std.testing.expect(reporter.heldRecord() == null);
+}
+
+test "program status while fx exits writes only a turn's new result" {
+    var reporter: Reporter = .{};
+    reporter.noteTurnStarted();
+    try std.testing.expectEqualStrings(prefix ++ "state=working:app=fx" ++ terminator, reporter.update(.working).?);
+
+    // A held turn's return carries no result: the record stays working.
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.settled));
+    try std.testing.expectEqual(@as(?Held, .working), reporter.heldRecord());
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.{ .blocked = .{ .kind = .question, .message = "Proceed?" } }));
+
+    reporter.noteTurnFinished(.failed);
+    try std.testing.expectEqualStrings(prefix ++ "state=error:app=fx" ++ terminator, reporter.updateWhileExiting(.settled).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.settled));
+    try std.testing.expectEqual(@as(?Held, .@"error"), reporter.heldRecord());
+
+    reporter.noteTurnStarted();
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.working));
+    reporter.noteTurnFinished(.completed);
+    try std.testing.expectEqualStrings(prefix ++ "state=done:app=fx" ++ terminator, reporter.updateWhileExiting(.settled).?);
+}
+
+test "program status after an update restart writes nothing until the record changes" {
+    const cases = [_]struct { held: Held, unchanged: Activity }{
+        .{ .held = .idle, .unchanged = .settled },
+        .{ .held = .working, .unchanged = .working },
+        .{ .held = .done, .unchanged = .settled },
+        .{ .held = .@"error", .unchanged = .settled },
+    };
+    for (cases) |case| {
+        var reporter = Reporter{};
+        reporter.continueHeldRecord(case.held);
+        try std.testing.expect(reporter.update(case.unchanged) == null);
+        try std.testing.expectEqual(@as(?Held, case.held), reporter.heldRecord());
+    }
+
+    // A result the person has not seen stays a result, and the next turn is reported.
+    var reporter = Reporter{};
+    reporter.continueHeldRecord(.done);
+    try std.testing.expect(reporter.update(.settled) == null);
+    reporter.noteTurnStarted();
+    try expectReport(&reporter, .working, "\x1b]7501;state=working:app=fx\x1b\\");
+    reporter.noteTurnFinished(.completed);
+    try expectReport(&reporter, .settled, "\x1b]7501;state=done:app=fx\x1b\\");
+
+    // A turn that held for the restart and did not go on settles as idle.
+    var held_turn = Reporter{};
+    held_turn.continueHeldRecord(.working);
+    try expectReport(&held_turn, .settled, "\x1b]7501;state=idle:app=fx\x1b\\");
+}
+
+test "program status hands its record to the next fx through the restart's environment" {
+    resetRelaunchRecordForTest();
+    defer resetRelaunchRecordForTest();
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    try putRelaunchRecord(&environ, .done);
+    try std.testing.expectEqualStrings("done", environ.get(relaunch_env_name) orelse return error.TestUnexpectedResult);
+
+    var entries = [_:null]?[*:0]c_char{
+        @ptrCast(@constCast("A=1".ptr)),
+        @ptrCast(@constCast(relaunch_entry_prefix ++ "busy")),
+        @ptrCast(@constCast(relaunch_entry_prefix ++ "done")),
+        @ptrCast(@constCast(relaunch_env_name ++ "X=keep")),
+        @ptrCast(@constCast(relaunch_entry_prefix ++ "error")),
+    };
+    takeRelaunchRecord(&entries);
+    try std.testing.expectEqual(@as(?Held, .done), relaunchRecord());
+    const kept = [_][]const u8{ "A=1", relaunch_env_name ++ "X=keep" };
+    for (kept, 0..) |want, index| {
+        const got = entries[index] orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(want, std.mem.sliceTo(@as([*:0]const u8, @ptrCast(got)), 0));
+    }
+    try std.testing.expect(entries[kept.len] == null);
+}
+
+test "program status takes no record from an environment without one" {
+    resetRelaunchRecordForTest();
+    defer resetRelaunchRecordForTest();
+    var entries = [_:null]?[*:0]c_char{ @ptrCast(@constCast("A=1".ptr)), @ptrCast(@constCast(relaunch_entry_prefix ++ "blocked")) };
+    takeRelaunchRecord(&entries);
+    try std.testing.expect(relaunchRecord() == null);
+    try std.testing.expect(entries[1] == null);
 }

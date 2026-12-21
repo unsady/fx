@@ -12,6 +12,7 @@ const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
+const token_pass_offer = @import("../../core/gateway/token_pass.zig");
 
 pub const no_matching_models_text = "No matching models";
 const no_matching_products_text = "No matching products";
@@ -21,7 +22,7 @@ const ModelRow = usage.report.ModelRow;
 const Period = usage.Period;
 
 /// Most model rows on screen at once; the window scrolls over the rest.
-pub const max_model_rows: usize = 10;
+const max_model_rows: usize = 10;
 
 pub const Projection = struct {
     active: bool = false,
@@ -80,6 +81,17 @@ const Line = union(enum) {
     grok_no_products,
     grok_plan_header,
     grok_plan_row,
+    google_balance,
+    google_model_header,
+    google_model_row: usize,
+    /// The Token Pass block of an AI Gateway sign-in, above its tables.
+    token_pass_heading,
+    token_pass_window,
+    token_pass_monthly,
+    /// The window is used up: Token Pass Plus has none.
+    token_pass_plus,
+    /// No answer yet while the fetch runs.
+    token_pass_fetching,
 };
 
 const max_lines = 40;
@@ -114,32 +126,40 @@ fn messageOnly(p: Projection) bool {
     if (s.status == .unavailable) return true;
     if (s.scope == .codex) return s.codex_usage == null;
     if (s.scope == .grok) return s.grok_usage == null;
+    if (s.scope == .google) return s.google_usage == null;
     for (s.views) |v| if (!v.empty()) return false;
     return s.status != .ready;
 }
 
 /// A ChatGPT plan through Codex: limits instead of spend.
-pub fn isCodex(p: Projection) bool {
+fn isCodex(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .codex;
 }
 
 /// A Grok plan: its allowance and credits instead of spend.
-pub fn isGrok(p: Projection) bool {
+fn isGrok(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .grok;
 }
 
-/// A provider's plan (Codex, Grok) rather than AI Gateway spend: nothing to
-/// select or open.
+/// A Google AI Ultra plan: its monthly allowance and model shares.
+fn isGoogle(p: Projection) bool {
+    const s = p.snapshot orelse return false;
+    return s.scope == .google;
+}
+
+/// A provider's plan (Codex, Grok, Google) rather than AI Gateway spend:
+/// nothing to select or open.
 pub fn isPlan(p: Projection) bool {
-    return isCodex(p) or isGrok(p);
+    return isCodex(p) or isGrok(p) or isGoogle(p);
 }
 
 /// The service the numbers come from, for messages.
 fn serviceName(p: Projection) []const u8 {
     if (isCodex(p)) return "ChatGPT";
     if (isGrok(p)) return "Grok";
+    if (isGoogle(p)) return "Google";
     return "AI Gateway";
 }
 
@@ -150,17 +170,22 @@ pub fn showsTables(p: Projection) bool {
 
 /// Rows of the main view above the model rows.
 fn tableRows(p: Projection) usize {
-    // heading, blank, period header + 3 rows, blank, [budget header + row,
-    // blank], model header.
-    return 2 + 4 + 1 + (if (hasBudget(p)) @as(usize, 3) else 0) + 1;
+    // heading, blank, [Token Pass block, blank], period header + 3 rows,
+    // blank, [budget header + row, blank], model header.
+    var token_pass_buf: [max_token_pass_lines]Line = undefined;
+    return 2 + tokenPassLines(p, &token_pass_buf).len + 4 + 1 + (if (hasBudget(p)) @as(usize, 3) else 0) + 1;
 }
 
 const detail_rows: usize = 2 + 4 + 1 + 4 + 1 + 4;
 
 pub fn desiredRowCount(p: Projection) usize {
-    if (messageOnly(p)) return 3;
+    if (messageOnly(p)) {
+        var token_pass_buf: [max_token_pass_lines]Line = undefined;
+        return 3 + tokenPassLines(p, &token_pass_buf).len;
+    }
     if (isCodex(p)) return codexRows(p, codexSections(p, max_lines));
     if (isGrok(p)) return grokRows(grokSections(p, max_lines));
+    if (isGoogle(p)) return googleRows(googleSections(p, max_lines));
     if (p.detail) return detail_rows;
     const models = listedModelCount(p);
     if (models == 0) return tableRows(p) + 1;
@@ -189,6 +214,8 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
     }.f;
     push(buf, &n, .heading);
     push(buf, &n, .blank);
+    var token_pass_buf: [max_token_pass_lines]Line = undefined;
+    for (tokenPassLines(p, &token_pass_buf)) |line| push(buf, &n, line);
     if (messageOnly(p)) {
         push(buf, &n, .message);
         return buf[0..n];
@@ -252,6 +279,16 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
         }
         push(buf, &n, .grok_plan_header);
         push(buf, &n, .grok_plan_row);
+        return buf[0..n];
+    }
+    if (isGoogle(p)) {
+        const sections = googleSections(p, visible_rows);
+        push(buf, &n, .google_balance);
+        if (sections.models > 0) {
+            push(buf, &n, .blank);
+            push(buf, &n, .google_model_header);
+            for (0..sections.models) |i| push(buf, &n, .{ .google_model_row = i });
+        }
         return buf[0..n];
     }
     if (p.detail) {
@@ -344,6 +381,17 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
         .grok_no_products => row_text.composeTextRow(alloc, no_matching_products_text, width, ui_render.dim_style, 2),
         .grok_plan_header => composeGrokPlanHeader(alloc, p, limit),
         .grok_plan_row => composeGrokPlanRow(alloc, p, limit),
+        .google_balance => composeGoogleBalance(alloc, p, limit),
+        .google_model_header => composeGoogleModelHeader(alloc, limit),
+        .google_model_row => |index| composeGoogleModelRow(alloc, p, index, limit),
+        .token_pass_heading => composeCells(alloc, &.{.{ .text = "Token Pass", .width = token_pass_label_width, .left = true }}, .header, "", limit),
+        .token_pass_window => composeTokenPassWindow(alloc, p, limit),
+        .token_pass_monthly => composeTokenPassMonthly(alloc, p, limit),
+        .token_pass_plus => composeTokenPassPlus(alloc, limit),
+        .token_pass_fetching => composeCells(alloc, &.{
+            .{ .text = "Token Pass", .width = token_pass_label_width, .left = true },
+            .{ .text = "fetching", .width = 8, .left = true },
+        }, .header, "", limit),
     };
 }
 
@@ -422,11 +470,12 @@ fn safeText(buf: []u8, text: []const u8) []const u8 {
 fn headingShowsCatalogTabs(p: Projection) bool {
     if (messageOnly(p) or p.detail) return false;
     if (isCodex(p)) return codexHasPeriods(p);
-    return !isGrok(p);
+    return !isGrok(p) and !isGoogle(p);
 }
 
 fn headingListCount(p: Projection) ?usize {
     if (messageOnly(p) or p.detail) return null;
+    if (isGoogle(p)) return null;
     if (isCodex(p)) {
         if (!codexHasPeriods(p)) return null;
         return usage_menu.codexModelCount(p.snapshot.?, p.period, p.query);
@@ -612,8 +661,8 @@ fn headingLeft(buf: []u8, p: Projection) []const u8 {
         .no_gateway_sign_in => "not signed in to AI Gateway",
         .no_team => "fx login has no team",
         .unsupported_provider => "this provider's usage isn't shown yet",
-        .refresh_needed => "the sign-in needs a refresh",
-        .google_plan => "Google doesn't report plan usage",
+        .refresh_needed, .google_refresh_needed => "the sign-in needs a refresh",
+        .google_api_key => "Gemini API key has no plan allowance",
     };
     if (p.detail) {
         const models = rawModels(p);
@@ -679,8 +728,8 @@ fn composeMessage(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
                 .no_gateway_sign_in => "(use /login, or set AI_GATEWAY_API_KEY)",
                 .no_team => "(use /login to pick a team)",
                 .unsupported_provider => "(use /provider and pick AI Gateway to see AI Gateway usage)",
-                .refresh_needed => "(send a message to renew it, then reopen /usage)",
-                .google_plan => "(fx tells you when the monthly Google AI Ultra plan allowance is used up)",
+                .refresh_needed, .google_refresh_needed => "(send a message to renew it, then reopen /usage)",
+                .google_api_key => "(use /provider google plan to see plan usage)",
             },
             .fetching => std.mem.print(&fetching_buf, "fetching usage from {s}", .{serviceName(p)}) catch "fetching usage",
             .failed => "(press ctrl+r to retry)",
@@ -1192,6 +1241,113 @@ fn composeCodexLimitRow(alloc: Allocator, p: Projection, index: usize, limit: us
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
+// ------------------------------------------------------------ token pass
+
+const max_token_pass_lines = 5;
+const token_pass_label_width: usize = 17;
+const token_pass_value_width: usize = 23;
+/// The longest label, "Monthly credit", and its gap: the label column on a
+/// terminal too narrow for the full columns.
+const token_pass_narrow_label_width: usize = 16;
+
+/// A row of the Token Pass block: its columns line up with the other rows
+/// when the terminal is wide enough, and shrink to their text before the
+/// reset time drops.
+fn composeTokenPassRow(alloc: Allocator, label: []const u8, value: []const u8, resets: []const u8, style: []const u8, limit: usize) !std.ArrayList(u8) {
+    const value_width = @max(token_pass_value_width, value.len + 1);
+    const wide = token_pass_label_width + value_width + resets.len <= limit;
+    const cells = [_]Cell{
+        .{ .text = label, .width = if (wide) token_pass_label_width else token_pass_narrow_label_width, .left = true },
+        .{ .text = value, .width = if (wide) value_width else value.len + 2, .left = true },
+        .{ .text = resets, .width = resets.len, .left = true },
+    };
+    return composeCells(alloc, &cells, .data, style, limit);
+}
+
+/// The team's Token Pass, when AI Gateway said the sign-in shown has one.
+fn tokenPass(p: Projection) ?usage.token_pass.Usage {
+    const s = p.snapshot orelse return null;
+    const shown = s.token_pass orelse return null;
+    return shown.usage;
+}
+
+/// The window is used up, so the block names the plan without one.
+fn showsPlusHint(pass: usage.token_pass.Usage) bool {
+    if (!pass.showsWindow()) return false;
+    return (pass.window.?.usedPercent() orelse 0) >= 100;
+}
+
+/// The Token Pass block of an AI Gateway sign-in's main view, with the
+/// blank row after it: the 5-hour window while it shows, the monthly credit,
+/// and the Plus line once the window is used up. While the first answer is
+/// out, a row says so, unless the message row already says the whole view is
+/// fetching.
+fn tokenPassLines(p: Projection, out: *[max_token_pass_lines]Line) []const Line {
+    if (p.detail or isPlan(p)) return out[0..0];
+    const s = p.snapshot orelse return out[0..0];
+    if (s.scope != .member and s.scope != .api_key) return out[0..0];
+    var n: usize = 0;
+    if (s.token_pass) |shown| {
+        const pass = shown.usage orelse return out[0..0];
+        out[n] = .token_pass_heading;
+        n += 1;
+        if (pass.showsWindow()) {
+            out[n] = .token_pass_window;
+            n += 1;
+        }
+        out[n] = .token_pass_monthly;
+        n += 1;
+        if (showsPlusHint(pass)) {
+            out[n] = .token_pass_plus;
+            n += 1;
+        }
+    } else if (s.status == .fetching and !messageOnly(p)) {
+        out[n] = .token_pass_fetching;
+        n += 1;
+    } else return out[0..0];
+    out[n] = .blank;
+    n += 1;
+    return out[0..n];
+}
+
+fn composeTokenPassWindow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
+    const pass = tokenPass(p) orelse return .empty;
+    const window = pass.window orelse return .empty;
+    var used_buf: [16]u8 = undefined;
+    var in_buf: [24]u8 = undefined;
+    var resets_buf: [32]u8 = undefined;
+    const resets: []const u8 = if (window.resetsAtMs()) |at|
+        std.mem.print(&resets_buf, "resets {s}", .{resetsIn(&in_buf, at - p.snapshot.?.now_ms)}) catch "-"
+    else if (window.notStarted()) "starts with your next request" else "reset time unknown";
+    const used = usage.token_pass.formatUsed(&used_buf, window);
+    return composeTokenPassRow(alloc, "5-hour limit", used, resets, if (showsPlusHint(pass)) ui_render.warning_style else "", limit);
+}
+
+fn composeTokenPassMonthly(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
+    const pass = tokenPass(p) orelse return .empty;
+    var left_buf: [96]u8 = undefined;
+    var day_buf: [16]u8 = undefined;
+    var resets_buf: [32]u8 = undefined;
+    const resets: []const u8 = if (pass.resetsAtMs()) |at|
+        std.mem.print(&resets_buf, "resets {s}", .{shortDay(&day_buf, usage.report.utcDay(at))}) catch "-"
+    else
+        "reset time unknown";
+    const left = usage.token_pass.formatLeft(&left_buf, pass);
+    return composeTokenPassRow(alloc, "Monthly credit", left, resets, if (pass.usedUp()) ui_render.warning_style else "", limit);
+}
+
+const token_pass_plus_text = "Token Pass Plus has no 5-hour limit: \x1b]8;;" ++ token_pass_offer.dashboard_url ++
+    "\x1b\\Token Pass tab\x1b]8;;\x1b\\";
+
+fn composeTokenPassPlus(alloc: Allocator, limit: usize) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendClipped(alloc, &row, token_pass_plus_text, @intCast(@min(limit, std.math.maxInt(u16))));
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
 // ------------------------------------------------------------------- grok
 
 fn grokUsage(p: Projection) ?usage.grok.Usage {
@@ -1361,6 +1517,92 @@ fn composeGrokPlanRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayL
         .{ .text = payg, .width = grokPaygWidth(u), .left = true },
     };
     return composeCells(alloc, &cells, .data, "", limit);
+}
+
+// ----------------------------------------------------------------- google
+
+fn googleUsage(p: Projection) ?usage.google.Usage {
+    const s = p.snapshot orelse return null;
+    return s.google_usage;
+}
+
+const GoogleSections = struct {
+    models: usize = 0,
+};
+
+fn googleRows(sections: GoogleSections) usize {
+    var rows: usize = 2 + 1; // heading, blank, balance
+    if (sections.models > 0) rows += 2 + sections.models; // blank, header, models
+    return rows;
+}
+
+/// Shows the monthly balance and, when rows permit, per-model shares below it.
+fn googleSections(p: Projection, visible_rows: usize) GoogleSections {
+    const u = googleUsage(p) orelse return .{};
+    if (u.models.len == 0 or visible_rows < 6) return .{};
+    const fit = @min(u.models.len, visible_rows - 5);
+    return .{ .models = @min(fit, max_lines - 5) };
+}
+
+fn composeGoogleBalance(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
+    const u = googleUsage(p).?;
+    var used_buf: [16]u8 = undefined;
+    var left_buf: [16]u8 = undefined;
+    var base_buf: [64]u8 = undefined;
+    const base = std.mem.print(&base_buf, "{s} used, {s} left this month", .{
+        usage.google.formatPercent(&used_buf, u.used_percent),
+        usage.google.formatPercent(&left_buf, u.remaining_percent),
+    }) catch "usage available";
+    var full_buf: [96]u8 = undefined;
+    const text: []const u8 = if (u.resetsAtMs()) |at| blk: {
+        var resets_buf: [24]u8 = undefined;
+        const full = std.mem.print(&full_buf, "{s} · resets {s}", .{ base, resetsIn(&resets_buf, at - p.snapshot.?.now_ms) }) catch break :blk base;
+        break :blk if (display_width.visibleWidth(full) + 2 <= limit) full else base;
+    } else base;
+    return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.bold_style, 2);
+}
+
+fn composeGoogleModelHeader(alloc: Allocator, limit: usize) !std.ArrayList(u8) {
+    return row_text.composeTextRow(alloc, "Share of usage by model", @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
+}
+
+const google_share_width: usize = 6;
+
+fn googleModelNameRoom(u: usage.google.Usage, limit: usize) usize {
+    const fixed: usize = 2 + 2 + google_share_width; // 2-space indent, 2-space gap, share column
+    const max_room = limit -| fixed;
+    if (max_room == 0) return 0;
+    var widest: usize = 0;
+    for (u.models) |model| {
+        var safe_buf: [usage.google.max_model_id_bytes]u8 = undefined;
+        const safe = safeText(&safe_buf, model.model_id);
+        widest = @max(widest, display_width.visibleWidth(safe));
+    }
+    return @min(@max(widest, 1), max_room);
+}
+
+fn composeGoogleModelRow(alloc: Allocator, p: Projection, index: usize, limit: usize) !std.ArrayList(u8) {
+    const u = googleUsage(p).?;
+    if (index >= u.models.len) return .empty;
+    const model = u.models[index];
+    var safe_buf: [usage.google.max_model_id_bytes]u8 = undefined;
+    var pct_buf: [16]u8 = undefined;
+    const name = safeText(&safe_buf, model.model_id);
+    const pct = usage.google.formatPercent(&pct_buf, model.used_percent);
+    const name_room = googleModelNameRoom(u, limit);
+    if (name_room == 0) return row_text.composeTextRow(alloc, pct, @intCast(@min(limit, std.math.maxInt(u16))), "", 2);
+
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendNTimes(alloc, ' ', 2);
+    const name_start = row.items.len;
+    try row_text.appendSingleLineEllipsized(alloc, &row, name, name_room);
+    const drawn = display_width.visibleWidth(row.items[name_start..]);
+    try row.appendNTimes(alloc, ' ', (name_room -| drawn) + 2);
+    const pct_width = display_width.visibleWidth(pct);
+    try row.appendNTimes(alloc, ' ', google_share_width -| pct_width);
+    try row.appendSlice(alloc, pct);
+    return row;
 }
 
 // Codex activity: tokens by period, usage by model and by surface, and the
@@ -2078,6 +2320,116 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
     try testing.expect(at_40.widest() <= 40);
 }
 
+test "the Token Pass block shows above an AI Gateway sign-in's tables, with only what its plan allows" {
+    var snapshot = try testSnapshot(.ready, false, &month_models);
+    defer snapshot.deinit();
+    snapshot.scope = .member;
+    const window: usage.token_pass.Window = .{ .limit = "1", .used = "0.25", .resets_at = "2026-10-11T10:26:00.000Z" };
+    const base: usage.token_pass.Usage = .{ .granted = "5", .remaining = "3.75", .resets_at = "2026-11-01T00:00:00.000Z", .window = window };
+    snapshot.token_pass = .{ .at_ms = test_now, .usage = base };
+    const p: Projection = .{ .active = true, .snapshot = &snapshot };
+    {
+        var screen = try draw(p, 80, 40);
+        defer screen.deinit();
+        try testing.expectEqualStrings("Token Pass", screen.row(2));
+        try testing.expectEqualStrings("5-hour limit     25% used               resets in 2h 10m", screen.row(3));
+        try testing.expectEqualStrings("Monthly credit   $3.75 left of $5       resets nov 1", screen.row(4));
+        try testing.expectEqualStrings("", screen.row(5));
+        try testing.expectEqualStrings("period        spent  requests  tokens", screen.row(6));
+    }
+    // Every width keeps each row inside the terminal (`draw` checks it). The
+    // columns shrink to their text before the reset time drops.
+    for (test_widths) |width| {
+        var screen = try draw(p, width, 40);
+        defer screen.deinit();
+        try testing.expectEqual(width >= 48, std.mem.find(u8, screen.row(3), "25% used  resets in 2h 10m") != null or
+            std.mem.find(u8, screen.row(3), "25% used               resets in 2h 10m") != null);
+        try testing.expectEqual(width >= 56, std.mem.find(u8, screen.row(3), "25% used               resets in 2h 10m") != null);
+    }
+
+    const cases = [_]struct { pass: ?usage.token_pass.Usage, rows: []const []const u8 }{
+        // Used up: the Plus line, which links the Token Pass tab.
+        .{ .pass = .{ .granted = "5", .remaining = "3", .resets_at = "2026-11-01T00:00:00.000Z", .window = .{ .limit = "1", .used = "1.2", .resets_at = "2026-10-11T09:03:00.000Z" } }, .rows = &.{
+            "Token Pass",
+            "5-hour limit     100% used              resets in 47m",
+            "Monthly credit   $3.00 left of $5       resets nov 1",
+            "Token Pass Plus has no 5-hour limit: Token Pass tab",
+            "",
+        } },
+        // Not opened yet.
+        .{ .pass = .{ .granted = "5", .remaining = "4", .resets_at = "2026-11-01T00:00:00.000Z", .window = .{ .limit = "1", .used = "0" } }, .rows = &.{
+            "Token Pass",
+            "5-hour limit     0% used                starts with your next request",
+            "Monthly credit   $4.00 left of $5       resets nov 1",
+            "",
+        } },
+        // Token Pass Plus and the $30 plan: no window.
+        .{ .pass = .{ .granted = "20", .remaining = "18", .resets_at = "2026-11-01T00:00:00.000Z" }, .rows = &.{
+            "Token Pass",
+            "Monthly credit   $18.00 left of $20     resets nov 1",
+            "",
+        } },
+        // The month is used up: the window hides.
+        .{ .pass = .{ .granted = "5", .remaining = "0", .resets_at = "2026-11-01T00:00:00.000Z", .window = window }, .rows = &.{
+            "Token Pass",
+            "Monthly credit   used up                resets nov 1",
+            "",
+        } },
+        // Unknown values.
+        .{ .pass = .{ .window = .{ .limit = "0", .used = "0.5" } }, .rows = &.{
+            "Token Pass",
+            "5-hour limit     - used                 reset time unknown",
+            "Monthly credit   - left                 reset time unknown",
+            "",
+        } },
+        // No Token Pass: no block.
+        .{ .pass = null, .rows = &.{"period        spent  requests  tokens"} },
+    };
+    for (cases) |case| {
+        snapshot.token_pass = .{ .at_ms = test_now, .usage = case.pass };
+        var screen = try draw(p, 80, 40);
+        defer screen.deinit();
+        for (case.rows, 2..) |want, at| try testing.expectEqualStrings(want, screen.row(at));
+    }
+
+    // The first answer is still out while the tables show what is cached.
+    snapshot.token_pass = null;
+    snapshot.status = .fetching;
+    {
+        var screen = try draw(p, 80, 40);
+        defer screen.deinit();
+        try testing.expectEqualStrings("Token Pass       fetching", screen.row(2));
+        try testing.expectEqualStrings("period        spent  requests  tokens", screen.row(4));
+    }
+    // Never on a provider's plan.
+    snapshot.scope = .codex;
+    snapshot.token_pass = .{ .at_ms = test_now, .usage = base };
+    snapshot.status = .ready;
+    var none: [max_token_pass_lines]Line = undefined;
+    try testing.expectEqual(@as(usize, 0), tokenPassLines(p, &none).len);
+}
+
+test "a team that cannot read usage reports sees its Token Pass above the message" {
+    var snapshot = try testSnapshot(.{ .failed = .not_available }, false, &.{});
+    defer snapshot.deinit();
+    snapshot.scope = .api_key;
+    for (&snapshot.views) |*v| {
+        v.fetched_at_ms = null;
+        v.today_current = false;
+        v.finished_current = false;
+    }
+    snapshot.token_pass = .{ .at_ms = test_now, .usage = .{ .granted = "5", .remaining = "3.75", .resets_at = "2026-11-01T00:00:00.000Z" } };
+    const p: Projection = .{ .active = true, .snapshot = &snapshot };
+    try testing.expect(messageOnly(p));
+    var screen = try draw(p, 80, 40);
+    defer screen.deinit();
+    try testing.expectEqual(@as(usize, 6), screen.count);
+    try testing.expect(std.mem.find(u8, screen.row(0), "usage reports aren't available for this team") != null);
+    try testing.expectEqualStrings("Token Pass", screen.row(2));
+    try testing.expectEqualStrings("Monthly credit   $3.75 left of $5       resets nov 1", screen.row(3));
+    try testing.expectEqualStrings("(press ctrl+r to retry)", std.mem.trim(u8, screen.row(5), " "));
+}
+
 test "the detail screen shows one model across today, 7d and month" {
     var snapshot = try testSnapshot(.ready, true, &month_models);
     defer snapshot.deinit();
@@ -2152,12 +2504,12 @@ test "states without numbers say so in one line" {
     try testing.expectEqualStrings("Usage: this provider's usage isn't shown yet", other_screen.row(0));
     try testing.expectEqualStrings("  (use /provider and pick AI Gateway to see AI Gateway usage)", other_screen.row(2));
 
-    var plan = try testSnapshot(.{ .unavailable = .google_plan }, false, &.{});
-    defer plan.deinit();
-    var plan_screen = try draw(.{ .active = true, .snapshot = &plan }, 80, 40);
-    defer plan_screen.deinit();
-    try testing.expectEqualStrings("Usage: Google doesn't report plan usage", plan_screen.row(0));
-    try testing.expectEqualStrings("  (fx tells you when the monthly Google AI Ultra plan allowance is used up)", plan_screen.row(2));
+    var google_key = try testSnapshot(.{ .unavailable = .google_api_key }, false, &.{});
+    defer google_key.deinit();
+    var google_key_screen = try draw(.{ .active = true, .snapshot = &google_key }, 80, 40);
+    defer google_key_screen.deinit();
+    try testing.expectEqualStrings("Usage: Gemini API key has no plan allowance", google_key_screen.row(0));
+    try testing.expectEqualStrings("  (use /provider google plan to see plan usage)", google_key_screen.row(2));
 
     var fetching = try testSnapshot(.fetching, false, &.{});
     defer fetching.deinit();
@@ -2710,6 +3062,83 @@ test "Grok states name Grok" {
     var refused_screen = try draw(.{ .active = true, .snapshot = &refused }, 120, 40);
     defer refused_screen.deinit();
     try testing.expect(std.mem.find(u8, refused_screen.row(0), "usage isn't available for this plan") != null);
+}
+
+fn googleSnapshot(status: usage.Status, value: ?usage.google.Usage) !usage.Snapshot {
+    var snapshot = try testSnapshot(status, false, &.{});
+    snapshot.label = "Google AI Ultra plan";
+    snapshot.scope = .google;
+    snapshot.google_usage = value;
+    snapshot.google_at_ms = if (value != null) test_now - 2 * std.time.ms_per_min else null;
+    return snapshot;
+}
+
+const test_google: usage.google.Usage = .{
+    .remaining_percent = 94.9,
+    .used_percent = 5.1,
+    .reset_time = "2026-10-15T04:00:00Z",
+    .models = &.{
+        .{ .model_id = "gemini-4-neon", .used_percent = 70.0 },
+        .{ .model_id = "gemini-4-hydrogen", .used_percent = 30.0 },
+    },
+};
+
+test "a Google plan shows monthly balance and per-model shares across wide and narrow terminals" {
+    var snapshot = try googleSnapshot(.ready, test_google);
+    defer snapshot.deinit();
+    const p: Projection = .{ .active = true, .snapshot = &snapshot };
+    try testing.expect(showsTables(p) and isGoogle(p) and isPlan(p) and !isCodex(p) and !isGrok(p));
+    try testing.expectEqual(@as(usize, 7), desiredRowCount(p));
+
+    for (test_widths) |width| {
+        var screen = try draw(p, width, 40);
+        defer screen.deinit();
+        try testing.expectEqual(@as(usize, 7), screen.count);
+        try testing.expect(std.mem.startsWith(u8, screen.row(0), if (width >= 48) "Usage: Google AI Ultra plan" else "Usage: Google AI"));
+        try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
+        try testing.expect(std.mem.find(u8, screen.row(2), "5.1% used, 94.9% left this month") != null);
+        if (width >= 56) {
+            try testing.expect(std.mem.find(u8, screen.row(2), "resets in") != null);
+        }
+        try testing.expectEqualStrings("  Share of usage by model", screen.row(4));
+        try testing.expect(std.mem.find(u8, screen.row(5), "gemini-4-neon") != null);
+        try testing.expect(std.mem.endsWith(u8, screen.row(5), "70%"));
+        try testing.expect(std.mem.find(u8, screen.row(6), "gemini-4-hydrogen") != null);
+        try testing.expect(std.mem.endsWith(u8, screen.row(6), "30%"));
+        try testing.expect(screen.widest() <= width);
+    }
+
+    // A short terminal drops per-model rows and keeps the monthly balance.
+    var short = try draw(p, 80, 5);
+    defer short.deinit();
+    try testing.expect(short.find("Share of usage by model") == null);
+    try testing.expect(short.find("gemini-4-neon") == null);
+    try testing.expect(std.mem.find(u8, short.row(2), "5.1% used, 94.9% left this month") != null);
+}
+
+test "Google states name Google and sanitize model IDs" {
+    var fetching = try googleSnapshot(.fetching, null);
+    defer fetching.deinit();
+    var first = try draw(.{ .active = true, .snapshot = &fetching }, 80, 40);
+    defer first.deinit();
+    try testing.expectEqualStrings("  fetching usage from Google", first.row(2));
+
+    var offline = try googleSnapshot(.{ .failed = .network }, test_google);
+    defer offline.deinit();
+    var offline_screen = try draw(.{ .active = true, .snapshot = &offline }, 100, 40);
+    defer offline_screen.deinit();
+    try testing.expect(std.mem.endsWith(u8, offline_screen.row(0), "couldn't reach Google, last updated 2m ago"));
+
+    var evil = try googleSnapshot(.ready, .{
+        .remaining_percent = 75.0,
+        .used_percent = 25.0,
+        .models = &.{.{ .model_id = "gemini-\x1b[2Jneon", .used_percent = 100.0 }},
+    });
+    defer evil.deinit();
+    var row = try composeRow(testing.allocator, .{ .active = true, .snapshot = &evil }, 5, 40, 80);
+    defer row.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+    try testing.expect(std.mem.find(u8, row.items, "100%") != null);
 }
 
 test "Codex states name ChatGPT, not AI Gateway" {

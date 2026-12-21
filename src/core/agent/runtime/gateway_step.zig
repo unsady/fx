@@ -5,13 +5,14 @@ const image_route = @import("../../images/image_route.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
-const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 const runtime_telemetry = @import("telemetry.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const secret = @import("../../auth/secret.zig");
+const chat_completions_protocol = @import("../../../gateway/chat_completions_protocol.zig");
 
 const Allocator = std.mem.Allocator;
 const TraceContext = debug_trace.TraceContext;
@@ -65,8 +66,22 @@ pub fn streamModelCompletion(
         return agent_stream_provider.failResult(error.Cancelled);
     }
     const started_at_ms = io_mod.milliTimestamp();
+    // The trace lists the request while it runs; its network record comes
+    // when it settles.
+    const in_flight = diagnostics.beginInFlight(.{
+        .kind = .model_request,
+        .chat = request_value.trace_ctx.chat,
+        .subagent_id = request_value.trace_ctx.subagent_id,
+        .turn_id = request_value.trace_ctx.turn_id,
+        .step_id = request_value.trace_ctx.step_id,
+        .try_number = request_value.trace_ctx.try_number,
+        .name = request_value.model,
+        .started_at_ms = started_at_ms,
+        .deadline_at_ms = deadlineAtMs(request_value.deadline, started_at_ms),
+    });
+    defer diagnostics.endInFlight(in_flight);
     var observed = if (request_value.observer) |observer| observer.beginModelForTool(request_value.data(), request_value.purpose, request_value.parent_call_id) else null;
-    var observed_events = ObservedEvents{ .upstream = request_value.events, .observed = if (observed) |*call| call else null };
+    var observed_events = ObservedEvents{ .upstream = request_value.events, .observed = if (observed) |*call| call else null, .in_flight = in_flight };
     var admission = InvocationAdmission{
         .attempt_evidence = request_value.attempt_evidence,
         .trace_ctx = request_value.trace_ctx,
@@ -89,7 +104,7 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
-        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
         });
         return err;
@@ -114,21 +129,25 @@ pub fn streamModelCompletion(
 const ObservedEvents = struct {
     upstream: agent_stream_provider.EventSink,
     observed: ?*observation.ModelCall,
+    in_flight: ?diagnostics.InFlightTicket = null,
     /// When the call's first reasoning, text, or tool call arrived.
     first_output_at_ms: ?i64 = null,
     fn emit(raw: *anyopaque, event: agent_stream_provider.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (isOutput(event)) {
-            if (self.first_output_at_ms == null) self.first_output_at_ms = io_mod.milliTimestamp();
+        const now_ms = io_mod.milliTimestamp();
+        const output = isOutput(event);
+        if (output) {
+            if (self.first_output_at_ms == null) self.first_output_at_ms = now_ms;
             if (self.observed) |call| call.output();
         }
+        diagnostics.inFlightProgress(self.in_flight, now_ms, output);
         self.upstream.emit(event);
     }
 
     fn isOutput(event: agent_stream_provider.Event) bool {
         return switch (event) {
             .content_delta, .reasoning_delta => |chunk| chunk.len > 0,
-            .tool_started, .provider_tool_result => true,
+            .tool_started, .provider_tool_result, .reasoning_started => true,
             .tool_input_delta, .tool_input_progress => false,
         };
     }
@@ -142,8 +161,9 @@ fn gatewayCallFacts(completion: types.ModelCompletion, sent_effort: *const ?type
         .generation_id = checkedText(completion.generation_id),
         .served_by = checkedText(completion.resolved_provider),
         .effort = if (sent_effort.*) |*effort| effort.label() else "",
-        .cache_read_tokens = if (completion.usage.cache_read_tokens) |tokens| clampTokenCount(tokens) else null,
-        .cache_write_tokens = if (completion.usage.cache_write_tokens) |tokens| clampTokenCount(tokens) else null,
+        .cache_read_tokens = clampTokenCount(completion.usage.cache_read_tokens),
+        .cache_write_tokens = clampTokenCount(completion.usage.cache_write_tokens),
+        .failure_cause = completion.provider_failure_cause,
     };
 }
 
@@ -184,10 +204,10 @@ fn recordProviderResultMetric(
     const input_tokens = clampTokenCount(completion.usage.input_tokens);
     const output_tokens = clampTokenCount(completion.usage.output_tokens);
     const terminal_stop_reason = if (completion.finish_reason) |reason| reason.label() else "";
-    const error_message: ?[]u8 = if (failure) |value| if (value.http_status) |status| if (value.detail) |detail|
-        traceErrorMessage(std.heap.c_allocator, status, detail, credential) catch null
-    else
-        null else null else null;
+    const error_message = providerFailureWords(std.heap.c_allocator, result, credential) catch |err| message: {
+        debug_trace.logf("agent", "trace error message dropped err={s} dropped=provider_failure_words", .{@errorName(err)});
+        break :message null;
+    };
     defer if (error_message) |message| std.heap.c_allocator.free(message);
 
     runtime_telemetry.recordGatewayCallMetricWithDiagnostics(
@@ -198,9 +218,7 @@ fn recordProviderResultMetric(
         truncated_bytes,
         input_tokens,
         output_tokens,
-        trace_ctx.turn_id,
-        trace_ctx.step_id,
-        trace_ctx.subagent_id,
+        trace_ctx,
         "",
         terminal_stop_reason,
         .{
@@ -212,9 +230,21 @@ fn recordProviderResultMetric(
         facts: {
             var facts = gatewayCallFacts(completion, &sent_effort);
             facts.first_output_ms = firstOutputMs(started_at_ms, first_output_at_ms);
+            // The rule the turn takes a reply by, so a reply that did not
+            // answer, such as one cut off before its finish, is no success.
+            if (failure == null) facts.disposition = types.classifyProviderCompletion(completion);
             break :facts facts;
         },
     );
+}
+
+/// The wall-clock time a request with `deadline` gives up, from the time it
+/// started; 0 for a request with no deadline of its own.
+fn deadlineAtMs(deadline: ?std.Io.Clock.Timestamp, started_at_ms: i64) i64 {
+    const at = deadline orelse return 0;
+    const io = io_mod.getIo();
+    const left_ms = at.raw.toMilliseconds() - std.Io.Clock.now(at.clock, io).toMilliseconds();
+    return started_at_ms + @max(left_ms, 0);
 }
 
 /// Milliseconds from a call's start to its first output, or null when none
@@ -227,6 +257,8 @@ fn firstOutputMs(started_at_ms: i64, first_output_at_ms: ?i64) ?u32 {
 test "only reasoning, text, or a tool start counts as a call's first output" {
     const tool: agent_stream_provider.Event = .{ .tool_started = .{ .id = "call_1", .name = "read" } };
     try std.testing.expect(ObservedEvents.isOutput(tool));
+    // A reasoning start with no text is output too, as the stream's own first-output time says.
+    try std.testing.expect(ObservedEvents.isOutput(.reasoning_started));
     try std.testing.expect(ObservedEvents.isOutput(.{ .content_delta = "a" }));
     try std.testing.expect(ObservedEvents.isOutput(.{ .reasoning_delta = "a" }));
     try std.testing.expect(!ObservedEvents.isOutput(.{ .content_delta = "" }));
@@ -308,6 +340,35 @@ test "cache counts reach the trace as reported: zero stays zero, unreported stay
     try std.testing.expectEqual(@as(?u32, 7), huge.cache_write_tokens);
 }
 
+test "token counts reach the trace as reported: zero stays zero, unreported stays out, and huge ones clamp" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const unreported: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "a" } } };
+    const zero: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .content = "b",
+        .usage = .{ .input_tokens = 0, .output_tokens = 0 },
+    } } };
+    const huge: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .content = "c",
+        .usage = .{ .input_tokens = 1 << 40, .output_tokens = 7 },
+    } } };
+    const failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error, .http_status = .internal_server_error } };
+    for ([_]agent_stream_provider.Result{ unreported, zero, huge, failed }) |result| {
+        recordProviderResultMetric("test/model", "", 0, result, .{}, null, null, null);
+    }
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 4), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), calls[1].output_tokens);
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), calls[2].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 7), calls[2].output_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[3].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[3].output_tokens);
+}
+
 test "a reply's generation ID and served-by reach the trace only as valid text" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -330,6 +391,56 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
     try std.testing.expectEqualStrings("", calls[0].servedBy());
     try std.testing.expectEqualStrings("gen_01JC7P5XQ2M8VZ000000000001", calls[1].generationId());
     try std.testing.expectEqualStrings("bedrock", calls[1].servedBy());
+}
+
+test "a provider error event's words and its cause reach the trace, with this call's key masked" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const key = "fixture-secret-key";
+    const refused: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "cyber_policy: This content was flagged for possible cybersecurity risk. Key " ++ key ++ " was sent.",
+    } } };
+    recordProviderResultMetric("test/model", "", 0, refused, .{ .turn_id = 1, .step_id = 1, .try_number = 1 }, key, null, null);
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotNetworkCalls(&calls));
+    const words = calls[0].gatewayErrorMessage();
+    try std.testing.expect(std.mem.startsWith(u8, words, "cyber_policy: This content was flagged for possible cybersecurity risk."));
+    try std.testing.expect(std.mem.find(u8, words, key) == null);
+    try std.testing.expectEqual(@as(?types.ProviderFailureCause, .non_retryable), calls[0].failure_cause);
+}
+
+test "a reply that came back with status 200 but did not answer is a failed call in the trace, with its try" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const ctx: TraceContext = .{ .turn_id = 4, .step_id = 9, .try_number = 1 };
+    // Cut off before its finish, ended by a provider error frame, a finish
+    // that does not match its calls, and two answers.
+    const cut: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "partial" } } };
+    const error_frame: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .provider_error } } };
+    const mismatched: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .tool_calls } } };
+    const answered: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    const at_limit: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "long", .finish_reason = .length } } };
+    for ([_]agent_stream_provider.Result{ cut, error_frame, mismatched, answered, at_limit }) |result| {
+        recordProviderResultMetric("test/model", "", 0, result, ctx, null, null, null);
+    }
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 5), diagnostics.snapshotNetworkCalls(&calls));
+    const expected = [_]?types.ProviderCompletionDisposition{ .interrupted, .provider_failure, .invalid_completion, null, null };
+    for (calls[0..5], expected) |*call, unanswered| {
+        try std.testing.expectEqual(@as(u16, 200), call.status);
+        try std.testing.expectEqual(unanswered, call.unanswered());
+        try std.testing.expectEqual(unanswered != null, call.isError());
+        try std.testing.expectEqual(@as(u16, 1), call.try_number);
+    }
+    const totals = diagnostics.networkLifetimeStats();
+    try std.testing.expectEqual(@as(u64, 3), totals.error_calls);
+    try std.testing.expectEqual(@as(u64, 2), totals.ok_calls);
+    var kept: [diagnostics.failed_network_call_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 3), diagnostics.snapshotFailedNetworkCalls(&kept));
 }
 
 test "gateway request scratch is released across success failure cancellation and retries" {
@@ -502,21 +613,47 @@ test "the trace names the provider of a finished and a failed call" {
         try std.testing.expectEqual(network_metrics.NetworkCallKind.gateway, call.kind);
     }
     try std.testing.expect(calls[1].isError());
+    // A call that ended in an error got no reply, so it reported no usage.
+    try std.testing.expectEqual(@as(?u32, null), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[1].output_tokens);
+}
+
+/// What the provider said about a call that failed, masked as
+/// `traceErrorMessage` masks it: an HTTP error's body, or the error event
+/// that ended a stream with status 200. Null when the provider said nothing.
+/// The trace and the saved call record both read it. The caller owns the
+/// result.
+pub fn providerFailureWords(alloc: Allocator, result: agent_stream_provider.Result, credential: ?[]const u8) !?[]u8 {
+    switch (result) {
+        .failed => |failure| {
+            const status = failure.http_status orelse return null;
+            const detail = failure.detail orelse return null;
+            return try traceErrorMessage(alloc, status, detail, credential);
+        },
+        .completed => |completed| {
+            const detail = completed.completion.provider_failure_detail orelse return null;
+            return try maskedErrorDetail(alloc, detail, credential);
+        },
+    }
 }
 
 /// The provider's words for `/trace`, clipped the way fx shows them, with
-/// the credential this call sent masked. Not every provider masks its error
-/// body, a provider can quote the request's key back, and trace output gets
-/// pasted into chats, so this masks it for every provider: in the body, and
-/// again after decoding, which can undo a JSON escape. The caller owns the
-/// result.
+/// the credential this call sent masked, when it sent one, and every token
+/// of a known shape. Not every provider masks its error body, a provider can
+/// quote a key back, and trace output gets pasted into chats, so this masks
+/// it for every provider, in the whole body, with its JSON escapes decoded,
+/// before the clip. The caller owns the result.
 fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const u8, credential: ?[]const u8) ![]u8 {
-    const masked = try alloc.dupe(u8, detail);
-    defer alloc.free(masked);
-    if (credential) |secret| text_utils.maskLiteral(masked, secret);
-    const message = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
-    if (credential) |secret| text_utils.maskLiteral(message, secret);
-    return message;
+    const masked = try maskedErrorDetail(alloc, detail, credential);
+    defer secret.zeroAndFree(alloc, masked);
+    return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
+}
+
+/// `detail` with `credential` and every token of a known shape masked. The
+/// caller owns the result.
+fn maskedErrorDetail(alloc: Allocator, detail: []const u8, credential: ?[]const u8) ![]u8 {
+    var key_slot: [1][]const u8 = undefined;
+    return chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
 }
 
 test "the trace's error message masks the key before clipping and after decoding" {
@@ -537,6 +674,52 @@ test "the trace's error message masks the key before clipping and after decoding
     try std.testing.expect(std.mem.find(u8, clipped, "fixture") == null);
 }
 
+test "the trace's error message with no credential still masks a token of a known shape, decoded and before the clip" {
+    const alloc = std.testing.allocator;
+    // A body with no `error.message` is shown whole, escapes and all, so only
+    // a mask after decoding finds these.
+    const escaped = try traceErrorMessage(alloc, .unauthorized, "{\"detail\":\"token \\u0076ck_TraceLeak0123456789 and 1\\/\\/0gTraceRefresh0123456789abcdefg refused\"}", null);
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.find(u8, escaped, "TraceLeak") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "TraceRefresh") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "token [redacted] and [redacted] refused") != null);
+    // A token across the clip shows none of its bytes.
+    var long: [700]u8 = @splat('x');
+    const token = "vck_TraceClipLeak0123456789";
+    long[580] = ' ';
+    @memcpy(long[581..][0..token.len], token);
+    long[581 + token.len] = ' ';
+    const clipped = try traceErrorMessage(alloc, .unauthorized, &long, null);
+    defer alloc.free(clipped);
+    try std.testing.expect(std.mem.find(u8, clipped, "vck_") == null);
+}
+
+test "the trace's error message masks a JSON-escaped key before the clip of the decoded message splits it" {
+    const alloc = std.testing.allocator;
+    const key = "fixture-secret-key";
+    const escaped_key = "fixture\\u002dsecret\\u002dkey";
+    // The clip keeps 600 bytes of the decoded message, so some of these
+    // starts split the key, and the clip keeps only its first bytes.
+    for (560..600) |start| {
+        errdefer std.debug.print("failed case: key at byte {d} of the message\n", .{start});
+        const filler = try alloc.alloc(u8, start);
+        defer alloc.free(filler);
+        @memset(filler, 'x');
+        const body = try alloc.print("{{\"error\":{{\"message\":\"{s}{s} refused\"}}}}", .{ filler, escaped_key });
+        defer alloc.free(body);
+        const message = try traceErrorMessage(alloc, .unauthorized, body, key);
+        defer alloc.free(message);
+        for (0..key.len - 3) |piece| try std.testing.expect(std.mem.find(u8, message, key[piece..][0..4]) == null);
+    }
+}
+
+test "the trace's error message wipes the decoded key it masks" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "fixture-secret-key" };
+    const message = try traceErrorMessage(scan.allocator(), .unauthorized, "{\"error\":{\"message\":\"key fixture\\u002dsecret\\u002dkey refused\"}}", "fixture-secret-key");
+    scan.allocator().free(message);
+    try scan.expectWiped();
+}
+
 fn failureMetricCode(kind: agent_stream_provider.FailureKind) u16 {
     return switch (kind) {
         .invalid_request => 400,
@@ -552,14 +735,16 @@ fn failureMetricCode(kind: agent_stream_provider.FailureKind) u16 {
     };
 }
 
-fn clampTokenCount(value: ?u64) u32 {
-    const t = value orelse return 0;
+/// A reported token count clamped to the trace's range; null stays null, so an
+/// unreported count is not read as zero.
+fn clampTokenCount(value: ?u64) ?u32 {
+    const t = value orelse return null;
     return @intCast(@min(t, std.math.maxInt(u32)));
 }
 
 pub const VisionToolMode = agent_stream_provider.VisionMode;
 
-pub const ToolImageProjection = struct {
+const ToolImageProjection = struct {
     messages: []const types.ChatMessage,
     /// True when at least one stored tool image was withheld from the request.
     stripped: bool,
@@ -975,7 +1160,7 @@ test "selected MCP schemas replace old definitions without duplicate names" {
     try std.testing.expect(!properties.contains("old_value"));
 }
 
-test "FXC-2296: gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
+test "gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
     const Sweep = struct {
         fn run(alloc: Allocator) !void {
             const detail = gatewayHttpErrorDetail(

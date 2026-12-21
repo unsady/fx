@@ -30,7 +30,7 @@ const max_run_command_activity_bytes = 120;
 const max_run_command_activity_source_bytes = max_run_command_activity_bytes * max_run_command_activity_bytes;
 pub const max_run_command_reflow_bytes = max_run_command_activity_source_bytes;
 
-pub const ToolActionInput = struct {
+const ToolActionInput = struct {
     tool_registry: tool_dispatch.Registry,
     call: ToolCall,
     workspace_root: []const u8 = "",
@@ -51,7 +51,7 @@ pub fn formatCommandPlacementLabel(
     return fmt_rt.allocPrint(alloc, "{s} {s}", .{ base_label, suffix });
 }
 
-pub const SubagentActionState = union(enum) {
+const SubagentActionState = union(enum) {
     identity,
     active,
     pending,
@@ -60,7 +60,7 @@ pub const SubagentActionState = union(enum) {
     stopped: []const u8,
 };
 
-pub const SubagentAction = struct {
+const SubagentAction = struct {
     label: []u8,
     detail: []u8,
 
@@ -163,7 +163,7 @@ const action_words = std.StaticStringMap(ActionWords).initComptime(.{
 /// concerns them all, so its row can name them: those working for a `wait`,
 /// whose reports it waits for, and every open one for a `status` that names
 /// none. Null for any other call.
-pub const SubagentRoster = enum { working, open };
+const SubagentRoster = enum { working, open };
 
 pub fn subagentRoster(call: ToolCall) Allocator.Error!?SubagentRoster {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
@@ -226,6 +226,116 @@ pub fn subagentStreamedAction(json: []const u8) ?[]const u8 {
     return streamedStringField(json, "action", 1, 2);
 }
 
+/// The `agent` a `subagent` call names in parsed JSON arguments: top-level or
+/// inside `request`.
+pub fn parsedSubagentAgent(args: std.json.ObjectMap) ?[]const u8 {
+    return parsedFieldInObjectOrRequest(args, "agent");
+}
+
+fn parsedFieldInObjectOrRequest(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    if (tool_args.optionalStringArg(args, key)) |value| {
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (args.get("request")) |request_value| {
+        if (request_value == .object) {
+            if (tool_args.optionalStringArg(request_value.object, key)) |value| {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len > 0) return trimmed;
+            }
+        }
+    }
+    return null;
+}
+
+pub const pending_read_label = "Preparing to read";
+pub const pending_write_bare_label = "Writing a file";
+const pending_write_target_label = "Writing";
+pub const pending_edit_bare_label = "Writing an edit";
+pub const pending_edit_target_label = "Writing an edit for";
+const pending_match_label = "Preparing to match";
+const pending_search_label = "Preparing to search";
+pub const pending_fetch_label = "Preparing to fetch";
+const pending_web_search_bare_label = "Preparing a web search";
+const pending_web_search_target_label = "Preparing a web search for";
+pub const pending_command_label = "Writing a command";
+const pending_monitor_label = "Preparing to monitor";
+pub const pending_toolbox_label = "Preparing a tool call";
+const pending_skill_install_bare_label = "Preparing to install a skill";
+const pending_skill_install_target_label = "Preparing to install skill";
+pub const pending_subagent_bare_label = "Preparing a subagent request";
+pub const pending_subagent_target_label = "Preparing a request for";
+const pending_question_label = "Writing a question";
+const pending_vision_label = "Preparing to inspect";
+const pending_output_read_bare_label = "Preparing to read output";
+
+const pending_open_label = "Preparing to open";
+const pending_skill_resource_label = "Preparing to read skill resource";
+const pending_run_label = "Preparing to run";
+const pending_list_label = "Preparing to list";
+pub const pending_mcp_label = "Preparing to use";
+
+/// The model is preparing the request. A provider-run call is already active.
+pub fn pendingActionLabel(
+    tool_name: []const u8,
+    activity_kind: ?types.ToolActivityKind,
+    provider_executed: bool,
+    active_label: ?[]const u8,
+) []const u8 {
+    if (provider_executed) return active_label orelse "Searching";
+    if (std.mem.eql(u8, tool_name, "read_file")) return pending_read_label;
+    if (std.mem.eql(u8, tool_name, "write_file")) return pending_write_bare_label;
+    if (std.mem.eql(u8, tool_name, "edit_file")) return pending_edit_bare_label;
+    if (std.mem.eql(u8, tool_name, "glob_files")) return pending_match_label;
+    if (std.mem.eql(u8, tool_name, "grep_files")) return pending_search_label;
+    if (std.mem.eql(u8, tool_name, "web_fetch")) return pending_fetch_label;
+    if (std.mem.eql(u8, tool_name, "web_search")) return pending_web_search_bare_label;
+    if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "run_command")) return pending_command_label;
+    if (std.mem.eql(u8, tool_name, "monitor")) return pending_monitor_label;
+    if (toolbox.isCall(tool_name)) return pending_toolbox_label;
+    if (std.mem.eql(u8, tool_name, "install_skill")) return pending_skill_install_bare_label;
+    if (std.mem.eql(u8, tool_name, "subagent")) return pending_subagent_bare_label;
+    if (std.mem.eql(u8, tool_name, "ask_user_question")) return pending_question_label;
+    if (std.mem.eql(u8, tool_name, "vision")) return pending_vision_label;
+    if (std.mem.eql(u8, tool_name, "read_tool_result")) return pending_output_read_bare_label;
+    return switch (activity_kind orelse return pending_toolbox_label) {
+        .read => pending_read_label,
+        .list => pending_match_label,
+        .write => pending_write_bare_label,
+        .edit => pending_edit_bare_label,
+        .open => pending_open_label,
+        .command => pending_command_label,
+        .subagent => pending_subagent_bare_label,
+        .mcp => pending_mcp_label,
+        .ask => pending_question_label,
+    };
+}
+
+/// Adapts a bare preparing label (such as from `preflight`) when a target
+/// arrives in place, leaving non-pending executing labels untouched.
+pub fn pendingActionLabelForTarget(action_label: []const u8, has_target: bool) []const u8 {
+    if (!has_target) return action_label;
+    if (std.mem.eql(u8, action_label, pending_edit_bare_label)) return pending_edit_target_label;
+    if (std.mem.eql(u8, action_label, pending_write_bare_label)) return pending_write_target_label;
+    if (std.mem.eql(u8, action_label, pending_subagent_bare_label)) return pending_subagent_target_label;
+    if (std.mem.eql(u8, action_label, pending_web_search_bare_label)) return pending_web_search_target_label;
+    if (std.mem.eql(u8, action_label, pending_skill_install_bare_label)) return pending_skill_install_target_label;
+    if (std.mem.eql(u8, action_label, pending_output_read_bare_label)) return pending_read_label;
+    return action_label;
+}
+
+/// Preparing verb for a `toolbox` call once its action (`open`, `run`, `search`)
+/// is known, before execution starts.
+pub fn pendingToolboxActionLabel(action_label: []const u8) []const u8 {
+    if (std.mem.eql(u8, action_label, "Opening") or std.mem.eql(u8, action_label, "Loading")) return pending_open_label;
+    if (std.mem.eql(u8, action_label, "Reading skill resource")) return pending_skill_resource_label;
+    if (std.mem.eql(u8, action_label, mcp_using_label)) return pending_mcp_label;
+    if (std.mem.eql(u8, action_label, "Running")) return pending_run_label;
+    if (std.mem.eql(u8, action_label, "Listing")) return pending_list_label;
+    if (std.mem.eql(u8, action_label, "Searching")) return pending_search_label;
+    return pending_toolbox_label;
+}
+
 /// The value a builtin call's row names, read from its arguments while they
 /// still stream in: the top-level string its label kind names, such as a
 /// read's `path` or a web search's `query`. Null until that value is a
@@ -250,7 +360,7 @@ pub fn streamedRunLabelValue(kind: tool_dispatch.LabelArgKind, json: []const u8)
 /// kinds whose value is not such a string.
 fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
     return switch (kind) {
-        .none, .action, .command, .session_id, .open, .run, .search => null,
+        .none, .action, .command, .session_id, .id, .open, .run, .search => null,
         .name, .path, .pattern, .url, .description, .source, .resource, .query, .server, .selector => @tagName(kind),
     };
 }
@@ -1422,7 +1532,7 @@ pub fn formatSubagentPlainAction(alloc: Allocator, call: ToolCall, state: Subage
     return try alloc.print("{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
 }
 
-pub const RunCommandActivity = struct {
+const RunCommandActivity = struct {
     detail: []const u8,
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
@@ -1574,7 +1684,7 @@ pub fn formatRunCommandPermissionLabel(
 /// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
 /// runs, and a resumed session from the saved call (`attachCommandDisplay`
 /// in src/core/app/app_session_runtime.zig).
-pub const StartedCommandRow = union(enum) {
+const StartedCommandRow = union(enum) {
     /// The call neither runs a command nor acts on a terminal session.
     none,
     /// The call acts on a terminal session, such as an interact or a stop,
@@ -1639,7 +1749,7 @@ fn capturedCommandRow(
     call: ToolCall,
     args: std.json.ObjectMap,
 ) StartedCommandRow {
-    const command = tool_args.optionalStringArg(args, "command") orelse {
+    const command = capturedCommand(args) orelse {
         debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
         return .unnamed;
     };
@@ -1699,7 +1809,7 @@ pub fn formatRunCommandActivity(
 
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const detail = (try formatRunCommandDetailBounded(
         alloc,
         command,
@@ -1778,13 +1888,14 @@ fn terminalDisplayTargetSessionId(
     return sessionTargetId(scratch, registry, call);
 }
 
-/// The session a call acts on, such as a shell interact or stop or a
-/// monitor stop: its `session_id` argument, read only when the call's
-/// presentation names a session target, as its status line does. Any other
-/// call acts on no session, whatever its arguments hold: a shell `run`
-/// drops a strict-schema model's `"session_id": "null"` before it runs
-/// (src/tools/shell/shell.zig elideKnownNullFields), and a `read_file`
-/// ignores a `session_id` it does not take. Borrows from `scratch`.
+/// The session a call acts on, such as a shell interact or stop: its
+/// `session_id` argument, read only when the call's presentation names a
+/// session target, as its status line does, and never a null placeholder,
+/// which the shell drops before it runs (src/tools/shell/shell.zig
+/// elideKnownNullFields). Any other call acts on no session, whatever its
+/// arguments hold: a shell `run` drops a strict-schema model's
+/// `"session_id": "null"`, a monitor stop names its monitor by `id`, and a
+/// `read_file` ignores a `session_id` it does not take. Borrows from `scratch`.
 pub fn sessionTargetId(
     scratch: Allocator,
     registry: tool_dispatch.Registry,
@@ -1793,7 +1904,7 @@ pub fn sessionTargetId(
     const spec = registry.lookup(call.name) orelse return null;
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (tool_dispatch.presentationForArgs(spec.*, args).label_arg_kind != .session_id) return null;
-    return tool_args.optionalStringArg(args, "session_id");
+    return tool_args.nullablePlaceholderStringArg(args, "session_id");
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -1891,7 +2002,7 @@ fn resolveTerminalDisplayTargetBounded(
 /// Returns the completed-action label a terminal-session call (interact,
 /// stop) will use on its settled status line, or null when the call does not
 /// present a session target. Borrows registry storage; no free needed.
-pub fn terminalSessionCompletedActionLabel(
+fn terminalSessionCompletedActionLabel(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) !?[]const u8 {
@@ -1948,7 +2059,7 @@ pub const McpCallState = union(enum) {
 };
 
 /// An MCP tool call's line as a verb and the value after it.
-pub const McpCallLine = struct { label: []const u8, value: []const u8 };
+const McpCallLine = struct { label: []const u8, value: []const u8 };
 
 /// The line of a call of the MCP tool that `words` names, as every surface
 /// shows it: "Using Fixture to echo", "Used ...", "Couldn't use ...",
@@ -1956,6 +2067,17 @@ pub const McpCallLine = struct { label: []const u8, value: []const u8 };
 /// Fixture to echo · denied", with why after the words. The value lives in
 /// `alloc` or is `words`.
 pub fn mcpCallLine(alloc: Allocator, state: McpCallState, words: []const u8) Allocator.Error!McpCallLine {
+    if (try mcp_tool_words.action(alloc, words)) |action| {
+        const verb = action.verb;
+        switch (state) {
+            .active => return .{ .label = verb.active, .value = action.target },
+            .completed => return .{ .label = verb.done, .value = action.target },
+            .ended => |reason| {
+                if (std.mem.eql(u8, reason, "Failed")) return .{ .label = try alloc.print("Couldn't {s}", .{verb.base}), .value = action.target };
+                if (std.mem.eql(u8, reason, "Cancelled")) return .{ .label = try alloc.print("Cancelled {c}{s}", .{ std.ascii.toLower(verb.active[0]), verb.active[1..] }), .value = action.target };
+            },
+        }
+    }
     const label = switch (state) {
         .active => return .{ .label = mcp_using_label, .value = words },
         .completed => return .{ .label = mcp_used_label, .value = words },
@@ -1983,6 +2105,10 @@ pub fn mcpRunWords(alloc: Allocator, call: ToolCall) Allocator.Error!?[]const u8
     return mcp_tool_words.guess(alloc, alias, "");
 }
 
+/// The words before the name of a tool fx doesn't have, while the model's
+/// call of it waits. Such a call fails, so its row ends as "Couldn't run".
+pub const unknown_tool_active_label = "Trying a tool fx doesn't have:";
+
 /// A tool row's status line: a bold label, then the value in tool text.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
     return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
@@ -2000,7 +2126,13 @@ pub fn bridgeCallRowLabel(outcome: types.BridgeCallOutcome) []const u8 {
 /// The status line of a call made through `fx mcp call` of the tool `words`
 /// names, once it ended, the same live and when a resume shows the row again.
 pub fn bridgeCallRowSummary(alloc: Allocator, words: []const u8, outcome: types.BridgeCallOutcome) Allocator.Error![]u8 {
-    return formatToolActionValue(alloc, bridgeCallRowLabel(outcome), words);
+    const state: McpCallState = switch (outcome) {
+        .completed => .completed,
+        .cancelled => .{ .ended = "Cancelled" },
+        .failed => .{ .ended = "Failed" },
+    };
+    const line = try mcpCallLine(alloc, state, words);
+    return formatToolActionValue(alloc, line.label, line.value);
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2025,17 +2157,47 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
     return try shownLabelValue(alloc, presentation.label_arg_kind, value);
 }
 
-/// `statusLabelValue` as a person's lines show it: a toolbox run or open of
-/// an MCP tool names the tool in words, from `mcp_tool` when a host named
-/// it, never by its alias, which `--json` targets keep. Lives in `alloc`.
-pub fn shownStatusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap, mcp_tool: ?types.McpToolName) Allocator.Error!?[]const u8 {
-    switch (presentation.label_arg_kind) {
-        .run, .open => if (tool_dispatch.presentationLabelValue(presentation, args)) |value| {
-            if (types.isMcpToolName(value)) return try mcp_tool_words.words(alloc, value, mcp_tool, "");
-        },
-        else => {},
+const ShownAction = struct {
+    presentation: tool_dispatch.CallPresentation,
+    value: ?[]const u8,
+};
+
+/// Resolve display words separately from the raw targets kept in JSON.
+pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *const tool_dispatch.Tool, args: std.json.ObjectMap, call: ToolCall) Allocator.Error!ShownAction {
+    const base = tool_dispatch.presentationForArgs(spec.*, args);
+    if (!toolbox.isCall(call.name)) return .{ .presentation = base, .value = try statusLabelValue(arena, base, args) };
+    const raw = tool_dispatch.presentationLabelValue(base, args);
+    if (base.label_arg_kind == .server) {
+        const server = std.mem.trim(u8, raw orelse "", " \t\r\n");
+        return .{ .presentation = base, .value = if (server.len == 0) null else try toolbox.serverTools(arena, server) };
     }
-    return statusLabelValue(alloc, presentation, args);
+    if (base.label_arg_kind == .run) {
+        if (raw) |alias| if (types.isMcpToolName(alias)) {
+            const words = try mcp_tool_words.words(arena, alias, call.mcp_tool, "");
+            const line = try mcpCallLine(arena, .active, words);
+            var live = base;
+            live.action_label = line.label;
+            return .{ .presentation = live, .value = line.value };
+        };
+    }
+    if (base.label_arg_kind != .open) return .{ .presentation = base, .value = try statusLabelValue(arena, base, args) };
+    const target = raw orelse return .{ .presentation = base, .value = null };
+    const kind = toolbox.openKind(args, toolbox.entryKind(call), registry);
+    if (kind == .mcp_server) {
+        var list = base;
+        list.action_label = "Listing";
+        list.completed_action_label = "Listed";
+        return .{ .presentation = list, .value = try toolbox.serverTools(arena, target) };
+    }
+    const value = if (kind == .skill)
+        try arena.print("skill {s}", .{target})
+    else if (types.isMcpToolName(target))
+        try mcp_tool_words.definition(arena, try mcp_tool_words.words(arena, target, call.mcp_tool, call.mcp_server_hint))
+    else if (kind == .tool)
+        try arena.print("{s} tool", .{target})
+    else
+        target;
+    return .{ .presentation = base, .value = value };
 }
 
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
@@ -2048,7 +2210,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     if (file_mutation_contract.isToolName(call.name)) {
         const spec = input.tool_registry.lookup(call.name) orelse
-            return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+            return alloc.print(unknown_tool_active_label ++ " {f}", .{text_utils.terminalSafe(call.name)});
         return alloc.print(
             "{s} {f}",
             .{ spec.action_label, text_utils.terminalSafe(input.display_target orelse spec.label_arg_default) },
@@ -2080,19 +2242,20 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
             return alloc.print("Searching {f}", .{text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args))});
         }
         if (try mcpRunWords(scratch, call)) |words| return formatMcpPlainAction(alloc, .active, words);
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        return alloc.print(unknown_tool_active_label ++ " {f}", .{text_utils.terminalSafe(call.name)});
     };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        return alloc.print("Trying {f} with arguments fx can't read", .{text_utils.terminalSafe(call.name)});
     };
 
-    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
+    const action = try shownAction(scratch, input.tool_registry, spec, args, call);
+    const presentation = action.presentation;
     if (spec.executor_kind == .web_search) {
         return alloc.print("{s} {f}", .{ presentation.action_label, text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args)) });
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        try shownStatusLabelValue(scratch, presentation, args, call.mcp_tool) orelse
+        action.value orelse
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
@@ -2248,7 +2411,7 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
         return try alloc.dupe(u8, call.name);
     };
     if (isCapturedCommandCall(registry, call, args)) {
-        const command = tool_args.optionalStringArg(args, "command") orelse
+        const command = capturedCommand(args) orelse
             return try alloc.dupe(u8, call.name);
         return formatRunCommandPermissionLabel(alloc, command);
     }
@@ -2259,11 +2422,19 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
             .{ call.name, spec.label_arg_default },
         );
     }
-    const value = tool_dispatch.toolLabelValue(spec.*, args) orelse return try alloc.dupe(u8, call.name);
+    // A monitor call that runs no command, such as a reminder, a list, or a
+    // stop, names what its row names (`monitor.presentation`), never a
+    // `command` it carries that the tool does not run.
+    const presentation = if (std.mem.eql(u8, call.name, "monitor"))
+        tool_dispatch.presentationForArgs(spec.*, args)
+    else
+        tool_dispatch.staticPresentation(spec.*);
+    const label_kind = presentation.label_arg_kind;
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return try alloc.dupe(u8, call.name);
 
-    if (spec.label_arg_kind == .command) {
+    if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
-        if (tool_args.optionalStringArg(args, "cwd")) |cwd| {
+        if (tool_args.nullablePlaceholderStringArg(args, "cwd")) |cwd| {
             return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
         }
         return alloc.print("{s} {s}{s}", .{ call.name, value, suffix });
@@ -2294,24 +2465,48 @@ fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchProgress) ![]u8 {
     var query_buf: [160]u8 = undefined;
-    return switch (progress) {
-        .query_started => |query| alloc.print(
-            "Searching {s}",
-            .{text_utils.clippedLabel(&query_buf, query, 120)},
-        ),
-        .results_received => |entry| alloc.print(
-            "Found {d} result{s} for {s}",
-            .{ entry.result_count, if (entry.result_count == 1) "" else "s", text_utils.clippedLabel(&query_buf, entry.query, 120) },
-        ),
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
     };
+    return formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&query_buf, query, web_search_progress_query_width));
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
     var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    return formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&url_buf, url, web_fetch_progress_url_width));
+}
+
+/// The columns of the query that a web search progress line shows.
+pub const web_search_progress_query_width: usize = 120;
+/// The columns of the address that a web fetch progress line shows, as
+/// `formatWebFetchProgressPlain` clips it.
+pub const web_fetch_progress_url_width: usize = 96;
+
+/// The line of `formatWebSearchProgressPlain` with `shown` in place of the
+/// query, for a caller that clips the query itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebSearchProgressShown(alloc: Allocator, progress: types.WebSearchProgress, shown: []const u8) ![]u8 {
     return switch (progress) {
-        .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
-        .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+        .query_started => alloc.print("Searching {s}", .{shown}),
+        .results_received => |entry| alloc.print(
+            "Found {d} result{s} for {s}",
+            .{ entry.result_count, if (entry.result_count == 1) "" else "s", shown },
+        ),
+    };
+}
+
+/// The line of `formatWebFetchProgressPlain` with `shown` in place of the
+/// address, for a caller that clips the address itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebFetchProgressShown(alloc: Allocator, progress: types.WebFetchProgress, shown: []const u8) ![]u8 {
+    return switch (progress) {
+        .fetching => alloc.print("Fetching {s}", .{shown}),
+        .converting => alloc.print("Converting {s}", .{shown}),
     };
 }
 
@@ -2370,9 +2565,16 @@ fn runCommandCompatibilitySource(
 ) !?RunCommandCompatibilitySource {
     const args = tool_args.parseToolArgsObject(alloc, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const matched = (try tool_dispatch.matchRunCommandCompatibility(registry, command)) orelse return null;
     return .{ .tool = matched.tool, .command = command };
+}
+
+/// The command a call that `isCapturedCommandCall` names runs, as its tool
+/// reads it: the shell drops a null placeholder such as "null" before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields), so such a call names none.
+fn capturedCommand(args: std.json.ObjectMap) ?[]const u8 {
+    return tool_args.nullablePlaceholderStringArg(args, "command");
 }
 
 /// Whether `call` runs a command, such as a shell `run`, which can start a
@@ -2391,7 +2593,9 @@ pub fn isCapturedCommandCall(
     if (tool.executor_kind == .run_command) return true;
     const expected = tool.captured_command_action orelse return false;
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
-    return std.mem.eql(u8, action, expected);
+    if (!std.mem.eql(u8, action, expected)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(args) != null;
+    return true;
 }
 
 fn matchesTestSkillInstall(command: []const u8) bool {
@@ -2455,6 +2659,29 @@ const custom_presentation_tool = blk: {
 };
 const custom_presentation_registry = tool_dispatch.Registry{ .tools = &.{custom_presentation_tool} };
 
+test "tool rows distinguish loading a search tool from searching messages" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const name: types.McpToolName = .{ .server = "slack", .tool = "slack_search_messages" };
+    const call: ToolCall = .{ .id = "lookup", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_slack_slack_search_messages\"}", .mcp_tool = name };
+    const load = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+    defer alloc.free(load);
+    try std.testing.expectEqualStrings("Loading Slack message search", load);
+    const run: ToolCall = .{ .id = "run", .name = "mcp_slack_slack_search_messages", .arguments_json = "{}", .mcp_tool = name };
+    const active = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = run });
+    defer alloc.free(active);
+    try std.testing.expectEqualStrings("Searching Slack messages", active);
+    const done = (try formatMcpCallPlainAction(alloc, registry, run, .completed)).?;
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("Searched Slack messages", done);
+    const failed = (try formatMcpCallPlainAction(alloc, registry, run, .{ .ended = "Failed" })).?;
+    defer alloc.free(failed);
+    try std.testing.expectEqualStrings("Couldn't search Slack messages", failed);
+    const cancelled = (try formatMcpCallPlainAction(alloc, registry, run, .{ .ended = "Cancelled" })).?;
+    defer alloc.free(cancelled);
+    try std.testing.expectEqualStrings("Cancelled searching Slack messages", cancelled);
+}
+
 test "an MCP tool's line names it by its server and name, never its alias" {
     const alloc = std.testing.allocator;
     const Case = struct { call: ToolCall, line: []const u8 };
@@ -2462,7 +2689,7 @@ test "an MCP tool's line names it by its server and name, never its alias" {
     const cases = [_]Case{
         .{ .call = .{ .id = "direct", .name = "mcp___n___echo", .arguments_json = "{}", .mcp_tool = named }, .line = "Using ünï to echo" },
         .{ .call = .{ .id = "run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .mcp_tool = named }, .line = "Using ünï to echo" },
-        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}", .mcp_tool = named }, .line = "Opening ünï to echo" },
+        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}", .mcp_tool = named }, .line = "Loading ünï echo tool" },
         // With no names, the alias names the tool only when it can be no
         // other one.
         .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
@@ -2470,9 +2697,9 @@ test "an MCP tool's line names it by its server and name, never its alias" {
         // A toolbox run or open names a tool fx gave the model, so an alias
         // that spells no server, as a unicode server's does, still never shows.
         .{ .call = .{ .id = "unicode-run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using an MCP tool" },
-        .{ .call = .{ .id = "unicode-open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening an MCP tool" },
+        .{ .call = .{ .id = "unicode-open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Loading an MCP tool" },
         // A name that is no alias fx gives keeps it.
-        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Working: mcp_lookup" },
+        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Trying a tool fx doesn't have: mcp_lookup" },
     };
     for (cases) |case| {
         const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.advertisement_set.registry, .call = case.call });
@@ -2490,7 +2717,7 @@ test "a name the model sent that fx does not know keeps it as typed" {
     const call: ToolCall = .{ .id = "unknown", .name = "mcp__x__y", .arguments_json = "{}" };
     const active = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
     defer alloc.free(active);
-    try std.testing.expectEqualStrings("Working: mcp__x__y", active);
+    try std.testing.expectEqualStrings("Trying a tool fx doesn't have: mcp__x__y", active);
     try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .completed) == null);
     try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .{ .ended = "Failed" }) == null);
     // A host that named it knows it runs an MCP tool.
@@ -2551,6 +2778,28 @@ test "tool presentation reads labels from the supplied registry" {
     defer alloc.free(label);
 
     try std.testing.expectEqualStrings("Inspecting registry metadata", label);
+}
+
+// ACP clips the label itself and writes its line with the `Shown` formatters,
+// so each must write what its `Plain` formatter writes, at its width.
+test "the web progress Shown formatters at their widths write the Plain lines" {
+    const alloc = std.testing.allocator;
+    const long = "https://example.com/docs/" ++ text_utils.repeat("page/", 40);
+    var label_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    for ([_]types.WebSearchProgress{ .{ .query_started = long }, .{ .results_received = .{ .query = long, .result_count = 3 } } }) |progress| {
+        const plain = try formatWebSearchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_search_progress_query_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
+    for ([_]types.WebFetchProgress{ .{ .fetching = long }, .{ .converting = long } }) |progress| {
+        const plain = try formatWebFetchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_fetch_progress_url_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
 }
 
 test "tool presentation formats plain web progress variants" {
@@ -2634,6 +2883,24 @@ test "run command activity projects line boundaries without changing other bytes
         defer alloc.free(activity.detail);
 
         try std.testing.expectEqualStrings(case.expected, activity.detail);
+    }
+}
+
+test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
+    const alloc = std.testing.allocator;
+    const wide = "\u{754c}";
+    const emoji = "\u{1f600}";
+    const Case = struct { query: []const u8, label: []const u8 };
+    inline for ([_]Case{
+        .{ .query = text_utils.repeat(wide, 61), .label = text_utils.repeat(wide, 52) ++ "..." },
+        .{ .query = text_utils.repeat(emoji, 61), .label = text_utils.repeat(emoji, 39) ++ "..." },
+    }) |case| {
+        const searching = try formatWebSearchProgressPlain(alloc, .{ .query_started = case.query });
+        defer alloc.free(searching);
+        try std.testing.expectEqualStrings("Searching " ++ case.label, searching);
+        const found = try formatWebSearchProgressPlain(alloc, .{ .results_received = .{ .query = case.query, .result_count = 2 } });
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings("Found 2 results for " ++ case.label, found);
     }
 }
 
@@ -2823,8 +3090,40 @@ test "tool presentation bounds a large multiline run command activity" {
     try std.testing.expect(std.mem.endsWith(u8, label, "..."));
 }
 
+test "a monitor call that runs no command never names a command in its permission label" {
+    const alloc = std.testing.allocator;
+    const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{test_builtin_tools.monitor} };
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"command\":\"rm -rf /tmp/x\",\"session_id\":\"shell-1\"}", .label = "monitor m1" },
+        .{ .arguments_json = "{\"action\":\"list\",\"command\":\"rm -rf /tmp/x\"}", .label = "monitor list" },
+        .{ .arguments_json = "{\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
+    };
+    for (cases) |case| {
+        const label = try formatPermissionLabel(alloc, registry, .{ .id = "m", .name = "monitor", .arguments_json = case.arguments_json });
+        defer alloc.free(label);
+        errdefer std.debug.print("{s} => {s}\n", .{ case.arguments_json, label });
+        try std.testing.expectEqualStrings(case.label, label);
+    }
+}
+
 test "tool presentation formats permission labels" {
     const alloc = std.testing.allocator;
+    // A null placeholder cwd names no folder, as the shell drops it before it
+    // runs. No built-in tool labels a call by its command here, so a test tool does.
+    const command_labeled = comptime blk: {
+        var tool = test_builtin_tools.shell;
+        tool.name = "command_labeled";
+        tool.label_arg_kind = .command;
+        tool.captured_command_action = null;
+        break :blk tool;
+    };
+    const null_cwd = try formatPermissionLabel(alloc, .{ .tools = &.{command_labeled} }, .{
+        .id = "null-cwd",
+        .name = "command_labeled",
+        .arguments_json = "{\"command\":\"ls\",\"cwd\":\"null\"}",
+    });
+    defer alloc.free(null_cwd);
+    try std.testing.expectEqualStrings("command_labeled ls", null_cwd);
     const cwd = try formatPermissionLabel(alloc, test_tool_registry, .{
         .id = "command",
         .name = "run_command",
@@ -2868,7 +3167,9 @@ test "tool presentation preserves plain action fallbacks" {
         .{ .call = .{ .id = "command", .name = "run_command", .arguments_json = "{\"command\":\"zig build\"}" }, .expected = "Running zig build" },
         .{ .call = .{ .id = "ask", .name = "ask_user_question", .arguments_json = "{}" }, .expected = "Asking " },
         .{ .call = .{ .id = "install", .name = "install_skill", .arguments_json = "{\"source\":\"vercel-labs/agent-skills\",\"skill\":\"workflow\"}" }, .expected = "Installing skill vercel-labs/agent-skills" },
-        .{ .call = .{ .id = "unknown", .name = "unknown_tool", .arguments_json = "{}" }, .expected = "Working: unknown_tool" },
+        .{ .call = .{ .id = "unknown", .name = "unknown_tool", .arguments_json = "{}" }, .expected = "Trying a tool fx doesn't have: unknown_tool" },
+        .{ .call = .{ .id = "escaped", .name = "frob\x1b[2Jnicate", .arguments_json = "{}" }, .expected = "Trying a tool fx doesn't have: frob\\x1b[2Jnicate" },
+        .{ .call = .{ .id = "bad-args", .name = "read_file", .arguments_json = "[1]" }, .expected = "Trying read_file with arguments fx can't read" },
     };
 
     for (cases) |case| {
@@ -2917,13 +3218,13 @@ test "a toolbox open or search reads as what it does, and its approval asks in t
         .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .expected = "Searching fixture's tools for echo" },
         // A server name with spaces around it reads as the name alone.
         .{ .arguments_json = "{\"search\":\"echo\",\"server\":\" fixture \"}", .expected = "Searching fixture's tools for echo" },
-        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .expected = "Listing fixture's tools" },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .expected = "Listing Fixture tools" },
         .{ .arguments_json = "{\"search\":\"  \"}", .expected = "Searching skills and tools" },
-        .{ .arguments_json = "{\"open\":\"demo-review\"}", .expected = "Opening demo-review" },
+        .{ .arguments_json = "{\"open\":\"demo-review\"}", .expected = "Loading demo-review" },
         // An open that names nothing never ends in a bare verb.
-        .{ .arguments_json = "{\"open\":\"\"}", .expected = "Opening a skill or tool" },
-        .{ .arguments_json = "{\"open\":\"   \"}", .expected = "Opening a skill or tool" },
-        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .expected = "Opening demo-review" },
+        .{ .arguments_json = "{\"open\":\"\"}", .expected = "Loading a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"   \"}", .expected = "Loading a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .expected = "Loading skill demo-review" },
         .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .expected = "Reading skill resource notes.md" },
     };
     for (cases) |case| {
@@ -3082,7 +3383,11 @@ test "a call acts on the session its presentation names, whatever session_id its
     const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
         .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
         .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
-        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"monitor-1\"}", .expected = "monitor-1" },
+        // The shell drops a null placeholder session_id, so the call names no session.
+        .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"null\"}", .expected = null },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\" NULL \"}", .expected = null },
+        // A monitor stop names its monitor by `id`, and the tool reads no `session_id`.
+        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}", .expected = null },
         // A run takes no session id, and a read acts on no session.
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"null\"}", .expected = null },
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"shell-1\"}", .expected = null },
@@ -3310,7 +3615,7 @@ fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMa
     alloc.free(detail);
 }
 
-test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+test "formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
     defer parsed.deinit();
     // Every allocation fails in turn, and nothing leaks.
@@ -3531,5 +3836,69 @@ test "formatShortSafeTarget names a fetch's URL without a password or a credenti
         });
         defer alloc.free(target);
         try std.testing.expectEqualStrings(case.shown, target);
+    }
+}
+
+test "tool requests use action labels with and without a target, without trailing dots" {
+    const cases = [_]struct {
+        tool: []const u8,
+        kind: ?types.ToolActivityKind = null,
+        bare: []const u8,
+        with_target: []const u8,
+    }{
+        .{ .tool = "edit_file", .bare = "Writing an edit", .with_target = "Writing an edit for" },
+        .{ .tool = "write_file", .bare = "Writing a file", .with_target = "Writing" },
+        .{ .tool = "shell", .bare = "Writing a command", .with_target = "Writing a command" },
+        .{ .tool = "run_command", .bare = "Writing a command", .with_target = "Writing a command" },
+        .{ .tool = "read_file", .bare = "Preparing to read", .with_target = "Preparing to read" },
+        .{ .tool = "grep_files", .bare = "Preparing to search", .with_target = "Preparing to search" },
+        .{ .tool = "glob_files", .bare = "Preparing to match", .with_target = "Preparing to match" },
+        .{ .tool = "web_fetch", .bare = "Preparing to fetch", .with_target = "Preparing to fetch" },
+        .{ .tool = "web_search", .bare = "Preparing a web search", .with_target = "Preparing a web search for" },
+        .{ .tool = "subagent", .bare = "Preparing a subagent request", .with_target = "Preparing a request for" },
+        .{ .tool = toolbox.tool_name, .bare = "Preparing a tool call", .with_target = "Preparing a tool call" },
+        .{ .tool = "ask_user_question", .bare = "Writing a question", .with_target = "Writing a question" },
+        .{ .tool = "monitor", .bare = "Preparing to monitor", .with_target = "Preparing to monitor" },
+        .{ .tool = "install_skill", .bare = "Preparing to install a skill", .with_target = "Preparing to install skill" },
+        .{ .tool = "vision", .bare = "Preparing to inspect", .with_target = "Preparing to inspect" },
+        .{ .tool = "read_tool_result", .bare = "Preparing to read output", .with_target = "Preparing to read" },
+        .{ .tool = "custom_unknown", .kind = null, .bare = "Preparing a tool call", .with_target = "Preparing a tool call" },
+        .{ .tool = "custom_mcp", .kind = .mcp, .bare = "Preparing to use", .with_target = "Preparing to use" },
+        .{ .tool = "custom_edit", .kind = .edit, .bare = "Writing an edit", .with_target = "Writing an edit for" },
+        .{ .tool = "custom_write", .kind = .write, .bare = "Writing a file", .with_target = "Writing" },
+        .{ .tool = "custom_subagent", .kind = .subagent, .bare = "Preparing a subagent request", .with_target = "Preparing a request for" },
+    };
+    for (cases) |case| {
+        const bare = pendingActionLabel(case.tool, case.kind, false, null);
+        const target = pendingActionLabelForTarget(bare, true);
+        try std.testing.expectEqualStrings(case.bare, bare);
+        try std.testing.expectEqualStrings(case.with_target, target);
+        try std.testing.expectEqualStrings(bare, pendingActionLabelForTarget(bare, false));
+        try std.testing.expect(!std.mem.startsWith(u8, bare, "Pending"));
+        try std.testing.expect(!std.mem.startsWith(u8, target, "Pending"));
+        try std.testing.expect(!std.mem.endsWith(u8, bare, "."));
+        try std.testing.expect(!std.mem.endsWith(u8, target, "."));
+        try std.testing.expect(!std.mem.endsWith(u8, bare, "…"));
+        try std.testing.expect(!std.mem.endsWith(u8, target, "…"));
+    }
+    try std.testing.expectEqualStrings("Searching", pendingActionLabel("exa_search", .read, true, "Searching"));
+    try std.testing.expectEqualStrings("Writing", pendingActionLabelForTarget("Writing", true));
+    try std.testing.expectEqualStrings("Reading", pendingActionLabelForTarget("Reading", false));
+
+    const toolbox_cases = [_]struct { active: []const u8, pending: []const u8 }{
+        .{ .active = "Opening", .pending = "Preparing to open" },
+        .{ .active = "Loading", .pending = "Preparing to open" },
+        .{ .active = "Reading skill resource", .pending = "Preparing to read skill resource" },
+        .{ .active = mcp_using_label, .pending = "Preparing to use" },
+        .{ .active = "Running", .pending = "Preparing to run" },
+        .{ .active = "Listing", .pending = "Preparing to list" },
+        .{ .active = "Searching", .pending = "Preparing to search" },
+        .{ .active = "Other", .pending = "Preparing a tool call" },
+    };
+    for (toolbox_cases) |case| {
+        const got = pendingToolboxActionLabel(case.active);
+        try std.testing.expectEqualStrings(case.pending, got);
+        try std.testing.expect(!std.mem.startsWith(u8, got, "Pending"));
+        try std.testing.expect(!std.mem.endsWith(u8, got, "."));
     }
 }

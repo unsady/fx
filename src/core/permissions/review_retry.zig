@@ -20,9 +20,9 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const types = @import("../shared/types.zig");
 
 /// How long one review tries again after its first failure.
-pub const default_budget_ms: u64 = 2 * 60 * 1_000;
+const default_budget_ms: u64 = 2 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
-pub const min_test_budget_ms: u64 = 100;
+const min_test_budget_ms: u64 = 100;
 
 /// Returns `default_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_budget_ms` to the default.
@@ -31,6 +31,45 @@ pub fn budgetFromValue(value: ?[]const u8) u64 {
     const parsed = std.fmt.parseInt(u64, text, 10) catch return default_budget_ms;
     if (parsed < min_test_budget_ms or parsed > default_budget_ms) return default_budget_ms;
     return parsed;
+}
+
+/// Bytes kept of AI Gateway's reason for a refused send.
+const max_gateway_reason_bytes: usize = 160;
+
+/// AI Gateway's reason for a refused send, as chat errors word it, such as
+/// `User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)`. The
+/// reviewer masks the key and makes the text terminal-safe before `init`.
+/// Held inline, so a failure and the attempt log copy it without allocating.
+pub const GatewayReason = struct {
+    buf: [max_gateway_reason_bytes]u8 = undefined,
+    len: u8 = 0,
+
+    /// Keeps the start of `value` that fits, never ending inside a UTF-8
+    /// sequence.
+    pub fn init(value: []const u8) GatewayReason {
+        var end = @min(value.len, max_gateway_reason_bytes);
+        if (end < value.len) {
+            while (end > 0 and value[end] & 0xC0 == 0x80) end -= 1;
+        }
+        var reason: GatewayReason = .{ .len = @intCast(end) };
+        @memcpy(reason.buf[0..end], value[0..end]);
+        return reason;
+    }
+
+    pub fn text(self: *const GatewayReason) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+test "a gateway reason keeps whole characters within its bound" {
+    try std.testing.expectEqualStrings("HTTP 402 · quota", GatewayReason.init("HTTP 402 · quota").text());
+    var long: [max_gateway_reason_bytes + 8]u8 = @splat('a');
+    // A two-byte character across the bound is left out whole.
+    @memcpy(long[max_gateway_reason_bytes - 1 ..][0..2], "·");
+    const kept = GatewayReason.init(&long);
+    try std.testing.expectEqual(max_gateway_reason_bytes - 1, kept.text().len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept.text()));
+    try std.testing.expectEqualStrings("", (GatewayReason{}).text());
 }
 
 /// Why one review send failed. `kind` decides whether the review tries
@@ -48,6 +87,8 @@ pub const Failure = struct {
     /// The provider's own waits before each send again, which also cap the
     /// sends (`recovery.Failure.resend_waits_ms`). Static data.
     resend_waits_ms: ?[]const u32 = null,
+    /// AI Gateway's reason for a refused send, such as a spent budget.
+    gateway_reason: GatewayReason = .{},
 
     pub const Kind = enum {
         /// No path to the server; nothing was sent.

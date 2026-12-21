@@ -17,11 +17,11 @@ var inflate_mutex: std.Io.Mutex = .init;
 var total_inflations: std.atomic.Value(u32) = .init(0);
 
 /// Number of distinct cold blobs inflated in this process so far.
-pub fn inflationCount() u32 {
+fn inflationCount() u32 {
     return total_inflations.load(.acquire);
 }
 
-pub fn LazyBlob(
+fn LazyBlob(
     comptime name: []const u8,
     comptime compressed: []const u8,
     comptime raw_len: usize,
@@ -37,7 +37,7 @@ pub fn LazyBlob(
     };
 }
 
-pub fn LazyPack(
+fn LazyPack(
     comptime name: []const u8,
     comptime compressed: []const u8,
     comptime raw_len: usize,
@@ -100,8 +100,6 @@ pub const review_policy = LazyBlob(
     cold_blobs.review_policy_compressed,
     cold_blobs.review_policy_raw_len,
 );
-
-pub const review_policy_marker_index: usize = cold_blobs.review_policy_marker_index;
 
 pub const bring_back = LazyBlob(
     "bring_back",

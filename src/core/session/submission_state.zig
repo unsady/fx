@@ -7,6 +7,7 @@ const std = @import("std");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
+const turn_clock = @import("../output/turn_clock.zig");
 const Wait = @import("../wait/wait.zig").Wait;
 
 pub const PendingPhase = enum {
@@ -30,6 +31,10 @@ pub const PendingPromptDraft = struct {
     prompt: []u8,
     images: []types.ImageAttachment,
     skill_display_spans: []worker_runtime.SkillDisplaySpan,
+    /// The id of the prompt's `input_accepted` line in the session log, written when the prompt left the composer
+    /// (`WorkerRuntime.acceptUserInput`), or null when the session keeps no log. The draft holds it until the
+    /// worker takes the prompt with it, and withdraws it if the prompt leaves first.
+    input_id: ?u64 = null,
 
     pub fn deinit(self: PendingPromptDraft, alloc: std.mem.Allocator) void {
         alloc.free(self.prompt);
@@ -46,10 +51,16 @@ pub const PendingSubmission = struct {
     /// When the prompt began to wait for its skill refresh, on the awake
     /// clock; null until it waits.
     skill_refresh_wait_started_ms: ?i64 = null,
-    /// What the prompt waits for now, which the activity row names. Cleared
-    /// when it leaves a state that shows itself, so its next wait starts
-    /// then.
+    /// When the prompt began to wait for an MCP config reload, on the awake
+    /// clock, or for its skill refresh before it, since the two waits share
+    /// one limit; null until it waits.
+    mcp_reload_wait_started_ms: ?i64 = null,
+    /// The setup step the prompt waits for now. Cleared when it leaves a
+    /// state that shows itself, so its next wait starts then. The activity
+    /// row names no step: it says Working on `clock`.
     wait: ?Wait = null,
+    /// The activity row's clock, from the prompt's Enter (`startClock`).
+    clock: ?turn_clock.PromptClock = null,
 
     pub fn init(draft: PendingPromptDraft) PendingSubmission {
         std.debug.assert(draft.turn_id != 0);
@@ -65,6 +76,25 @@ pub const PendingSubmission = struct {
     /// the hook check's working line.
     pub fn showsOwnState(self: PendingSubmission) bool {
         return self.phase == .awaiting_auth or self.phase == .awaiting_hook_check;
+    }
+
+    /// Whether the person signs in for the prompt, the one wait on the person
+    /// that holds its clock still. A hook check is fx's own work and counts.
+    pub fn waitsOnPerson(self: PendingSubmission) bool {
+        return self.phase == .awaiting_auth;
+    }
+
+    /// Starts the activity row's clock at the prompt's Enter, or when a held
+    /// prompt takes the waiting place.
+    pub fn startClock(self: *PendingSubmission, now_ms: i64) void {
+        self.clock = .start(self.draft.turn_id, now_ms);
+    }
+
+    /// Holds the clock still while the person signs in, and lets it go on
+    /// from where it stopped after. Call whenever the phase may have changed.
+    pub fn syncClock(self: *PendingSubmission, now_ms: i64) void {
+        const clock = self.clock orelse return;
+        self.clock = clock.synced(self.waitsOnPerson(), now_ms);
     }
 
     pub fn ownsTurnStartHold(self: PendingSubmission) bool {
@@ -94,6 +124,13 @@ pub const PendingSkillRefresh = enum {
     current,
 };
 
+/// Whether a reload of a changed MCP config still runs before a waiting
+/// prompt's turn.
+pub const PendingMcpReload = enum {
+    pending,
+    current,
+};
+
 /// How long a prompt waits for the skill refresh it asked for. A prompt
 /// holds the turn start while it waits, so a refresh that never finishes
 /// would hold every turn behind it (R2.3).
@@ -114,11 +151,33 @@ test "a prompt waits for its skill refresh only until the limit" {
     try std.testing.expect(waitsForSkillRefresh(1_000, 500));
 }
 
+/// How long a prompt waits for the reload of a changed MCP config, as long
+/// as it waits for a skill refresh, and counted from the start of that wait
+/// when there was one, so a prompt waits no longer for both. The reload
+/// reads the config off the terminal's thread and waits on each mod pin
+/// another fx holds, so a busy pin would otherwise hold the turn too (R2.3).
+pub const mcp_reload_wait_ms: i64 = skill_refresh_wait_ms;
+
+/// Whether a prompt that began to wait for an MCP reload at `started_ms`
+/// still waits at `now_ms`. After that it goes with the servers fx has.
+pub fn waitsForMcpReload(started_ms: i64, now_ms: i64) bool {
+    return now_ms - started_ms < mcp_reload_wait_ms;
+}
+
+test "a prompt waits for an MCP reload only until the limit, as long as for a skill refresh" {
+    try std.testing.expectEqual(skill_refresh_wait_ms, mcp_reload_wait_ms);
+    try std.testing.expect(waitsForMcpReload(1_000, 1_000));
+    try std.testing.expect(waitsForMcpReload(1_000, 1_000 + mcp_reload_wait_ms - 1));
+    try std.testing.expect(!waitsForMcpReload(1_000, 1_000 + mcp_reload_wait_ms));
+    try std.testing.expect(waitsForMcpReload(1_000, 500));
+}
+
 /// What the launch prompt does on a loop turn after the first frame. Pure.
-pub const LaunchPromptStep = enum {
+const LaunchPromptStep = enum {
     submit,
-    /// The picker asks where the launch's session works (D112): the prompt
-    /// waits for the person to open that session.
+    /// A menu holds the composer as its search box, such as the picker that
+    /// asks where the launch's session works (D112), or a menu the person
+    /// opened over it: the prompt waits until no menu does.
     wait,
     /// The picker closed and opened none, or opened another session: the
     /// prompt goes to the composer, unsent, so nothing runs that the person
@@ -126,20 +185,21 @@ pub const LaunchPromptStep = enum {
     to_composer,
 };
 
-pub fn launchPromptStep(waits_for_pick: bool, picker_open: bool) LaunchPromptStep {
-    if (!waits_for_pick) return .submit;
-    return if (picker_open) .wait else .to_composer;
+pub fn launchPromptStep(waits_for_pick: bool, menu_holds_composer: bool) LaunchPromptStep {
+    if (menu_holds_composer) return .wait;
+    return if (waits_for_pick) .to_composer else .submit;
 }
 
-test "a launch prompt waits for the picker's open, and goes to the composer when it opens none (D112)" {
+test "a launch prompt waits while a menu holds the composer, and goes to the composer when the picker opened none (D112)" {
     try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, false));
-    try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, true));
+    // A menu's search is the composer, so no prompt is typed into it or sent from it.
+    try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(false, true));
     try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(true, true));
     try std.testing.expectEqual(LaunchPromptStep.to_composer, launchPromptStep(true, false));
 }
 
 /// A session id the launch prompt is for, kept without an allocation.
-pub const LaunchSession = struct {
+const LaunchSession = struct {
     const max_bytes = 256;
     buf: [max_bytes]u8 = undefined,
     len: usize = 0,
@@ -187,7 +247,7 @@ pub const Composer = enum {
 };
 
 /// What Enter does while a prompt waits to start.
-pub const PendingEnter = enum {
+const PendingEnter = enum {
     /// A command that starts no turn runs at once, whatever the prompt waits for (R2.1).
     run_local_command,
     /// An empty Enter on a prompt held for a sign-in tries the sign-in again.
@@ -237,12 +297,16 @@ pub const State = struct {
     /// The prompt from `fx "<prompt>"`, sent once the first frame is on
     /// screen. Owned by the app allocator.
     launch_prompt: ?[]u8 = null,
-    /// The launch's session works in another folder, so its prompt waits
-    /// for the picker (D112).
+    /// The prompt waits (D112): for the picker while it shows, then in the
+    /// composer, unsent, of a session the launch did not name.
     launch_prompt_waits: bool = false,
     /// The session the waiting launch prompt is for. Only that session
     /// gets it; another the person opens gets it in its composer, unsent.
     launch_prompt_session: LaunchSession = .{},
+    /// Whether the launch prompt has a session of its own: the new one a
+    /// plain launch opens, or the one the launch names. A bare `fx --resume`
+    /// names none (D112). Set once at launch; a picker never changes it.
+    launch_prompt_has_session: bool = true,
     retry_after_auth: bool = false,
     compaction_pending: bool = false,
     /// Identity only; auth retains its existing pending execution flag.
@@ -254,6 +318,16 @@ pub const State = struct {
         const pending = self.pending orelse return null;
         if (pending.showsOwnState()) return null;
         return pending.wait;
+    }
+
+    /// What the activity row shows for the waiting prompt while no turn runs:
+    /// nothing with no prompt, nothing of its own while the prompt shows its
+    /// own state (a sign-in, a hook check), or Working on the prompt's clock.
+    pub fn row(self: *const State) PromptRow {
+        const pending = self.pending orelse return .none;
+        if (pending.showsOwnState()) return .own_state;
+        const clock = pending.clock orelse return .own_state;
+        return .{ .clock = clock.marks };
     }
 
     /// Frees the held prompts' memory and leaves their image snapshot files; the caller decides who owns those.
@@ -289,6 +363,68 @@ pub const State = struct {
         snapshot.waits_for_boundary = true;
     }
 };
+
+/// What the activity row shows for an agent's waiting prompt (`State.row`).
+pub const PromptRow = union(enum) {
+    /// No prompt waits.
+    none,
+    /// Something shows its own state in the row's place: the prompt's
+    /// sign-in or hook check, or a running turn (`agents.waitingRowOf`).
+    own_state,
+    /// Working, on the prompt's clock from Enter.
+    clock: turn_clock.Marks,
+
+    /// The waiting row's clock: the prompt's, or, with no prompt at all, the
+    /// clock of a provider or team switch the person started that still
+    /// prepares (`switch_started_ms`), so the switch's time never joins a
+    /// later prompt's. A prompt that shows its own state gets no row.
+    pub fn clockOr(self: PromptRow, switch_started_ms: ?i64) ?turn_clock.Marks {
+        return switch (self) {
+            .clock => |marks| marks,
+            .own_state => null,
+            .none => if (switch_started_ms) |started| .{ .started_ms = started } else null,
+        };
+    }
+};
+
+test "a waiting prompt's clock runs from Enter through fx's own setup and holds still only while the person signs in" {
+    var state: State = .{ .pending = PendingSubmission.init(.{ .turn_id = 4, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }) };
+    try std.testing.expectEqual(PromptRow.own_state, state.row());
+    state.pending.?.startClock(1_000);
+    try std.testing.expectEqual(PromptRow{ .clock = .{ .started_ms = 1_000 } }, state.row());
+
+    // A hook check shows its own line, and its time still counts.
+    state.pending.?.phase = .awaiting_hook_check;
+    state.pending.?.syncClock(2_000);
+    try std.testing.expectEqual(PromptRow.own_state, state.row());
+    state.pending.?.phase = .adopted;
+    state.pending.?.syncClock(4_000);
+    try std.testing.expectEqual(PromptRow{ .clock = .{ .started_ms = 1_000 } }, state.row());
+
+    // The person signs in from 4 s to 9 s: that time is left out.
+    state.pending.?.phase = .awaiting_auth;
+    state.pending.?.syncClock(4_000);
+    try std.testing.expectEqual(PromptRow.own_state, state.row());
+    state.pending.?.syncClock(7_000);
+    state.pending.?.phase = .adopted;
+    state.pending.?.syncClock(9_000);
+    try std.testing.expectEqual(PromptRow{ .clock = .{ .started_ms = 6_000 } }, state.row());
+    try std.testing.expectEqual(@as(u64, 4), state.pending.?.clock.?.turn_id);
+
+    state.pending = null;
+    try std.testing.expectEqual(PromptRow.none, state.row());
+}
+
+test "a switch's own clock shows only while no prompt waits, so its time never joins a prompt's" {
+    const prompt: PromptRow = .{ .clock = .{ .started_ms = 9_000 } };
+    const none: PromptRow = .none;
+    const own_state: PromptRow = .own_state;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 9_000 }), prompt.clockOr(2_000));
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 2_000 }), none.clockOr(2_000));
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), none.clockOr(null));
+    // A prompt that shows its sign-in keeps the row for that, with no switch clock under it.
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), own_state.clockOr(2_000));
+}
 
 test "a prompt that waits for a sign-in or a hook check publishes no wait, since those show their own state" {
     var state: State = .{ .pending = PendingSubmission.init(.{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }) };

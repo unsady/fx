@@ -210,13 +210,112 @@ class FirstFrameTests(unittest.TestCase):
                 subprocess.Popen = orig_popen
 
 
+class RunOnceStartFailureTests(unittest.TestCase):
+    def test_a_binary_that_cannot_run_leaves_no_open_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = pathlib.Path(tmp) / "not-executable"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            before = len(os.listdir("/dev/fd"))
+            with self.assertRaises(PermissionError):
+                first_frame.run_once(str(binary), tmp, os.environ.copy(), window_s=0.05, marker="READY", rows=24, cols=80)
+            self.assertEqual(len(os.listdir("/dev/fd")), before)
+
+
+class RunOnceInterruptTests(unittest.TestCase):
+    def test_an_interrupt_kills_and_reaps_an_fx_that_ignores_hangup(self) -> None:
+        # Closing the terminal sends SIGHUP, so Ctrl+C also kills and reaps an
+        # fx that ignores it and runs in its own session.
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = pathlib.Path(tmp) / "ignores-hangup"
+            binary.write_text(
+                f"#!{sys.executable}\n"
+                "import signal, time\n"
+                "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+                "print('READY', flush=True)\n"
+                "time.sleep(600)\n"
+            )
+            binary.chmod(0o755)
+            real_popen, real_select = subprocess.Popen, select.select
+            spawned: list[subprocess.Popen] = []
+
+            def recording_popen(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                return proc
+
+            def interrupt_once_fx_is_ready(readers, writers, errors, timeout):
+                seen = b""
+                while b"READY" not in seen:
+                    real_select(readers, [], [], READY_DEADLINE_S)
+                    seen += os.read(readers[0], 4096)
+                raise KeyboardInterrupt()
+
+            try:
+                with mock.patch.object(subprocess, "Popen", recording_popen), mock.patch.object(select, "select", interrupt_once_fx_is_ready):
+                    with self.assertRaises(KeyboardInterrupt):
+                        first_frame.run_once(str(binary), tmp, os.environ.copy(), window_s=60, marker="READY", rows=24, cols=80)
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0].returncode, -signal.SIGKILL)
+            finally:
+                for proc in spawned:
+                    if proc.returncode is None:
+                        proc.kill()
+                        proc.wait()
+
+
+SCRIPT_PATH = pathlib.Path(__file__).with_name("first_frame.py")
+
+
+class FirstFrameUsageTests(unittest.TestCase):
+    def test_flags_out_of_range_are_usage_errors(self) -> None:
+        # `--window inf` or `nan` would never send Ctrl+D, so run_once would
+        # wait forever.
+        cases = (
+            ("--window", "inf"),
+            ("--window", "nan"),
+            ("--window", "-1"),
+            ("--runs", "0"),
+            ("--warmup", "-1"),
+            ("--rows", "0"),
+            ("--cols", "0"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_binary = str(pathlib.Path(tmp) / "missing-fx")
+            for flag, value in cases:
+                with self.subTest(flag=flag, value=value):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), "--binary", missing_binary, flag, value],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(f"error: {flag} must", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_the_smallest_valid_flags_pass_the_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_binary = str(pathlib.Path(tmp) / "missing-fx")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--binary", missing_binary, "--window", "0", "--runs", "1", "--warmup", "0", "--rows", "1", "--cols", "1"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("error: not executable", result.stderr)
+
+
 def exited_unreaped_child() -> subprocess.Popen:
     """A child that has exited and is not reaped yet: a zombie."""
     child = subprocess.Popen(["true"])
     deadline = time.monotonic() + 10
     while process_state.process_state(child.pid) != "Z" and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert process_state.process_state(child.pid) == "Z", "the child did not become a zombie"
+    if process_state.process_state(child.pid) != "Z":
+        raise AssertionError("the child did not become a zombie")
     return child
 
 
@@ -238,9 +337,9 @@ def first_signal_check_passes():
 
 
 class PollProcessGoneTests(unittest.TestCase):
-    # The deep review of #5000: os.kill(pid, 0) alone took a zombie for a
-    # running process, so under a subreaper that reaps late the poll waited
-    # out its deadline for a grandchild that had exited.
+    # os.kill(pid, 0) alone takes a zombie for a running process, so under a
+    # subreaper that reaps late the poll would wait out its deadline for a
+    # grandchild that has exited.
 
     def test_a_child_that_exited_and_is_not_reaped_is_gone(self) -> None:
         child = exited_unreaped_child()
@@ -259,6 +358,15 @@ class PollProcessGoneTests(unittest.TestCase):
 
     def test_this_process_is_not_gone(self) -> None:
         self.assertFalse(poll_process_gone(os.getpid(), deadline_s=0.2))
+
+    def test_a_process_that_its_reaper_takes_is_gone(self) -> None:
+        # /proc shows a zombie as dead ("X") while its reaper takes it, and
+        # running() must not take that for a process that still runs.
+        from unittest import mock
+
+        for state in ("X", "x"):
+            with self.subTest(state=state), mock.patch.object(os, "kill"), mock.patch.object(process_state, "process_state", return_value=state):
+                self.assertFalse(process_state.running(12345))
 
 
 class ProcessStateWithoutProcTests(unittest.TestCase):
@@ -287,9 +395,9 @@ class ProcessStateWithoutProcTests(unittest.TestCase):
             self.assertIsNone(process_state.process_state(child.pid))
 
     def test_a_process_that_proc_hides_or_another_user_owns_is_running(self) -> None:
-        # The deep review of #5022: a /proc record that refuses to be read
-        # (hidepid=1) raised PermissionError, and so did os.kill(pid, 0) for
-        # another user's pid, which is there.
+        # A /proc record that refuses to be read (hidepid=1) raises
+        # PermissionError, and so does os.kill(pid, 0) for another user's pid,
+        # which is there.
         from unittest import mock
 
         real_exists, real_read_text = pathlib.Path.exists, pathlib.Path.read_text
@@ -311,7 +419,7 @@ class ProcessStateWithoutProcTests(unittest.TestCase):
                 self.assertTrue(process_state.running(12345))
 
     def test_a_live_process_whose_state_cannot_be_read_is_running(self) -> None:
-        # The #5017 gate: a hidden pid, or a `ps` that prints nothing for a
+        # A hidden pid, or a `ps` that prints nothing for a
         # process that runs, is not a process that stopped.
         from unittest import mock
 

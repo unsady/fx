@@ -43,7 +43,7 @@ pub const Wire = struct {
 };
 
 /// A host's id for a turn, kept in place so copying a journal copies it.
-pub const TurnId = struct {
+const TurnId = struct {
     bytes: [journal.max_turn_id_bytes]u8 = undefined,
     len: u8 = 0,
 
@@ -1070,7 +1070,8 @@ pub fn rerunCalls(
         const replacement = try persistedResult(alloc, call, outcome);
         types.freePersistedToolResult(alloc, result.*);
         result.* = replacement;
-        if (observer) |sink| sink.emit(.{ .tool_result = .{ .call = call, .output = replacement.output, .status = replacement.status } });
+        // A rerun on resume runs no PostToolUse hook, so its output is the tool's own.
+        if (observer) |sink| sink.emit(.{ .tool_result = .{ .call = call, .output = replacement.output, .status = replacement.status, .hook_replaced = false } });
         reran += 1;
         debug_trace.logf("session", "event=libfx_resume_rerun call={s} tool={s} status={s}", .{ call.id, call.name, @tagName(replacement.status) });
     }

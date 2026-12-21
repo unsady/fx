@@ -5,6 +5,11 @@
 //! the list from here: a command's environment map through `apply`, and an
 //! interactive terminal's shell, which a helper process starts, through the
 //! startup text that `shell_resolver.buildBootstrap` writes from `variables`.
+//! Each one says through `Tell` whether the program learns where it runs.
+//!
+//! It also decides which of fx's variables a program loses when the
+//! `remove_env_secrets` experiment is on (`secretVerdict`, `removeSecrets`).
+//! The caller hands in the rule (`Secrets`).
 //!
 //! Outside code imports only this file, and this file imports only `std`
 //! (`scripts/check-child-env-boundary.sh`).
@@ -67,12 +72,27 @@ pub const Identity = struct {
     }
 };
 
+/// What a program learns about where it runs. Without `identity`, the
+/// variables that say it, `FX_SESSION_ID`, `FX_AGENT`, `FX_PARENT_SESSION_ID`,
+/// and `FX_BIN`, are removed, so a value inherited from an outer fx never
+/// passes through either, and fx sets neither `FX_SOCKET` nor `FX_TOKEN`: a
+/// command that the bridge registered gets its access only under the older
+/// names (`givenBridgeNames`), and a person's own values of the new names
+/// pass through as they would without fx (`ownedBridgeNames`). fx removes
+/// them only when they hold an outer fx's access (`holdsAccess`).
+/// The caller decides, from the `child_cooperation` experiment
+/// (`src/core/config/experiments.zig`); this file imports only `std`, so it
+/// cannot read it.
+pub const Tell = struct {
+    identity: bool,
+};
+
 /// One variable fx gives a program. A value replaces any value the program
 /// would inherit from fx's own environment; a null value removes the
 /// inherited one, so an outer fx's value never passes through. With
 /// `keep_inherited`, fx has no value of its own and leaves the inherited
 /// one, whatever it is.
-pub const Variable = struct {
+const Variable = struct {
     name: []const u8,
     value: ?[]const u8,
     keep_inherited: bool = false,
@@ -83,41 +103,93 @@ pub const session_id_name = "FX_SESSION_ID";
 /// The variable that holds `Identity.agent`.
 pub const agent_name = "FX_AGENT";
 /// The variable that holds `Identity.parent_session_id`. fx never reads it.
-pub const parent_session_id_name = "FX_PARENT_SESSION_ID";
+const parent_session_id_name = "FX_PARENT_SESSION_ID";
 /// The variable that holds `Identity.executable`. fx never reads it.
-pub const executable_name = "FX_BIN";
-/// The variables that hold a command's access to its chat through the `fx mcp
-/// call` bridge: the socket and the command's own token. Only a command that
-/// the bridge registered gets them, from `tool_bridge` `Registration.environment`,
-/// set after `apply`. Every other program loses the ones it would inherit, so
-/// a program of an fx that an outer fx's command started never reaches the
-/// outer chat as that command.
-pub const bridge_socket_name = "FX_MCP_CALL_SOCKET";
-pub const bridge_token_name = "FX_MCP_CALL_TOKEN";
+const executable_name = "FX_BIN";
+/// The two variables that hold a command's access to its chat through the
+/// bridge (`tool_bridge`): the socket's path and the command's own token.
+const BridgeNames = struct {
+    socket: []const u8,
+    token: []const u8,
+};
+
+/// The names of a command's access, in the order a client reads them:
+/// `FX_SOCKET` and `FX_TOKEN`, then `FX_MCP_CALL_SOCKET` and
+/// `FX_MCP_CALL_TOKEN`, the names `fx mcp call` read before them, which fx
+/// still sets so a client that reads only those keeps working. Only a
+/// command that the bridge registered gets them, from `tool_bridge`
+/// `Registration.environment`, set after `apply`. Every other program loses
+/// the ones it would inherit, so a program of an fx that an outer fx's
+/// command started never reaches the outer chat as that command.
+pub const bridge_names = [_]BridgeNames{
+    .{ .socket = socket_name, .token = token_name },
+    .{ .socket = mcp_call_socket_name, .token = mcp_call_token_name },
+};
+/// The variable that holds the bridge socket's path.
+pub const socket_name = "FX_SOCKET";
+/// The variable that holds the command's own token for the bridge.
+pub const token_name = "FX_TOKEN";
+/// The variable `fx mcp call` read the socket's path from before `FX_SOCKET`.
+pub const mcp_call_socket_name = "FX_MCP_CALL_SOCKET";
+/// The variable `fx mcp call` read the token from before `FX_TOKEN`.
+pub const mcp_call_token_name = "FX_MCP_CALL_TOKEN";
+
+/// Every name of `bridge_names`, each socket before its token.
+pub const bridge_variable_names: [bridge_names.len * 2][]const u8 = names: {
+    var names: [bridge_names.len * 2][]const u8 = undefined;
+    for (bridge_names, 0..) |pair, index| {
+        names[2 * index] = pair.socket;
+        names[2 * index + 1] = pair.token;
+    }
+    break :names names;
+};
+
+/// The names under which a registered command gets its access, the end of
+/// `bridge_names`: the older names always, and `FX_SOCKET` and `FX_TOKEN`
+/// too while it learns where it runs (`Tell.identity`).
+pub fn givenBridgeNames(tell: Tell) []const BridgeNames {
+    return if (tell.identity) &bridge_names else bridge_names[1..];
+}
+
+/// The bridge's names that fx owns in the programs it starts, the end of
+/// `bridge_variable_names`: the names of `givenBridgeNames`. Every program
+/// loses the ones it would inherit, so an outer fx's access never passes
+/// through. While the experiment is off, fx owns only the older names, and
+/// removes `FX_SOCKET` and `FX_TOKEN` only when they hold an outer fx's
+/// access (`holdsAccess`).
+fn ownedBridgeNames(tell: Tell) []const []const u8 {
+    return bridge_variable_names[bridge_variable_names.len - 2 * givenBridgeNames(tell).len ..];
+}
 
 /// The variable that holds `Identity.terminal_light`, as "foreground;
 /// background" palette numbers, the form vim, bat, delta, and fx read.
-pub const colorfgbg_name = "COLORFGBG";
+const colorfgbg_name = "COLORFGBG";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
-pub fn variables(identity: Identity) [8]Variable {
+pub fn variables(identity: Identity, tell: Tell) [6 + bridge_variable_names.len]Variable {
+    const told: Identity = if (tell.identity) identity else .{};
     return .{
         // Tells a program that fx's agent started it. fx reads the same name to
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
         .{ .name = "AI_AGENT", .value = "fx" },
-        .{ .name = session_id_name, .value = nonEmpty(identity.session_id) },
-        .{ .name = agent_name, .value = nonEmpty(identity.agent) },
-        .{ .name = parent_session_id_name, .value = nonEmpty(identity.parent_session_id) },
-        .{ .name = executable_name, .value = nonEmpty(identity.executable) },
+        .{ .name = session_id_name, .value = nonEmpty(told.session_id) },
+        .{ .name = agent_name, .value = nonEmpty(told.agent) },
+        .{ .name = parent_session_id_name, .value = nonEmpty(told.parent_session_id) },
+        .{ .name = executable_name, .value = nonEmpty(told.executable) },
         // Tells a program whether the terminal is light or dark: white text on
         // black for dark, black on white for light.
         if (identity.terminal_light) |light|
             .{ .name = colorfgbg_name, .value = if (light) "0;15" else "15;0" }
         else
             .{ .name = colorfgbg_name, .value = null, .keep_inherited = true },
-        .{ .name = bridge_socket_name, .value = null },
-        .{ .name = bridge_token_name, .value = null },
+        // fx owns the new names only while the experiment is on
+        // (`ownedBridgeNames`); `apply` also removes them when they hold an
+        // outer fx's access (`holdsAccess`).
+        .{ .name = bridge_variable_names[0], .value = null, .keep_inherited = !tell.identity },
+        .{ .name = bridge_variable_names[1], .value = null, .keep_inherited = !tell.identity },
+        .{ .name = bridge_variable_names[2], .value = null },
+        .{ .name = bridge_variable_names[3], .value = null },
     };
 }
 
@@ -132,9 +204,12 @@ pub fn sessionTarget(alloc: std.mem.Allocator, identity: Identity) error{ OutOfM
     return try std.mem.concat(alloc, u8, &.{ session_id, "/", agent });
 }
 
-/// Sets or removes every variable of `variables(identity)` in `environment`.
-pub fn apply(environment: *std.process.Environ.Map, identity: Identity) std.mem.Allocator.Error!void {
-    for (variables(identity)) |variable| {
+/// Sets or removes every variable of `variables(identity, tell)` in
+/// `environment`, after it loses every bridge name that holds fx's access
+/// (`removeBridgeNames`).
+pub fn apply(environment: *std.process.Environ.Map, identity: Identity, tell: Tell) std.mem.Allocator.Error!void {
+    removeBridgeNames(environment, tell);
+    for (variables(identity, tell)) |variable| {
         if (variable.keep_inherited) continue;
         if (variable.value) |value| {
             try environment.put(variable.name, value);
@@ -144,18 +219,156 @@ pub fn apply(environment: *std.process.Environ.Map, identity: Identity) std.mem.
     }
 }
 
-/// Whether `name` is one of the `fx mcp call` bridge's names.
-pub fn isBridgeName(name: []const u8) bool {
-    return std.mem.eql(u8, name, bridge_socket_name) or std.mem.eql(u8, name, bridge_token_name);
+/// Whether `name` is one of the bridge's names that fx owns under `tell`
+/// (`ownedBridgeNames`).
+pub fn isBridgeName(name: []const u8, tell: Tell) bool {
+    for (ownedBridgeNames(tell)) |bridge_name| {
+        if (std.mem.eql(u8, name, bridge_name)) return true;
+    }
+    return false;
 }
 
-/// Removes the `fx mcp call` bridge's names from `environment`. A program
-/// that fx starts before its own setup applies `variables`, such as a shell
-/// that reads the user's startup files, takes the environment this leaves, so
-/// those files never get the access an outer fx's command gave this fx.
-pub fn removeBridgeNames(environment: *std.process.Environ.Map) void {
-    _ = environment.swapRemove(bridge_socket_name);
-    _ = environment.swapRemove(bridge_token_name);
+/// Which of `bridge_variable_names` hold fx's access in an environment whose
+/// values of them, in that order, are `values`: the names fx owns under
+/// `tell` (`ownedBridgeNames`), and, while fx owns only the older names, each
+/// new name that holds its older name's value. An outer fx that told its
+/// command where it runs gave that command the same access under both
+/// names, so a new name with the older name's value is that fx's access,
+/// which never passes through to a program of this fx either. A person's
+/// own value of a new name, for another tool, never holds fx's socket and
+/// token, so it still passes through.
+pub fn holdsAccess(tell: Tell, values: *const [bridge_variable_names.len]?[]const u8) [bridge_variable_names.len]bool {
+    var held: [bridge_variable_names.len]bool = @splat(false);
+    const owned_from = bridge_variable_names.len - ownedBridgeNames(tell).len;
+    // The older names, whose values the new ones are checked against.
+    const older_from = bridge_variable_names.len - 2;
+    for (&held, values, 0..) |*flag, value, index| {
+        if (index >= owned_from) {
+            flag.* = true;
+            continue;
+        }
+        const older = values[older_from + index % 2] orelse continue;
+        flag.* = std.mem.eql(u8, value orelse continue, older);
+    }
+    return held;
+}
+
+/// Removes every bridge name that holds fx's access (`holdsAccess`) from
+/// `environment`. A program that fx starts before its own setup applies
+/// `variables`, such as a shell that reads the user's startup files, takes
+/// the environment this leaves, so those files never get the access an
+/// outer fx's command gave this fx.
+pub fn removeBridgeNames(environment: *std.process.Environ.Map, tell: Tell) void {
+    var values: [bridge_variable_names.len]?[]const u8 = undefined;
+    for (bridge_variable_names, &values) |name, *value| value.* = environment.get(name);
+    const held = holdsAccess(tell, &values);
+    for (bridge_variable_names, held) |name, flag| {
+        if (flag) _ = environment.swapRemove(name);
+    }
+}
+
+/// The person's rule for secrets in a program's environment. Off, a program
+/// gets fx's environment as it is. Slices are borrowed.
+pub const Secrets = struct {
+    /// Remove the variables whose name looks like a secret's.
+    remove: bool,
+    /// Exact names that a program keeps even when `remove` is on.
+    keep: []const []const u8 = &.{},
+
+    pub const off: Secrets = .{ .remove = false };
+};
+
+/// What happens to one variable under a `Secrets` rule.
+pub const Verdict = enum {
+    /// Not a secret's name, or the rule is off: the program gets it.
+    pass,
+    /// A name fx always passes on (`isKeptByFx`).
+    kept_by_fx,
+    /// A name in `Secrets.keep`.
+    kept_by_you,
+    /// Removed: the name holds one of `secret_name_words`.
+    removed,
+};
+
+/// The words that mark a secret's name, found anywhere in it, in any ASCII case.
+const secret_name_words = [_][]const u8{ "KEY", "SECRET", "TOKEN", "PASSWORD" };
+
+/// git reads `GIT_CONFIG_KEY_<n>`, with `<n>` a number, beside
+/// `GIT_CONFIG_COUNT` and fails when one it counts is gone, so these names are
+/// never removed. Any other name with this prefix is checked as any name is.
+const git_config_key_prefix = "GIT_CONFIG_KEY_";
+
+/// What `secrets` does with the variable `name`. The first rule that matches
+/// wins: the rule off, a name fx keeps, a name the person keeps, a secret's
+/// name. Pure.
+pub fn secretVerdict(secrets: Secrets, name: []const u8) Verdict {
+    if (!secrets.remove) return .pass;
+    if (isKeptByFx(name)) return .kept_by_fx;
+    for (secrets.keep) |kept| if (std.mem.eql(u8, name, kept)) return .kept_by_you;
+    if (isSecretName(name)) return .removed;
+    return .pass;
+}
+
+/// Whether `name` holds one of `secret_name_words`, in any ASCII case.
+pub fn isSecretName(name: []const u8) bool {
+    for (secret_name_words) |word| {
+        if (std.ascii.findIgnoreCase(name, word) != null) return true;
+    }
+    return false;
+}
+
+/// The longest name `Secrets.keep` may hold.
+const max_kept_name_bytes = 128;
+
+/// Whether `name` is a name `Secrets.keep` may hold: 1 to
+/// `max_kept_name_bytes` ASCII letters, digits, and `_`, not starting with a
+/// digit.
+pub fn isKeepableName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_kept_name_bytes) return false;
+    if (std.ascii.isDigit(name[0])) return false;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
+    }
+    return true;
+}
+
+fn isKeptByFx(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, git_config_key_prefix)) return false;
+    const number = name[git_config_key_prefix.len..];
+    if (number.len == 0) return false;
+    for (number) |byte| {
+        if (!std.ascii.isDigit(byte)) return false;
+    }
+    return true;
+}
+
+/// How many variables `removeSecrets` removed and kept.
+pub const Removed = struct {
+    removed: usize = 0,
+    kept_by_fx: usize = 0,
+    kept_by_you: usize = 0,
+};
+
+/// Removes from `environment` each variable that `secrets` removes. The
+/// other variables stay in their order. With the rule off it touches nothing.
+pub fn removeSecrets(environment: *std.process.Environ.Map, secrets: Secrets) Removed {
+    var counts: Removed = .{};
+    if (!secrets.remove) return counts;
+    var index = environment.count();
+    while (index > 0) {
+        index -= 1;
+        const name = environment.keys()[index];
+        switch (secretVerdict(secrets, name)) {
+            .pass => {},
+            .kept_by_fx => counts.kept_by_fx += 1,
+            .kept_by_you => counts.kept_by_you += 1,
+            .removed => {
+                _ = environment.orderedRemove(name);
+                counts.removed += 1;
+            },
+        }
+    }
+    return counts;
 }
 
 /// An empty value names nothing.
@@ -173,13 +386,34 @@ fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
+test "a program that is not told where it runs gets none of the chat, agent, outer chat, and fx path, not even inherited ones" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    // As when an outer fx with the experiment on started this fx.
+    try environment.put(session_id_name, "outer-chat");
+    try environment.put(agent_name, "outer-agent");
+    try environment.put(parent_session_id_name, "outer-parent");
+    try environment.put(executable_name, "/outer/fx");
+    try apply(&environment, .{
+        .session_id = "chat-1",
+        .agent = "reviewer",
+        .parent_session_id = "outer-chat",
+        .executable = "/opt/fx/bin/fx",
+    }, .{ .identity = false });
+    for ([_][]const u8{ session_id_name, agent_name, parent_session_id_name, executable_name }) |name| {
+        try std.testing.expect(environment.get(name) == null);
+    }
+    // The names that are not about where it runs stay as before.
+    try std.testing.expectEqualStrings("fx", environment.get("AI_AGENT").?);
+}
+
 test "a program's agent marker replaces the one it would inherit" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
     try environment.put("AI_AGENT", "other-agent");
     try environment.put("PATH", "/usr/bin");
 
-    try apply(&environment, .{});
+    try apply(&environment, .{}, .{ .identity = true });
 
     try std.testing.expectEqualStrings("fx", environment.get("AI_AGENT").?);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
@@ -191,14 +425,14 @@ test "a program gets its agent's session, and no inherited one when the agent ha
     defer environment.deinit();
     try environment.put("FX_SESSION_ID", "outer-session");
 
-    try apply(&environment, .{ .session_id = "inner-session" });
+    try apply(&environment, .{ .session_id = "inner-session" }, .{ .identity = true });
     try std.testing.expectEqualStrings("inner-session", environment.get("FX_SESSION_ID").?);
 
-    try apply(&environment, .{});
+    try apply(&environment, .{}, .{ .identity = true });
     try std.testing.expect(environment.get("FX_SESSION_ID") == null);
 
     try environment.put("FX_SESSION_ID", "outer-session");
-    try apply(&environment, .{ .session_id = "" });
+    try apply(&environment, .{ .session_id = "" }, .{ .identity = true });
     try std.testing.expect(environment.get("FX_SESSION_ID") == null);
 }
 
@@ -207,11 +441,11 @@ test "a subagent's program gets the chat and the subagent's names, and the top a
     defer environment.deinit();
     try environment.put("FX_AGENT", "outer-agent");
 
-    try apply(&environment, .{ .session_id = "chat-1", .agent = "reviewer/helper" });
+    try apply(&environment, .{ .session_id = "chat-1", .agent = "reviewer/helper" }, .{ .identity = true });
     try std.testing.expectEqualStrings("chat-1", environment.get("FX_SESSION_ID").?);
     try std.testing.expectEqualStrings("reviewer/helper", environment.get("FX_AGENT").?);
 
-    try apply(&environment, .{ .session_id = "chat-1" });
+    try apply(&environment, .{ .session_id = "chat-1" }, .{ .identity = true });
     try std.testing.expectEqualStrings("chat-1", environment.get("FX_SESSION_ID").?);
     try std.testing.expect(environment.get("FX_AGENT") == null);
 }
@@ -221,20 +455,20 @@ test "a program gets the outer chat, and no inherited one when fx has none" {
     defer environment.deinit();
     try environment.put("FX_PARENT_SESSION_ID", "stale-parent");
 
-    try apply(&environment, .{ .session_id = "inner-chat", .parent_session_id = "outer-chat" });
+    try apply(&environment, .{ .session_id = "inner-chat", .parent_session_id = "outer-chat" }, .{ .identity = true });
     try std.testing.expectEqualStrings("inner-chat", environment.get("FX_SESSION_ID").?);
     try std.testing.expectEqualStrings("outer-chat", environment.get("FX_PARENT_SESSION_ID").?);
 
     // A run with no chat of its own, as `fx ask --no-save`, still names the outer one.
-    try apply(&environment, .{ .parent_session_id = "outer-chat" });
+    try apply(&environment, .{ .parent_session_id = "outer-chat" }, .{ .identity = true });
     try std.testing.expect(environment.get("FX_SESSION_ID") == null);
     try std.testing.expectEqualStrings("outer-chat", environment.get("FX_PARENT_SESSION_ID").?);
 
-    try apply(&environment, .{ .session_id = "inner-chat" });
+    try apply(&environment, .{ .session_id = "inner-chat" }, .{ .identity = true });
     try std.testing.expect(environment.get("FX_PARENT_SESSION_ID") == null);
 
     try environment.put("FX_PARENT_SESSION_ID", "stale-parent");
-    try apply(&environment, .{ .parent_session_id = "" });
+    try apply(&environment, .{ .parent_session_id = "" }, .{ .identity = true });
     try std.testing.expect(environment.get("FX_PARENT_SESSION_ID") == null);
 }
 
@@ -243,45 +477,134 @@ test "a program gets the fx that runs it, and no inherited one when fx cannot na
     defer environment.deinit();
     try environment.put("FX_BIN", "/outer/fx");
 
-    try apply(&environment, .{ .executable = "/opt/fx/bin/fx" });
+    try apply(&environment, .{ .executable = "/opt/fx/bin/fx" }, .{ .identity = true });
     try std.testing.expectEqualStrings("/opt/fx/bin/fx", environment.get("FX_BIN").?);
 
-    try apply(&environment, .{});
+    try apply(&environment, .{}, .{ .identity = true });
     try std.testing.expect(environment.get("FX_BIN") == null);
 
     try environment.put("FX_BIN", "/outer/fx");
-    try apply(&environment, .{ .executable = "" });
+    try apply(&environment, .{ .executable = "" }, .{ .identity = true });
     try std.testing.expect(environment.get("FX_BIN") == null);
 }
 
-test "a program loses the fx mcp call names it would inherit" {
-    var environment = std.process.Environ.Map.init(std.testing.allocator);
-    defer environment.deinit();
-    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
-    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
-    try environment.put("PATH", "/usr/bin");
+test "a program loses the bridge's names it would inherit, the new ones only while told where it runs, and keeps a person's own new names otherwise" {
+    for ([_]bool{ true, false }) |told| {
+        var environment = std.process.Environ.Map.init(std.testing.allocator);
+        defer environment.deinit();
+        try environment.put("FX_SOCKET", "/tmp/own-tool/s");
+        try environment.put("FX_TOKEN", "own-token");
+        try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+        try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+        try environment.put("PATH", "/usr/bin");
 
-    try apply(&environment, .{ .session_id = "inner-chat" });
+        try apply(&environment, .{ .session_id = "inner-chat" }, .{ .identity = told });
 
-    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
-    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
-    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+        try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
+        try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+        if (told) {
+            try std.testing.expect(environment.get("FX_SOCKET") == null);
+            try std.testing.expect(environment.get("FX_TOKEN") == null);
+        } else {
+            try std.testing.expectEqualStrings("/tmp/own-tool/s", environment.get("FX_SOCKET").?);
+            try std.testing.expectEqualStrings("own-token", environment.get("FX_TOKEN").?);
+        }
+        try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+    }
 }
 
-test "a program that starts before fx's setup loses only the fx mcp call names" {
+test "while not told where it runs, a program loses the FX_SOCKET and FX_TOKEN an outer fx gave, which hold the older names' values, with or without its own access" {
+    // An outer fx told its command where it runs, so that command has its
+    // access under both pairs, and started this fx, which is not told.
+    for ([_]bool{ false, true }) |registered| {
+        var environment = std.process.Environ.Map.init(std.testing.allocator);
+        defer environment.deinit();
+        for (bridge_names) |names| {
+            try environment.put(names.socket, "/tmp/fx-mcp-outer/s");
+            try environment.put(names.token, "outer-token");
+        }
+        try environment.put("PATH", "/usr/bin");
+
+        try apply(&environment, .{ .session_id = "inner-chat" }, .{ .identity = false });
+        // As the bridge gives a command it registered, after `apply`: this
+        // fx's own access, under the older names only.
+        if (registered) {
+            try environment.put(mcp_call_socket_name, "/tmp/fx-mcp-inner/s");
+            try environment.put(mcp_call_token_name, "inner-token");
+        }
+
+        try std.testing.expect(environment.get(socket_name) == null);
+        try std.testing.expect(environment.get(token_name) == null);
+        if (registered) {
+            try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get(mcp_call_socket_name).?);
+            try std.testing.expectEqualStrings("inner-token", environment.get(mcp_call_token_name).?);
+        } else {
+            try std.testing.expect(environment.get(mcp_call_socket_name) == null);
+            try std.testing.expect(environment.get(mcp_call_token_name) == null);
+        }
+        try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+    }
+
+    // Each new name goes when it holds its older name's value, and only then.
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try environment.put(bridge_socket_name, "/tmp/fx-mcp-outer/s");
-    try environment.put(bridge_token_name, "outer-token");
+    try environment.put(socket_name, "/tmp/fx-mcp-outer/s");
+    try environment.put(mcp_call_socket_name, "/tmp/fx-mcp-outer/s");
+    try environment.put(token_name, "own-token");
+    try environment.put(mcp_call_token_name, "outer-token");
+    removeBridgeNames(&environment, .{ .identity = false });
+    try std.testing.expect(environment.get(socket_name) == null);
+    try std.testing.expectEqualStrings("own-token", environment.get(token_name).?);
+    try std.testing.expect(environment.get(mcp_call_socket_name) == null);
+    try std.testing.expect(environment.get(mcp_call_token_name) == null);
+}
+
+test "a registered command gets FX_SOCKET and FX_TOKEN only while it learns where it runs, and the older names always, read after the new ones" {
+    const told = givenBridgeNames(.{ .identity = true });
+    try std.testing.expectEqual(@as(usize, 2), told.len);
+    try std.testing.expectEqualStrings("FX_SOCKET", told[0].socket);
+    try std.testing.expectEqualStrings("FX_TOKEN", told[0].token);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_SOCKET", told[1].socket);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", told[1].token);
+    const untold = givenBridgeNames(.{ .identity = false });
+    try std.testing.expectEqual(@as(usize, 1), untold.len);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_SOCKET", untold[0].socket);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", untold[0].token);
+    // The names fx owns, and removes when inherited, are the names it gives.
+    const owned = ownedBridgeNames(.{ .identity = true });
+    try std.testing.expectEqual(@as(usize, 4), owned.len);
+    const owned_untold = ownedBridgeNames(.{ .identity = false });
+    try std.testing.expectEqual(@as(usize, 2), owned_untold.len);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_SOCKET", owned_untold[0]);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", owned_untold[1]);
+}
+
+test "a program that starts before fx's setup loses only the bridge's names fx owns" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put(socket_name, "/tmp/own-tool/s");
+    try environment.put(token_name, "own-token");
+    try environment.put(mcp_call_socket_name, "/tmp/fx-mcp-outer/s");
+    try environment.put(mcp_call_token_name, "outer-token");
     try environment.put("PATH", "/usr/bin");
     try environment.put(session_id_name, "outer-session");
-    removeBridgeNames(&environment);
-    try std.testing.expect(environment.get(bridge_socket_name) == null);
-    try std.testing.expect(environment.get(bridge_token_name) == null);
+    // Not told: the older names go, and a person's own new names stay.
+    removeBridgeNames(&environment, .{ .identity = false });
+    try std.testing.expect(environment.get(mcp_call_socket_name) == null);
+    try std.testing.expect(environment.get(mcp_call_token_name) == null);
+    try std.testing.expectEqualStrings("/tmp/own-tool/s", environment.get(socket_name).?);
+    try std.testing.expectEqualStrings("own-token", environment.get(token_name).?);
+    try std.testing.expect(!isBridgeName(socket_name, .{ .identity = false }) and isBridgeName(mcp_call_token_name, .{ .identity = false }));
+    // Told: every name goes.
+    removeBridgeNames(&environment, .{ .identity = true });
+    for (bridge_variable_names) |name| {
+        try std.testing.expect(environment.get(name) == null);
+        try std.testing.expect(isBridgeName(name, .{ .identity = true }));
+    }
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
     try std.testing.expectEqualStrings("outer-session", environment.get(session_id_name).?);
-    try std.testing.expect(isBridgeName(bridge_socket_name) and isBridgeName(bridge_token_name));
-    try std.testing.expect(!isBridgeName("FX_MCP_CALL") and !isBridgeName(session_id_name));
+    const told: Tell = .{ .identity = true };
+    try std.testing.expect(!isBridgeName("FX_MCP_CALL", told) and !isBridgeName("FX_SOCKETS", told) and !isBridgeName(session_id_name, told));
 }
 
 test "an identity's copy owns its names and equals the original" {
@@ -342,16 +665,118 @@ test "a program gets the terminal's mode in COLORFGBG, and keeps its own when fx
     defer environment.deinit();
     try environment.put(colorfgbg_name, "7;0");
 
-    try apply(&environment, .{});
+    try apply(&environment, .{}, .{ .identity = true });
     try std.testing.expectEqualStrings("7;0", environment.get(colorfgbg_name).?);
 
-    try apply(&environment, .{ .terminal_light = true });
+    try apply(&environment, .{ .terminal_light = true }, .{ .identity = true });
     try std.testing.expectEqualStrings("0;15", environment.get(colorfgbg_name).?);
-    try apply(&environment, .{ .terminal_light = false });
+    try apply(&environment, .{ .terminal_light = false }, .{ .identity = true });
     try std.testing.expectEqualStrings("15;0", environment.get(colorfgbg_name).?);
 
     var bare = std.process.Environ.Map.init(std.testing.allocator);
     defer bare.deinit();
-    try apply(&bare, .{});
+    try apply(&bare, .{}, .{ .identity = true });
     try std.testing.expect(bare.get(colorfgbg_name) == null);
+}
+
+const remove_for_test: Secrets = .{ .remove = true };
+
+test "off, every variable passes on, secret or not" {
+    for ([_][]const u8{ "AI_GATEWAY_API_KEY", "OPENAI_API_KEY", "GH_TOKEN", "PATH" }) |name| {
+        try std.testing.expectEqual(Verdict.pass, secretVerdict(.off, name));
+        try std.testing.expectEqual(Verdict.pass, secretVerdict(.{ .remove = false, .keep = &.{name} }, name));
+    }
+}
+
+test "on, a name that holds KEY, SECRET, TOKEN, or PASSWORD in any case is removed, and only such a name" {
+    const Row = struct { name: []const u8, want: Verdict };
+    const rows = [_]Row{
+        .{ .name = "AI_GATEWAY_API_KEY", .want = .removed },
+        .{ .name = "OPENAI_API_KEY", .want = .removed },
+        .{ .name = "VERCEL_OIDC_TOKEN", .want = .removed },
+        .{ .name = "AWS_SECRET_ACCESS_KEY", .want = .removed },
+        .{ .name = "AWS_ACCESS_KEY_ID", .want = .removed },
+        .{ .name = "NPM_TOKEN", .want = .removed },
+        .{ .name = "GH_TOKEN", .want = .removed },
+        .{ .name = "GITHUB_TOKEN", .want = .removed },
+        .{ .name = "DB_PASSWORD", .want = .removed },
+        .{ .name = "CLIENT_SECRET", .want = .removed },
+        .{ .name = "npm_config_api_key", .want = .removed },
+        .{ .name = "Secret", .want = .removed },
+        .{ .name = "APIKEY", .want = .removed },
+        .{ .name = "TOKENIZERS_PARALLELISM", .want = .removed },
+        .{ .name = "KEYCHAIN_PATH", .want = .removed },
+        .{ .name = "PASSWORD_STORE_DIR", .want = .removed },
+        // git counts these beside GIT_CONFIG_COUNT.
+        .{ .name = "GIT_CONFIG_KEY_0", .want = .kept_by_fx },
+        .{ .name = "GIT_CONFIG_KEY_12", .want = .kept_by_fx },
+        // git reads only a number after the prefix, so any other name is a secret's.
+        .{ .name = "GIT_CONFIG_KEY_", .want = .removed },
+        .{ .name = "GIT_CONFIG_KEY_SECRET", .want = .removed },
+        .{ .name = "GIT_CONFIG_KEY_0_TOKEN", .want = .removed },
+        .{ .name = "GIT_CONFIG_KEY_-1", .want = .removed },
+        .{ .name = "PATH", .want = .pass },
+        .{ .name = "HOME", .want = .pass },
+        .{ .name = "SSH_AUTH_SOCK", .want = .pass },
+        .{ .name = "HTTPS_PROXY", .want = .pass },
+        .{ .name = "GIT_CONFIG_COUNT", .want = .pass },
+        .{ .name = "GIT_CONFIG_VALUE_0", .want = .pass },
+        .{ .name = "FX_SESSION_ID", .want = .pass },
+        .{ .name = "MONKEY", .want = .removed },
+        .{ .name = "KE_Y", .want = .pass },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("row {s}\n", .{row.name});
+        try std.testing.expectEqual(row.want, secretVerdict(remove_for_test, row.name));
+    }
+    // Only git's own upper-case names are kept.
+    try std.testing.expectEqual(Verdict.removed, secretVerdict(remove_for_test, "git_config_key_0"));
+}
+
+test "a name the person keeps passes on, and only that exact name" {
+    const secrets: Secrets = .{ .remove = true, .keep = &.{ "STRIPE_SECRET_KEY", "GH_TOKEN" } };
+    try std.testing.expectEqual(Verdict.kept_by_you, secretVerdict(secrets, "STRIPE_SECRET_KEY"));
+    try std.testing.expectEqual(Verdict.kept_by_you, secretVerdict(secrets, "GH_TOKEN"));
+    try std.testing.expectEqual(Verdict.removed, secretVerdict(secrets, "stripe_secret_key"));
+    try std.testing.expectEqual(Verdict.removed, secretVerdict(secrets, "STRIPE_SECRET_KEY2"));
+    try std.testing.expectEqual(Verdict.removed, secretVerdict(secrets, "GH_TOKEN_2"));
+}
+
+test "a kept name is a variable name of letters, digits, and _ that does not start with a digit" {
+    const longest: [max_kept_name_bytes]u8 = @splat('A');
+    const too_long: [max_kept_name_bytes + 1]u8 = @splat('A');
+    for ([_][]const u8{ "GH_TOKEN", "_X", "a1", &longest }) |name| try std.testing.expect(isKeepableName(name));
+    for ([_][]const u8{ "", "1A", "GH TOKEN", "GH-TOKEN", "GH_TOKEN*", &too_long, "Ä" }) |name| {
+        try std.testing.expect(!isKeepableName(name));
+    }
+}
+
+test "removeSecrets removes only what the rule removes, keeps the rest in order, and touches nothing when off" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    const names = [_][]const u8{ "PATH", "OPENAI_API_KEY", "GIT_CONFIG_KEY_0", "HOME", "NPM_TOKEN", "STRIPE_SECRET_KEY", "LANG" };
+    for (names) |name| try environment.put(name, "value");
+
+    try std.testing.expectEqual(Removed{}, removeSecrets(&environment, .off));
+    try std.testing.expectEqual(names.len, environment.count());
+
+    const secrets: Secrets = .{ .remove = true, .keep = &.{"STRIPE_SECRET_KEY"} };
+    try std.testing.expectEqual(Removed{ .removed = 2, .kept_by_fx = 1, .kept_by_you = 1 }, removeSecrets(&environment, secrets));
+    const left = [_][]const u8{ "PATH", "GIT_CONFIG_KEY_0", "HOME", "STRIPE_SECRET_KEY", "LANG" };
+    try std.testing.expectEqual(left.len, environment.count());
+    for (left, environment.keys()) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "removing secrets before apply leaves fx's own variables in place" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("AI_GATEWAY_API_KEY", "vck_secret");
+    try environment.put("PATH", "/usr/bin");
+
+    _ = removeSecrets(&environment, remove_for_test);
+    try apply(&environment, .{ .session_id = "chat-1" }, .{ .identity = true });
+    try std.testing.expect(environment.get("AI_GATEWAY_API_KEY") == null);
+    try std.testing.expectEqualStrings("chat-1", environment.get(session_id_name).?);
+    try std.testing.expectEqualStrings("fx", environment.get("AI_AGENT").?);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
 }

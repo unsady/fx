@@ -74,7 +74,7 @@ pub const Source = struct {
     }
 };
 
-pub const SearchBlock = struct {
+const SearchBlock = struct {
     tool_use_id: []const u8,
     content: []const Source,
 
@@ -85,7 +85,7 @@ pub const SearchBlock = struct {
     }
 };
 
-pub const TerminalIncomplete = struct {
+const TerminalIncomplete = struct {
     stop_reason: []const u8,
     message: []const u8,
 
@@ -111,11 +111,27 @@ pub const ResultItem = union(enum) {
     }
 };
 
+/// The worker reply's counts. A token count the provider did not report
+/// stays null, so the trace call leaves it out (`src/core/app/trace_report.zig`).
+pub const ProviderUsage = struct {
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    web_search_requests: u32 = 0,
+
+    pub fn toolUsage(self: ProviderUsage) types.ToolUsage {
+        return .{
+            .input_tokens = self.input_tokens orelse 0,
+            .output_tokens = self.output_tokens orelse 0,
+            .web_search_requests = self.web_search_requests,
+        };
+    }
+};
+
 /// Provider output whose content and stop reason are owned by the caller.
 pub const ProviderResponse = struct {
     content: []const ResultItem = &.{},
     stop_reason: ?[]const u8 = null,
-    usage: ?types.ToolUsage = null,
+    usage: ?ProviderUsage = null,
 
     pub fn takeContent(self: *ProviderResponse) []const ResultItem {
         const content = self.content;

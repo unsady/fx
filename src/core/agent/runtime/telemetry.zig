@@ -42,7 +42,7 @@ const ActiveTokenRequest = struct {
     }
 };
 
-pub const GatewayFailureDiagnostics = struct {
+const GatewayFailureDiagnostics = struct {
     schema: []const u8 = "",
     request_shape: []const u8 = "",
     /// The provider's own reason behind `terminal_stop_reason`.
@@ -61,6 +61,11 @@ pub const GatewayCallFacts = struct {
     cache_read_tokens: ?u32 = null,
     cache_write_tokens: ?u32 = null,
     first_output_ms: ?u32 = null,
+    /// How the reply classifies (`types.classifyProviderCompletion`), or null
+    /// for a call that returned no reply.
+    disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error (`NetworkCall.failure_cause`).
+    failure_cause: ?types.ProviderFailureCause = null,
 };
 
 pub fn recordGatewayCallMetricWithDiagnostics(
@@ -69,11 +74,9 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     started_at_ms: i64,
     status: u16,
     response_bytes: u32,
-    input_tokens: u32,
-    output_tokens: u32,
-    turn_id: u64,
-    step_id: u64,
-    subagent_id: u64,
+    input_tokens: ?u32,
+    output_tokens: ?u32,
+    ctx: TraceContext,
     error_name: []const u8,
     terminal_stop_reason: []const u8,
     failure_diagnostics: GatewayFailureDiagnostics,
@@ -88,9 +91,13 @@ pub fn recordGatewayCallMetricWithDiagnostics(
         .response_bytes = response_bytes,
         .input_tokens = input_tokens,
         .output_tokens = output_tokens,
-        .turn_id = turn_id,
-        .step_id = step_id,
-        .subagent_id = subagent_id,
+        .turn_id = ctx.turn_id,
+        .step_id = ctx.step_id,
+        .subagent_id = ctx.subagent_id,
+        .chat = ctx.chat,
+        .try_number = ctx.try_number,
+        .disposition = facts.disposition,
+        .failure_cause = facts.failure_cause,
     };
     call.setModel(model);
     if (provider.len > 0) call.setProvider(provider);
@@ -222,7 +229,7 @@ pub const TurnSummaryAccumulator = struct {
     }
 };
 
-pub const StepLimitTrace = struct {
+const StepLimitTrace = struct {
     ctx: TraceContext,
     step_index: usize,
     step_limit: usize,
@@ -389,9 +396,9 @@ test "gateway call metrics retain provider terminal stop reason" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop", .{}, .{});
-    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 2, 0, "", "length", .{}, .{});
-    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 1 }, "", "stop", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 2 }, "", "length", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 3 }, "", "missing_provider_finish", .{}, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);
@@ -546,7 +553,7 @@ test "turn token progress discards a definitely unsent request" {
     }, accumulator.tokenProgress());
 }
 
-test "FXC-2434: formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
+test "formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
     const names = [_][]u8{ @constCast("read_file"), @constCast("shell") };
     const Sweep = struct {
         fn run(alloc: Allocator, items: []const []u8) !void {
@@ -561,7 +568,7 @@ test "FXC-2434: formatCompletedToolNamesCompact returns OutOfMemory on allocatio
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{names[0..]});
 }
 
-test "FXC-2434: formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
+test "formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
     const turns = [_]HistoryTurn{
         .{ .compacted_summary = .{ .summary = @constCast("earlier work"), .removed_turn_count = 1, .compaction_count = 1 } },
         .{ .compacted_summary = .{ .summary = @constCast("later work"), .removed_turn_count = 2, .compaction_count = 2 } },
@@ -579,7 +586,7 @@ test "FXC-2434: formatHistoryTurnKinds returns OutOfMemory on allocation failure
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{turns[0..]});
 }
 
-test "FXC-2434: formatMessageRoles returns OutOfMemory on allocation failure" {
+test "formatMessageRoles returns OutOfMemory on allocation failure" {
     const messages = [_]ChatMessage{ .{ .role = .user }, .{ .role = .assistant } };
     const Sweep = struct {
         fn run(alloc: Allocator, items: []const ChatMessage) !void {
