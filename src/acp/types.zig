@@ -64,6 +64,10 @@ pub fn writeModelRecoveryInfoUpdate(
 
 pub const StopReason = enum {
     end_turn,
+    /// The turn failed and fx kept it in its history. ACP has no stop reason
+    /// for that, so it is an end_turn on the wire, and fx acp marks it with
+    /// `_meta.fx.failed`.
+    kept_failure,
     max_output_tokens,
     max_model_turns,
     refused,
@@ -74,7 +78,7 @@ pub const StopReason = enum {
 
     pub fn jsonString(self: StopReason) []const u8 {
         return switch (self) {
-            .end_turn => "end_turn",
+            .end_turn, .kept_failure => "end_turn",
             .max_output_tokens => "max_output_tokens",
             .max_model_turns => "max_model_turns",
             .refused => "refused",
@@ -101,10 +105,18 @@ pub const PromptProtocol = enum {
             .max_output_tokens => "max_tokens",
             .max_model_turns => "max_turn_requests",
             .refused => "refusal",
-            .end_turn, .cancelled, .yielded => reason.jsonString(),
+            .end_turn, .kept_failure, .cancelled, .yielded => reason.jsonString(),
         };
     }
+
+    /// Whether the response says in `_meta.fx` that the turn failed. Only an
+    /// ACP client needs it.
+    fn marksFailure(self: PromptProtocol, reason: StopReason) bool {
+        return self == .acp and reason == .kept_failure;
+    }
 };
+
+const failed_meta = ",\"_meta\":{\"fx\":{\"failed\":true}}";
 
 pub const ToolCallKind = enum {
     read,
@@ -440,6 +452,7 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
 pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason, protocol: PromptProtocol) !void {
     try w.writeAll("{\"stopReason\":");
     try writeJsonStr(protocol.stopReasonString(reason), w);
+    if (protocol.marksFailure(reason)) try w.writeAll(failed_meta);
     try w.writeAll("}");
 }
 
@@ -461,6 +474,7 @@ pub fn writeSteeringPromptResponse(
     try writeJsonStr(protocol.stopReasonString(reason), w);
     try w.writeAll(",\"_meta\":{\"fx\":{\"steering\":");
     try writeJsonStr(@tagName(delivery), w);
+    if (protocol.marksFailure(reason)) try w.writeAll(",\"failed\":true");
     try w.writeAll("}}}");
 }
 
@@ -510,6 +524,7 @@ pub fn writePromptResponseWithUsage(
 ) !void {
     try w.writeAll("{\"stopReason\":");
     try writeJsonStr(protocol.stopReasonString(reason), w);
+    if (protocol.marksFailure(reason)) try w.writeAll(failed_meta);
     switch (protocol) {
         .acp => {
             // ACP v1 `Usage` requires totalTokens, inputTokens, and outputTokens.
@@ -645,6 +660,7 @@ test "prompt responses send ACP stop reasons and keep libfx's names" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { reason: StopReason, acp: []const u8, libfx: []const u8 }{
         .{ .reason = .end_turn, .acp = "end_turn", .libfx = "end_turn" },
+        .{ .reason = .kept_failure, .acp = "end_turn", .libfx = "end_turn" },
         .{ .reason = .max_output_tokens, .acp = "max_tokens", .libfx = "max_output_tokens" },
         .{ .reason = .max_model_turns, .acp = "max_turn_requests", .libfx = "max_model_turns" },
         .{ .reason = .refused, .acp = "refusal", .libfx = "refused" },
@@ -691,6 +707,29 @@ test "prompt responses send ACP stop reasons and keep libfx's names" {
     }
     try std.testing.expectEqual(PromptProtocol.libfx, PromptProtocol.of(true));
     try std.testing.expectEqual(PromptProtocol.acp, PromptProtocol.of(false));
+}
+
+test "only an ACP response to a failed turn fx kept says that it failed" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    for (std.enums.values(StopReason)) |reason| {
+        for ([_]PromptProtocol{ .acp, .libfx }) |protocol| {
+            const expected = protocol == .acp and reason == .kept_failure;
+            for ([_]enum { plain, usage, steering }{ .plain, .usage, .steering }) |response| {
+                out.clearRetainingCapacity();
+                switch (response) {
+                    .plain => try writePromptResponse(&out.writer, reason, protocol),
+                    .usage => try writePromptResponseWithUsage(&out.writer, reason, .{ .input_tokens = 3, .output_tokens = 2 }, protocol),
+                    .steering => try writeSteeringPromptResponse(&out.writer, reason, .absorbed, protocol),
+                }
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+                defer parsed.deinit();
+                const failed = if (parsed.value.object.get("_meta")) |meta| meta.object.get("fx").?.object.get("failed") else null;
+                try std.testing.expectEqual(expected, failed != null and failed.?.bool);
+            }
+        }
+    }
 }
 
 test "writePromptResponseWithUsage sends ACP Usage fields and keeps libfx's names" {

@@ -4747,8 +4747,9 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     } else if (disposition == .kept_failure) {
         // fx saved this failed turn, so the next prompt holds it. ACP drops a
         // refused turn from the next prompt, so the turn ends with end_turn
-        // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
-        ctx.stop_reason = .end_turn;
+        // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut), marked as
+        // failed.
+        ctx.stop_reason = .kept_failure;
     } else if (outcome == .failed or outcome == .paused) {
         ctx.stop_reason = .refused;
     } else if (outcome == .completed) {
@@ -10871,7 +10872,7 @@ test "a content filter block after a kept failed turn keeps end_turn" {
     const kept_deps = agentRuntimeDeps(&kept);
     try kept_deps.finalize_turn(kept_deps.ctx, .{ .turn_id = 8, .outcome = .failed, .disposition = .kept_failure });
     kept.applyRefusalStopReason();
-    try std.testing.expectEqual(acp_types.StopReason.end_turn, kept.stop_reason);
+    try std.testing.expectEqual(acp_types.StopReason.kept_failure, kept.stop_reason);
 
     var dropped_state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer dropped_state.deinit();
@@ -10911,7 +10912,7 @@ test "ACP finalization maps each turn ending to its stop reason" {
         .{ .outcome = .completed, .disposition = .length_limited, .expected = .max_output_tokens, .acp = "max_tokens", .libfx = "max_output_tokens" },
         .{ .outcome = .failed, .disposition = .length_limited, .expected = .max_output_tokens, .acp = "max_tokens", .libfx = "max_output_tokens" },
         .{ .outcome = .failed, .disposition = .step_limited, .expected = .max_model_turns, .acp = "max_turn_requests", .libfx = "max_model_turns" },
-        .{ .outcome = .failed, .disposition = .kept_failure, .expected = .end_turn, .acp = "end_turn", .libfx = "end_turn" },
+        .{ .outcome = .failed, .disposition = .kept_failure, .expected = .kept_failure, .acp = "end_turn", .libfx = "end_turn" },
         .{ .outcome = .failed, .disposition = null, .expected = .refused, .acp = "refusal", .libfx = "refused" },
         .{ .outcome = .paused, .disposition = null, .expected = .refused, .acp = "refusal", .libfx = "refused" },
         .{ .outcome = .completed, .disposition = null, .expected = .end_turn, .acp = "end_turn", .libfx = "end_turn" },
