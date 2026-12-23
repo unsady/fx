@@ -3643,7 +3643,11 @@ function noticeUpdates(messages: any[]) {
 async function noticeTurn(client: AcpClient, text: string) {
   const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
   expect(promptResult.error).toBeUndefined();
-  return { stopReason: promptResult.result.stopReason as string, ...noticeUpdates(messages) };
+  return {
+    stopReason: promptResult.result.stopReason as string,
+    failed: promptResult.result._meta?.fx?.failed as boolean | undefined,
+    ...noticeUpdates(messages),
+  };
 }
 
 // A prompt that ends on an error answers with a JSON-RPC error, not a stop
@@ -12151,6 +12155,45 @@ describe("acp: model-independent", () => {
 
         expect(gateway.requests).toHaveLength(4);
         expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a failed turn fx keeps ends with end_turn marked as failed, and no other turn is marked",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-kept-failure-");
+      const rejected = () => Response.json({ error: { message: "the model is out" } }, { status: 409 });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("kept_read", "read_file", { path: "notes.md" }),
+        rejected(),
+        finalText("Fine again."),
+        rejected(),
+      ]);
+      try {
+        writeFileSync(join(root.workspace, "notes.md"), "a note\n");
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const kept = await noticeTurn(client, "Read the notes.");
+        expect(kept.stopReason).toBe("end_turn");
+        expect(kept.failed).toBe(true);
+        expect(kept.messages.map((message) => message.text).join("")).toContain("the model is out");
+
+        const done = await noticeTurn(client, "Go on.");
+        expect(done.stopReason).toBe("end_turn");
+        expect(done.failed).toBeUndefined();
+
+        // fx leaves this turn out, which its stop reason says.
+        const dropped = await noticeTurn(client, "And again.");
+        expect(dropped.stopReason).toBe("refusal");
+        expect(dropped.failed).toBeUndefined();
+        expect(gateway.requests).toHaveLength(4);
       } finally {
         await client?.close();
         gateway.stop();
